@@ -7,9 +7,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use m3u8_rs::{Playlist, SessionDataField};
 use reqwest::Method;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use url::Url;
 
 static ALLOWED_REQUEST_HEADERS: &[HeaderName] = &[
@@ -194,50 +194,64 @@ pub(crate) async fn proxy_handler(
     }
 }
 
+fn rewrite_uri(uri: &str, base_url: &Url) -> String {
+    let absolute_uri = if uri.contains("://") {
+        uri.to_string()
+    } else {
+        base_url
+            .join(uri)
+            .map_or_else(|_| uri.to_string(), |u| u.to_string())
+    };
+    format!("/proxy/?d={}", urlencoding::encode(&absolute_uri))
+}
+
 fn rewrite_playlist(body: &str, base_url: &Url) -> String {
-    let mut rewritten = String::with_capacity(body.len() + 128);
-    for line in body.lines() {
-        if line.is_empty() {
-            rewritten.push('\n');
-            continue;
-        }
-        if let Some(stripped) = line.strip_prefix('#') {
-            if let Some(start) = line.find("URI=\"") {
-                let rest = &line[start + 5..];
-                if let Some(end) = rest.find('"') {
-                    let uri = &rest[..end];
-                    let absolute_uri = if uri.contains("://") {
-                        uri.to_string()
-                    } else {
-                        base_url
-                            .join(uri)
-                            .map_or_else(|_| uri.to_string(), |u| u.to_string())
-                    };
-                    let proxy_uri = format!("/proxy/?d={}", urlencoding::encode(&absolute_uri));
-                    let _ = writeln!(
-                        rewritten,
-                        "{}{}{}",
-                        &line[..start + 5],
-                        proxy_uri,
-                        &rest[end..]
-                    );
-                    continue;
+    let Ok(mut playlist) = m3u8_rs::parse_playlist_res(body.as_bytes()) else {
+        tracing::warn!("Failed to parse playlist for URL rewriting, returning original body");
+        return body.to_string();
+    };
+
+    match &mut playlist {
+        Playlist::MasterPlaylist(pl) => {
+            for alt in &mut pl.alternatives {
+                if let Some(uri) = alt.uri.as_mut() {
+                    *uri = rewrite_uri(uri, base_url);
                 }
             }
-            let _ = writeln!(rewritten, "#{stripped}");
-        } else {
-            let absolute_uri = if line.contains("://") {
-                line.to_string()
-            } else {
-                base_url
-                    .join(line)
-                    .map_or_else(|_| line.to_string(), |u| u.to_string())
-            };
-            let proxy_uri = format!("/proxy/?d={}", urlencoding::encode(&absolute_uri));
-            let _ = writeln!(rewritten, "{proxy_uri}");
+            for var in &mut pl.variants {
+                var.uri = rewrite_uri(&var.uri, base_url);
+            }
+            for sk in &mut pl.session_key {
+                if let Some(uri) = sk.0.uri.as_mut() {
+                    *uri = rewrite_uri(uri, base_url);
+                }
+            }
+            for sd in &mut pl.session_data {
+                if let SessionDataField::Uri(uri) = &mut sd.field {
+                    *uri = rewrite_uri(uri, base_url);
+                }
+            }
+        }
+        Playlist::MediaPlaylist(pl) => {
+            for seg in &mut pl.segments {
+                seg.uri = rewrite_uri(&seg.uri, base_url);
+                if let Some(key) = &mut seg.key
+                    && let Some(uri) = key.uri.as_mut()
+                {
+                    *uri = rewrite_uri(uri, base_url);
+                }
+                if let Some(map) = &mut seg.map {
+                    map.uri = rewrite_uri(&map.uri, base_url);
+                }
+            }
         }
     }
-    rewritten
+
+    let mut out = Vec::with_capacity(body.len() + 128);
+    if playlist.write_to(&mut out).is_err() {
+        return body.to_string();
+    }
+    String::from_utf8(out).unwrap_or_else(|_| body.to_string())
 }
 
 #[cfg(test)]
@@ -274,13 +288,41 @@ mod tests {
     #[test]
     fn test_rewrite_playlist() {
         let base = Url::parse("https://cdn.example.com/media/playlist.m3u8").unwrap();
-        let m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\nsegment1.ts\nsegment2.ts\n";
+        let m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nsegment1.ts\n#EXTINF:10.0,\nsegment2.ts\n";
         let rewritten = rewrite_playlist(m3u8, &base);
         assert!(
             rewritten.contains("/proxy/?d=https%3A%2F%2Fcdn.example.com%2Fmedia%2Fsegment1.ts")
         );
         assert!(
             rewritten.contains("/proxy/?d=https%3A%2F%2Fcdn.example.com%2Fmedia%2Fsegment2.ts")
+        );
+    }
+
+    #[test]
+    fn test_rewrite_master_and_encrypted_playlist() {
+        let base = Url::parse("https://cdn.example.com/media/master.m3u8").unwrap();
+        let master = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English\",URI=\"audio/en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,AUDIO=\"audio\"\nvideo/720p.m3u8\n";
+        let rewritten_master = rewrite_playlist(master, &base);
+        assert!(
+            rewritten_master
+                .contains("/proxy/?d=https%3A%2F%2Fcdn.example.com%2Fmedia%2Faudio%2Fen.m3u8")
+        );
+        assert!(
+            rewritten_master
+                .contains("/proxy/?d=https%3A%2F%2Fcdn.example.com%2Fmedia%2Fvideo%2F720p.m3u8")
+        );
+
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/key.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg0.m4s\n#EXT-X-ENDLIST\n";
+        let rewritten_media = rewrite_playlist(media, &base);
+        assert!(
+            rewritten_media
+                .contains("/proxy/?d=https%3A%2F%2Fcdn.example.com%2Fmedia%2Fkeys%2Fkey.bin")
+        );
+        assert!(
+            rewritten_media.contains("/proxy/?d=https%3A%2F%2Fcdn.example.com%2Fmedia%2Finit.mp4")
+        );
+        assert!(
+            rewritten_media.contains("/proxy/?d=https%3A%2F%2Fcdn.example.com%2Fmedia%2Fseg0.m4s")
         );
     }
 }

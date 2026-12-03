@@ -5,7 +5,10 @@
 //! - ASS/SSA (Advanced SubStation Alpha) format parsing with inline styling
 //! - VTT (WebVTT) output with styling preservation
 
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+use encoding_rs::Encoding;
 use regex::Regex;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
@@ -117,7 +120,7 @@ impl ParsedSubtitle {
 
 /// Detect subtitle format from content
 fn detect_format(content: &str) -> SubFormat {
-    let trimmed = content.trim();
+    let trimmed = content.trim_start_matches('\u{FEFF}').trim();
 
     if trimmed.starts_with("WEBVTT") {
         return SubFormat::Vtt;
@@ -401,9 +404,36 @@ fn apply_vtt_styling(text: &str, style: Option<&CueStyle>) -> String {
     result
 }
 
+/// Decode raw subtitle bytes into UTF-8 using BOM inspection, a UTF-8 fast path,
+/// and `chardetng` + `encoding_rs` charset detection for legacy encodings.
+#[must_use]
+pub fn decode_subtitle_bytes(bytes: &[u8]) -> Cow<'_, str> {
+    if let Some((encoding, _bom_len)) = Encoding::for_bom(bytes) {
+        let (decoded, _, _) = encoding.decode(bytes);
+        return decoded;
+    }
+
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(utf8);
+    }
+
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
+    detector.feed(bytes, true);
+    let encoding = detector.guess(None, Utf8Detection::Deny);
+    let (decoded, _, _) = encoding.decode(bytes);
+    decoded
+}
+
 /// Convert raw subtitle content to VTT format (convenience function)
 pub fn convert_to_vtt(content: &str) -> String {
     ParsedSubtitle::parse(content).to_vtt()
+}
+
+/// Decode raw subtitle bytes and convert to WebVTT format.
+#[must_use]
+pub fn convert_bytes_to_vtt(bytes: &[u8]) -> String {
+    let content = decode_subtitle_bytes(bytes);
+    convert_to_vtt(&content)
 }
 
 #[cfg(test)]
@@ -443,5 +473,54 @@ mod tests {
         let vtt = convert_to_vtt(srt);
         assert!(vtt.starts_with("WEBVTT"));
         assert!(vtt.contains("00:00:01.000 --> 00:00:04.000"));
+    }
+
+    #[test]
+    fn test_decode_utf8_and_bom() {
+        let plain = b"1\n00:00:01,000 --> 00:00:04,000\nHello";
+        assert_eq!(
+            decode_subtitle_bytes(plain).as_ref(),
+            "1\n00:00:01,000 --> 00:00:04,000\nHello"
+        );
+
+        let with_bom = b"\xEF\xBB\xBFWEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello";
+        let decoded = decode_subtitle_bytes(with_bom);
+        assert_eq!(
+            decoded.as_ref(),
+            "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello"
+        );
+        assert_eq!(detect_format(&decoded), SubFormat::Vtt);
+    }
+
+    #[test]
+    fn test_decode_utf16_bom() {
+        let text = "1\n00:00:01,000 --> 00:00:04,000\nCafé";
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_subtitle_bytes(&utf16_le).as_ref(), text);
+
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_subtitle_bytes(&utf16_be).as_ref(), text);
+    }
+
+    #[test]
+    fn test_decode_legacy_encodings() {
+        // Windows-1252: "Café — naïve" (é = 0xE9, — = 0x97, ï = 0xEF)
+        let win1252 = b"1\r\n00:00:01,000 --> 00:00:04,000\r\nCaf\xE9 \x97 na\xEFve\r\n\r\n";
+        let vtt = convert_bytes_to_vtt(win1252);
+        assert!(vtt.contains("00:00:01.000 --> 00:00:04.000"), "vtt: {vtt}");
+        assert!(vtt.contains("Café — naïve"), "vtt: {vtt}");
+
+        // Windows-1251 (Cyrillic): "Привет мир" encoded in windows-1251
+        let cyrillic = "1\n00:00:01,000 --> 00:00:04,000\nПривет мир, как твои дела сегодня?\n\n";
+        let (encoded, _, had_errors) = encoding_rs::WINDOWS_1251.encode(cyrillic);
+        assert!(!had_errors);
+        let decoded = decode_subtitle_bytes(&encoded);
+        assert_eq!(decoded.as_ref(), cyrillic);
     }
 }

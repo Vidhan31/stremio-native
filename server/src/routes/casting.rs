@@ -37,7 +37,11 @@ pub(crate) struct PlayerParams {
     pub volume: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<String>,
-    #[serde(rename = "audioTrack", alias = "audio_track", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "audioTrack",
+        alias = "audio_track",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub audio_track: Option<usize>,
 }
 

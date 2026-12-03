@@ -197,9 +197,9 @@ pub(crate) async fn get_subtitles_vtt(
         }
 
         if let Some(mut file) = engine.get_file(file_idx, 0, 0).await {
-            let mut content = String::new();
-            if file.read_to_string(&mut content).await.is_ok() {
-                let vtt_content = enginefs::subtitles::convert_to_vtt(&content);
+            let mut bytes = Vec::new();
+            if file.read_to_end(&mut bytes).await.is_ok() {
+                let vtt_content = enginefs::subtitles::convert_bytes_to_vtt(&bytes);
 
                 return (
                     [
@@ -287,7 +287,7 @@ async fn proxy_subtitles_response(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let content = String::from_utf8_lossy(&bytes);
+    let content = enginefs::subtitles::decode_subtitle_bytes(&bytes);
 
     let offset = query.offset.unwrap_or(0);
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();

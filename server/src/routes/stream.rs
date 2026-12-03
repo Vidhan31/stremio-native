@@ -1,4 +1,4 @@
-use crate::routes::compat;
+use crate::routes::{compat, parse_range};
 use crate::state::AppState;
 use axum::{
     body::Body,
@@ -947,44 +947,6 @@ pub(crate) async fn stream_video(
         )
             .into_response()
     }
-}
-
-fn parse_range(header: &str, size: u64) -> Option<(u64, u64)> {
-    let prefix = "bytes=";
-    if !header.starts_with(prefix) || size == 0 {
-        return None;
-    }
-
-    let range_str = &header[prefix.len()..];
-    let parts: Vec<&str> = range_str.split('-').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-
-    let start_str = parts[0];
-    let end_str = parts[1];
-
-    if start_str.is_empty() {
-        let suffix: u64 = end_str.parse().ok()?;
-        if suffix == 0 {
-            return None;
-        }
-        let start = size.saturating_sub(suffix);
-        return Some((start, size - 1));
-    }
-
-    let start: u64 = start_str.parse().ok()?;
-    let end = if end_str.is_empty() {
-        size - 1
-    } else {
-        end_str.parse().ok()?
-    };
-
-    if start > end || start >= size {
-        return None;
-    }
-
-    Some((start, end.min(size - 1)))
 }
 
 #[cfg(test)]

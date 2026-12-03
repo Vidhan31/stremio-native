@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::fmt::Write as _;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -376,58 +375,59 @@ impl HlsEngine {
         subtitle_tracks: &[SubtitleTrack],
     ) -> String {
         let config = TranscodeConfig::browser();
-        let mut m3u = String::from("#EXTM3U\n#EXT-X-VERSION:4\n");
-
-        // Subtitles Group
         let subs_group_id = "subs";
-        let mut has_subtitles = false;
+        let audio_group_id = "audio";
+
+        let mut alternatives = Vec::new();
 
         for (i, sub) in subtitle_tracks.iter().enumerate() {
-            has_subtitles = true;
-            let lang = "und"; // We don't have lang in SubtitleTrack yet, default to und
-            let name = &sub.name;
-            let is_default = if i == 0 { "YES" } else { "NO" };
-            let is_autoselect = "YES"; // Always autoselect for now to Ensure player sees them
-
-            // URI for VTT subtitles
-            // Uses the existing VTT endpoint: /{infoHash}/{fileIdx}/subtitles.vtt
-            // But we need to use the sub.id which is the file_idx for the subtitle file
-            let _ = writeln!(
-                m3u,
-                "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"{subs_group_id}\",LANGUAGE=\"{lang}\",NAME=\"{name}\",DEFAULT={is_default},AUTOSELECT={is_autoselect},URI=\"{base_url}/{info_hash}/{sub_id}/subtitles.vtt?{query_str}\"",
-                sub_id = sub.id
-            );
+            alternatives.push(m3u8_rs::AlternativeMedia {
+                media_type: m3u8_rs::AlternativeMediaType::Subtitles,
+                // Uses the existing VTT endpoint: /{infoHash}/{fileIdx}/subtitles.vtt
+                // using sub.id as the subtitle file_idx.
+                uri: Some(format!(
+                    "{base_url}/{info_hash}/{sub_id}/subtitles.vtt?{query_str}",
+                    sub_id = sub.id
+                )),
+                group_id: subs_group_id.to_string(),
+                language: Some("und".to_string()), // SubtitleTrack does not carry lang yet
+                name: sub.name.clone(),
+                default: i == 0,
+                autoselect: true, // Always autoselect to ensure players expose subtitle tracks
+                ..Default::default()
+            });
         }
 
-        // Collect audio streams from probe
         let audio_streams: Vec<&VideoStream> = probe
             .streams
             .iter()
             .filter(|s| s.codec_type == "audio")
             .collect();
 
-        // Generate EXT-X-MEDIA entries for each audio track
-        let audio_group_id = "audio";
         for (i, audio) in audio_streams.iter().enumerate() {
             let lang = audio.lang.as_deref().unwrap_or("und");
-            let fallback_name = format!("Audio {}", i + 1);
-            let name = audio.lang.as_deref().unwrap_or(&fallback_name);
-            let is_default = if i == 0 || audio.is_default {
-                "YES"
-            } else {
-                "NO"
-            };
-            let is_autoselect = is_default;
+            let name = audio
+                .lang
+                .clone()
+                .unwrap_or_else(|| format!("Audio {}", i + 1));
+            let is_default = i == 0 || audio.is_default;
 
             // Use global stream index (audio.index) in URL for robustness
-            let _ = writeln!(
-                m3u,
-                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{audio_group_id}\",LANGUAGE=\"{lang}\",NAME=\"{name}\",DEFAULT={is_default},AUTOSELECT={is_autoselect},URI=\"{base_url}/hlsv2/{info_hash}/{file_idx}/audio-{audio_idx}.m3u8?{query_str}\"",
-                audio_idx = audio.index
-            );
+            alternatives.push(m3u8_rs::AlternativeMedia {
+                media_type: m3u8_rs::AlternativeMediaType::Audio,
+                uri: Some(format!(
+                    "{base_url}/hlsv2/{info_hash}/{file_idx}/audio-{audio_idx}.m3u8?{query_str}",
+                    audio_idx = audio.index
+                )),
+                group_id: audio_group_id.to_string(),
+                language: Some(lang.to_string()),
+                name,
+                default: is_default,
+                autoselect: is_default,
+                ..Default::default()
+            });
         }
 
-        // Video stream with audio group reference
         let bandwidth = if config.video_bitrate.ends_with('M') {
             config
                 .video_bitrate
@@ -439,25 +439,23 @@ impl HlsEngine {
             12_000_000
         };
 
-        // High profile codecs for browser
-        let codecs = "avc1.640028,mp4a.40.2"; // High Profile Level 4.0
+        let variants = vec![m3u8_rs::VariantStream {
+            uri: format!("{base_url}/hlsv2/{info_hash}/{file_idx}/stream-0.m3u8?{query_str}"),
+            bandwidth,
+            codecs: Some("avc1.640028,mp4a.40.2".to_string()), // High Profile Level 4.0
+            audio: (!audio_streams.is_empty()).then(|| audio_group_id.to_string()),
+            subtitles: (!subtitle_tracks.is_empty()).then(|| subs_group_id.to_string()),
+            ..Default::default()
+        }];
 
-        let audio_attr = if audio_streams.is_empty() {
-            String::new()
-        } else {
-            format!(",AUDIO=\"{audio_group_id}\"")
-        };
-        let subs_attr = if has_subtitles {
-            format!(",SUBTITLES=\"{subs_group_id}\"")
-        } else {
-            String::new()
-        };
-        let _ = writeln!(
-            m3u,
-            "#EXT-X-STREAM-INF:BANDWIDTH={bandwidth},CODECS=\"{codecs}\"{audio_attr}{subs_attr}\n{base_url}/hlsv2/{info_hash}/{file_idx}/stream-0.m3u8?{query_str}"
-        );
+        let playlist = m3u8_rs::Playlist::MasterPlaylist(m3u8_rs::MasterPlaylist {
+            version: Some(4),
+            alternatives,
+            variants,
+            ..Default::default()
+        });
 
-        m3u
+        render_playlist(&playlist)
     }
 
     pub fn get_stream_playlist(
@@ -469,41 +467,49 @@ impl HlsEngine {
     ) -> String {
         let segments = Self::get_segments(probe.duration);
 
-        if segments.is_empty() {
+        let media_playlist = if segments.is_empty() {
             // Keep the media playlist reloadable while torrent metadata is still
             // arriving. An empty VOD playlist with ENDLIST makes clients stop.
-            let mut m3u = String::from("#EXTM3U\n");
-            m3u.push_str("#EXT-X-VERSION:3\n");
-            m3u.push_str("#EXT-X-TARGETDURATION:2\n");
-            m3u.push_str("#EXT-X-MEDIA-SEQUENCE:0\n");
-            return m3u;
-        }
-
-        // Calculate max duration for target duration
-        let max_duration = segments
-            .iter()
-            .map(|(_, dur)| dur.ceil() as u32)
-            .max()
-            .unwrap_or(4);
-
-        let mut m3u = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
-        let _ = writeln!(m3u, "#EXT-X-TARGETDURATION:{max_duration}");
-        m3u.push_str("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n");
-
-        // MPEG-TS segments (no init segment required)
-        for (i, (_start, dur)) in segments.iter().enumerate() {
-            let _ = writeln!(m3u, "#EXTINF:{dur:.6},");
-            if let Some(audio_idx) = audio_track_idx {
-                let _ = writeln!(
-                    m3u,
-                    "{segment_base_url}audio-{audio_idx}-{i}.ts?{query_str}"
-                );
-            } else {
-                let _ = writeln!(m3u, "{segment_base_url}{i}.ts?{query_str}");
+            m3u8_rs::MediaPlaylist {
+                version: Some(3),
+                target_duration: 2,
+                ..Default::default()
             }
-        }
-        m3u.push_str("#EXT-X-ENDLIST\n");
-        m3u
+        } else {
+            let max_duration = segments
+                .iter()
+                .map(|(_, dur)| dur.ceil() as u64)
+                .max()
+                .unwrap_or(4);
+
+            let media_segments = segments
+                .into_iter()
+                .enumerate()
+                .map(|(i, (_start, dur))| {
+                    let uri = if let Some(audio_idx) = audio_track_idx {
+                        format!("{segment_base_url}audio-{audio_idx}-{i}.ts?{query_str}")
+                    } else {
+                        format!("{segment_base_url}{i}.ts?{query_str}")
+                    };
+                    m3u8_rs::MediaSegment {
+                        uri,
+                        duration: dur as f32,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+
+            m3u8_rs::MediaPlaylist {
+                version: Some(3),
+                target_duration: max_duration,
+                playlist_type: Some(m3u8_rs::MediaPlaylistType::Vod),
+                segments: media_segments,
+                end_list: true,
+                ..Default::default()
+            }
+        };
+
+        render_playlist(&m3u8_rs::Playlist::MediaPlaylist(media_playlist))
     }
 
     /// Transcode video-only segment for HLS V2
@@ -876,6 +882,14 @@ fn text_mentions_high_bit_depth(value: &str) -> bool {
         || value.contains("yuv444p12")
 }
 
+fn render_playlist(playlist: &m3u8_rs::Playlist) -> String {
+    let mut out = Vec::new();
+    playlist
+        .write_to(&mut out)
+        .expect("writing playlist to Vec<u8> is infallible");
+    String::from_utf8(out).expect("m3u8-rs writes valid UTF-8")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +925,83 @@ mod tests {
         assert!(video_stream(Some("Main 10"), None).is_high_bit_depth_video());
         assert!(video_stream(None, Some("p010le")).is_high_bit_depth_video());
         assert!(!video_stream(Some("High"), Some("yuv420p")).is_high_bit_depth_video());
+    }
+
+    #[test]
+    fn generates_valid_master_playlist() {
+        let probe = ProbeResult {
+            duration: 120.0,
+            container: "matroska".to_string(),
+            streams: vec![
+                video_stream(Some("High"), Some("yuv420p")),
+                VideoStream {
+                    index: 1,
+                    codec_type: "audio".to_string(),
+                    codec_name: "aac".to_string(),
+                    width: None,
+                    height: None,
+                    channels: Some(2),
+                    bitrate: Some(128_000),
+                    fps: None,
+                    lang: Some("eng".to_string()),
+                    is_default: true,
+                    profile: None,
+                    pix_fmt: None,
+                },
+            ],
+        };
+        let subs = vec![SubtitleTrack {
+            id: 2,
+            name: "English".to_string(),
+            size: 1024,
+        }];
+
+        let m3u8 = HlsEngine::get_master_playlist(
+            &probe,
+            "abc123",
+            0,
+            "http://127.0.0.1:11470",
+            "mediaURL=test",
+            &subs,
+        );
+
+        let parsed = m3u8_rs::parse_master_playlist_res(m3u8.as_bytes())
+            .expect("generated master playlist must parse");
+        assert_eq!(parsed.version, Some(4));
+        assert_eq!(parsed.alternatives.len(), 2);
+        assert_eq!(parsed.variants.len(), 1);
+        assert_eq!(
+            parsed.variants[0].uri,
+            "http://127.0.0.1:11470/hlsv2/abc123/0/stream-0.m3u8?mediaURL=test"
+        );
+    }
+
+    #[test]
+    fn generates_valid_stream_playlist() {
+        let probe = ProbeResult {
+            duration: 10.0,
+            container: "matroska".to_string(),
+            streams: vec![video_stream(Some("High"), Some("yuv420p"))],
+        };
+
+        let m3u8 = HlsEngine::get_stream_playlist(&probe, 0, "/hlsv2/abc/0/", None, "q=1");
+        let parsed = m3u8_rs::parse_media_playlist_res(m3u8.as_bytes())
+            .expect("generated media playlist must parse");
+        assert_eq!(parsed.version, Some(3));
+        assert!(parsed.end_list);
+        assert_eq!(parsed.playlist_type, Some(m3u8_rs::MediaPlaylistType::Vod));
+        assert!(!parsed.segments.is_empty());
+
+        let empty_probe = ProbeResult {
+            duration: 0.0,
+            container: "matroska".to_string(),
+            streams: vec![],
+        };
+        let empty_m3u8 =
+            HlsEngine::get_stream_playlist(&empty_probe, 0, "/hlsv2/abc/0/", None, "q=1");
+        let parsed_empty = m3u8_rs::parse_media_playlist_res(empty_m3u8.as_bytes())
+            .expect("empty reloadable media playlist must parse");
+        assert!(!parsed_empty.end_list);
+        assert_eq!(parsed_empty.target_duration, 2);
     }
 }
