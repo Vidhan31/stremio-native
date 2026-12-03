@@ -14,6 +14,7 @@
 # Upstream reference
 
 - Reference bundle of `server.js` at `research/server.js` (6.5 MB). Do not read whole. Search with `rg` and read targeted line ranges.
+- Unpacked modules live in `research/unpacked/` with third-party libraries moved to `research/unpacked/vendor/`. Check `docs/dependency_graph.md` to locate a subsystem before reading individual files, and follow `docs/unpack_server.md` when updating `server.js`.
 - We must maintain API compatibility with upstream `stremio-core`.
 
 # Build environment

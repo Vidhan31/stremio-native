@@ -18,7 +18,6 @@
 
 # Local agent, editor, and automation metadata
 /.agents/
-/docs/
 /skills-lock.json
 /.idea/
 /.vscode/
