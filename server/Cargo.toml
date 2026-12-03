@@ -43,6 +43,8 @@ mime_guess = "2.0.5"
 async-rar = { path = "../bindings/async-rar" }
 lz-str = "0.2.1"
 tempfile = "3.23.0"
+bendy = "0.6.1"
+sha1 = "0.11.0"
 sha2 = "0.11.0"
 semver = "1.0"
 notify = { version = "8.2.2", default-features = false, features = [
