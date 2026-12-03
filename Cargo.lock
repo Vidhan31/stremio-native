@@ -2739,6 +2739,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastjs-regex"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1b4c4b59fcd632762f77b326d281d91a8a29330e5606d7d3c0d3089b3ac645d"
+dependencies = [
+ "regex",
+ "regex-syntax 0.8.12",
+ "regress",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6203,6 +6214,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "parse-torrent-title"
+version = "2.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecce54bb29742db864579bd93d10200459f9db21e6c1e34306fd6cd23dc03044"
+dependencies = [
+ "aho-corasick",
+ "chrono",
+ "fastjs-regex",
+ "indexmap 2.14.2",
+ "regex-syntax 0.8.12",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "password-hash"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7063,6 +7089,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "regress"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7789,6 +7824,7 @@ dependencies = [
  "mimalloc",
  "mime_guess",
  "notify",
+ "parse-torrent-title",
  "regex",
  "reqwest 0.13.5",
  "rustls-platform-verifier",
