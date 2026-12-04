@@ -19,7 +19,7 @@ path = "src/main.rs"
 [dependencies]
 enginefs = { path = "../enginefs", default-features = false }
 axum = "0.8.9"
-http-range-header = "0.4.2"
+http-range-header = "1.1.0"
 tokio = { workspace = true, features = ["full"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace", "fs", "limit"] }
 tracing = { workspace = true }

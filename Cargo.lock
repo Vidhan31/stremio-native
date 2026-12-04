@@ -3602,6 +3602,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
 
 [[package]]
+name = "http-range-header"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9da4ef94fe6551507165b22e3685e13c3bb5fbcabb64d38615c80b44c85d2be"
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7842,7 +7848,7 @@ dependencies = [
  "fslock",
  "futures-util",
  "hex",
- "http-range-header",
+ "http-range-header 1.1.0",
  "if-addrs",
  "jni",
  "lz-str",
@@ -8415,6 +8421,7 @@ dependencies = [
 [[package]]
 name = "stremio-core"
 version = "0.1.0"
+source = "git+https://github.com/Vidhan31/stremio-core.git?rev=7fb155ff838f1425d75b136c2373b6f70af3f108#7fb155ff838f1425d75b136c2373b6f70af3f108"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8460,6 +8467,7 @@ dependencies = [
 [[package]]
 name = "stremio-derive"
 version = "0.1.0"
+source = "git+https://github.com/Vidhan31/stremio-core.git?rev=7fb155ff838f1425d75b136c2373b6f70af3f108#7fb155ff838f1425d75b136c2373b6f70af3f108"
 dependencies = [
  "case",
  "proc-macro-crate 1.3.1",
@@ -8553,6 +8561,7 @@ dependencies = [
 [[package]]
 name = "stremio-watched-bitfield"
 version = "0.1.0"
+source = "git+https://github.com/Vidhan31/stremio-core.git?rev=7fb155ff838f1425d75b136c2373b6f70af3f108#7fb155ff838f1425d75b136c2373b6f70af3f108"
 dependencies = [
  "base64 0.13.1",
  "flate2",
@@ -9243,7 +9252,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "http-range-header",
+ "http-range-header 0.4.2",
  "httpdate",
  "mime",
  "mime_guess",
