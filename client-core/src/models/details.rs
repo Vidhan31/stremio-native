@@ -1,0 +1,1178 @@
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use core_env::DesktopEnv;
+use stremio_core::{
+    models::{
+        common::Loadable,
+        meta_details::{MetaDetails, Selected as DetailsSelected},
+    },
+    runtime::{
+        Runtime, RuntimeAction,
+        msg::{Action, ActionCtx, ActionLoad, ActionMetaDetails},
+    },
+    types::{
+        addon::ResourcePath,
+        resource::{MetaItem, Video},
+    },
+};
+
+use crate::{
+    app_model::AppModel,
+    models::{Fingerprint, SyncFingerprint},
+    navigation::{DetailsPresentation, NavigationController, NavigationIntent},
+    ui::{DetailsSyncView, EpisodeItemView, UiEvent, UiHandle},
+};
+
+static ACTIVE_SEASON: OnceLock<Mutex<i32>> = OnceLock::new();
+static ACTIVE_EPISODE_IDX: OnceLock<Mutex<usize>> = OnceLock::new();
+static EPISODE_SEARCH_QUERY: OnceLock<Mutex<String>> = OnceLock::new();
+static LAST_LOADED_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PENDING_SEASON_SELECTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+thread_local! {
+    static LAST_SYNCED_EPISODES: Cell<Option<SyncFingerprint>> = const { Cell::new(None) };
+}
+
+fn get_active_season() -> &'static Mutex<i32> {
+    ACTIVE_SEASON.get_or_init(|| Mutex::new(1))
+}
+
+fn get_active_episode_idx() -> &'static Mutex<usize> {
+    ACTIVE_EPISODE_IDX.get_or_init(|| Mutex::new(0))
+}
+
+fn get_search_query() -> &'static Mutex<String> {
+    EPISODE_SEARCH_QUERY.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn selected_details_are_ready(model: &AppModel, id: &str) -> bool {
+    model
+        .meta_details
+        .selected
+        .as_ref()
+        .is_some_and(|selected| selected.meta_path.id == id)
+        && model.meta_details.meta_items.iter().any(|resource| {
+            matches!(
+                &resource.content,
+                Some(Loadable::Ready(item)) if item.preview.id == id
+            )
+        })
+}
+
+/// Controller for details-page mutations and metadata projection.
+#[derive(Clone)]
+pub struct DetailsController {
+    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    navigation: NavigationController,
+    ui: UiHandle,
+}
+
+impl DetailsController {
+    /// Creates a details controller bound to the core runtime, navigation, and UI sink.
+    #[must_use]
+    pub fn new(
+        runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+        navigation: NavigationController,
+        ui: UiHandle,
+    ) -> Self {
+        Self {
+            runtime,
+            navigation,
+            ui,
+        }
+    }
+
+    /// Opens the details route and immediately projects cached metadata if ready.
+    pub fn open_details_route(&self, id: &str) {
+        open_details_route(&self.ui, &self.runtime, &self.navigation, id);
+    }
+
+    /// Dispatches details metadata and optional explicit stream selection to core.
+    pub fn load_meta_details_for_video(
+        &self,
+        id: String,
+        media_type: Option<String>,
+        video_id: Option<String>,
+    ) {
+        load_meta_details_for_video(&self.runtime, id, media_type, video_id);
+    }
+
+    /// Toggles the active title in the user's library.
+    pub fn toggle_library(&self) {
+        let rt = Arc::clone(&self.runtime);
+        tokio::spawn(async move {
+            let Ok(model) = rt.model() else {
+                return;
+            };
+            let Some(selected) = &model.meta_details.selected else {
+                return;
+            };
+            let id = selected.meta_path.id.clone();
+            let meta_preview =
+                model
+                    .meta_details
+                    .meta_items
+                    .iter()
+                    .find_map(|resource| match &resource.content {
+                        Some(Loadable::Ready(meta_item)) if meta_item.preview.id == id => {
+                            Some(meta_item.preview.clone())
+                        }
+                        _ => None,
+                    });
+
+            let is_in_library = model
+                .ctx
+                .library
+                .items
+                .get(&id)
+                .is_some_and(|item| !item.removed);
+            drop(model);
+
+            if is_in_library {
+                rt.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::Ctx(ActionCtx::RemoveFromLibrary(id)),
+                });
+            } else if let Some(preview) = meta_preview {
+                rt.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::Ctx(ActionCtx::AddToLibrary(preview)),
+                });
+            }
+        });
+    }
+
+    /// Toggles the watched flag for the active title.
+    pub fn toggle_watched(&self) {
+        let is_watched = self
+            .runtime
+            .model()
+            .ok()
+            .and_then(|model| model.meta_details.library_item.clone())
+            .is_some_and(|item| item.watched());
+        self.runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::MetaDetails(ActionMetaDetails::MarkAsWatched(!is_watched)),
+        });
+    }
+
+    /// Updates new-episode notification preferences for the active library item.
+    pub fn notifications_changed(&self, enabled: bool) {
+        let item_id = self.runtime.model().ok().and_then(|model| {
+            model
+                .meta_details
+                .library_item
+                .as_ref()
+                .map(|item| item.id.clone())
+        });
+        if let Some(item_id) = item_id {
+            self.runtime.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::ToggleLibraryItemNotifications(item_id, !enabled)),
+            });
+        }
+    }
+
+    /// Switches the active series season and reprojects cached episodes immediately.
+    pub fn season_changed(&self, season: i32) {
+        *get_active_season()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = season;
+        *get_active_episode_idx()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+
+        self.sync_from_runtime();
+    }
+
+    /// Steps the active series season backward (`direction < 0`) or forward.
+    pub fn season_step(&self, direction: i32) {
+        let seasons = self.runtime.model().ok().and_then(|model| {
+            let selected_id = model
+                .meta_details
+                .selected
+                .as_ref()
+                .map(|selected| selected.meta_path.id.as_str())?;
+            model
+                .meta_details
+                .meta_items
+                .iter()
+                .find_map(|resource| match &resource.content {
+                    Some(Loadable::Ready(meta)) if meta.preview.id == selected_id => {
+                        Some(ordered_series_seasons(meta))
+                    }
+                    _ => None,
+                })
+        });
+        let Some(seasons) = seasons else {
+            return;
+        };
+        let current = *get_active_season()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let season = adjacent_series_season(&seasons, current, direction);
+        if season != current {
+            self.ui.emit(UiEvent::DetailsActiveSeason(season));
+            self.season_changed(season);
+        }
+    }
+
+    /// Selects an episode index and reloads streams for `video_id`.
+    pub fn episode_changed(&self, episode_idx: i32, video_id: String) {
+        if let Ok(idx) = usize::try_from(episode_idx) {
+            *get_active_episode_idx()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = idx;
+        }
+        let rt = Arc::clone(&self.runtime);
+        tokio::spawn(async move {
+            reload_stream_for_video(&rt, video_id);
+        });
+    }
+
+    /// Resolves and loads streams for a manually entered `(season, episode)` pair.
+    pub fn manual_episode_selected(&self, season: i32, episode: i32) {
+        if episode < 1 || season < 0 {
+            return;
+        }
+        let video_id =
+            self.runtime.model().ok().and_then(|model| {
+                let selected = model.meta_details.selected.as_ref()?;
+                let ready_meta = model.meta_details.meta_items.iter().find_map(|resource| {
+                    match &resource.content {
+                        Some(Loadable::Ready(meta)) if meta.preview.id == selected.meta_path.id => {
+                            Some(meta)
+                        }
+                        _ => None,
+                    }
+                });
+                ready_meta
+                    .and_then(|meta| {
+                        meta.videos.iter().find_map(|video| {
+                            video.series_info.as_ref().and_then(|info| {
+                                (info.season as i32 == season && info.episode as i32 == episode)
+                                    .then(|| video.id.clone())
+                            })
+                        })
+                    })
+                    .or_else(|| Some(format!("{}:{season}:{episode}", selected.meta_path.id)))
+            });
+        if let Some(video_id) = video_id {
+            reload_stream_for_video(&self.runtime, video_id);
+        }
+    }
+
+    /// Updates the episode filter query and reprojects the filtered episode list.
+    pub fn episode_search_changed(&self, query: &str) {
+        *get_search_query()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = query.to_owned();
+        self.sync_from_runtime();
+    }
+
+    /// Toggles the watched state for a single episode by `video_id`.
+    pub fn toggle_episode_watched(&self, video_id: String) {
+        let rt = Arc::clone(&self.runtime);
+        tokio::spawn(async move {
+            let Ok(model) = rt.model() else {
+                return;
+            };
+            let target_video = model.meta_details.meta_items.iter().find_map(|resource| {
+                if let Some(Loadable::Ready(meta_item)) = &resource.content {
+                    meta_item
+                        .videos
+                        .iter()
+                        .find(|video| video.id == video_id)
+                        .cloned()
+                } else {
+                    None
+                }
+            });
+
+            if let Some(video) = target_video {
+                let is_watched = model
+                    .meta_details
+                    .watched
+                    .as_ref()
+                    .is_some_and(|watched| watched.get_video(&video.id));
+                drop(model);
+
+                rt.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::MetaDetails(ActionMetaDetails::MarkVideoAsWatched(
+                        video,
+                        !is_watched,
+                    )),
+                });
+            }
+        });
+    }
+
+    /// Toggles watched state for every episode in `season`.
+    pub fn toggle_season_watched(&self, season: i32) {
+        let rt = Arc::clone(&self.runtime);
+        tokio::spawn(async move {
+            let Ok(model) = rt.model() else {
+                return;
+            };
+            let all_watched = model.meta_details.selected.as_ref().and_then(|selected| {
+                let meta =
+                    model.meta_details.meta_items.iter().find_map(|resource| {
+                        match &resource.content {
+                            Some(Loadable::Ready(item))
+                                if item.preview.id == selected.meta_path.id =>
+                            {
+                                Some(item)
+                            }
+                            _ => None,
+                        }
+                    })?;
+                let is_target_season = |video: &&Video| {
+                    video
+                        .series_info
+                        .as_ref()
+                        .is_some_and(|info| info.season as i32 == season)
+                };
+                let has_videos = meta.videos.iter().any(|video| is_target_season(&video));
+                has_videos.then(|| {
+                    model.meta_details.watched.as_ref().is_some_and(|watched| {
+                        meta.videos
+                            .iter()
+                            .filter(is_target_season)
+                            .all(|video| watched.get_video(&video.id))
+                    })
+                })
+            });
+            drop(model);
+
+            if let Some(all_watched) = all_watched {
+                rt.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::MetaDetails(ActionMetaDetails::MarkSeasonAsWatched(
+                        season as u32,
+                        !all_watched,
+                    )),
+                });
+            }
+        });
+    }
+
+    /// Copies the Stremio web share link to the OS clipboard.
+    pub fn share_copy(&self, share_url: &str) {
+        if let Err(error) = arboard::Clipboard::new()
+            .and_then(|mut clipboard| clipboard.set_text(share_url.to_owned()))
+        {
+            tracing::warn!(%error, "failed to copy details share link");
+        }
+    }
+
+    /// Opens the social sharing URL for `platform` in the system browser.
+    pub fn share_social(&self, platform: &str, share_url: &str) {
+        let base = match platform {
+            "facebook" => "https://www.facebook.com/sharer/sharer.php",
+            "x" => "https://twitter.com/intent/tweet",
+            "reddit" => "https://www.reddit.com/submit",
+            _ => return,
+        };
+        let Ok(mut url) = url::Url::parse(base) else {
+            return;
+        };
+        url.query_pairs_mut().append_pair("url", share_url);
+        if let Err(error) = open::that(url.as_str()) {
+            tracing::warn!(%error, %platform, "failed to open details share URL");
+        }
+    }
+
+    /// Reprojects the active `MetaDetails` slice into a [`DetailsSyncView`].
+    pub fn sync(&self, meta_details: &MetaDetails, is_in_library: bool) {
+        sync(meta_details, is_in_library, &self.navigation, &self.ui);
+    }
+
+    fn sync_from_runtime(&self) {
+        let Ok(model) = self.runtime.model() else {
+            return;
+        };
+        let is_in_library = model
+            .meta_details
+            .selected
+            .as_ref()
+            .is_some_and(|selected| {
+                model
+                    .ctx
+                    .library
+                    .items
+                    .get(&selected.meta_path.id)
+                    .is_some_and(|item| !item.removed)
+            });
+        self.sync(&model.meta_details, is_in_library);
+    }
+}
+
+/// Opens the full details route and immediately reprojects a matching cached
+/// selection. Core may intentionally emit no state change for a cached reload,
+/// so every navigation entry point must use this instead of waiting for an
+/// event that may never arrive.
+pub fn open_details_route(
+    ui: &UiHandle,
+    rt: &Arc<Runtime<DesktopEnv, AppModel>>,
+    navigation: &NavigationController,
+    id: &str,
+) {
+    *PENDING_SEASON_SELECTION_ID
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.to_owned());
+    let transition = navigation.dispatch(NavigationIntent::OpenDetails {
+        media_id: id.to_owned(),
+    });
+    if transition.changed {
+        ui.emit(UiEvent::NavigationChanged(transition.after));
+    }
+
+    let ready = rt.model().ok().is_some_and(|model| {
+        if !selected_details_are_ready(&model, id) {
+            return false;
+        }
+        let is_in_library = model
+            .ctx
+            .library
+            .items
+            .get(id)
+            .is_some_and(|item| !item.removed);
+        sync(&model.meta_details, is_in_library, navigation, ui);
+        true
+    });
+    ui.emit(UiEvent::DetailsLoading(!ready));
+}
+
+pub fn load_meta_details_for_video(
+    rt: &Arc<Runtime<DesktopEnv, AppModel>>,
+    id: String,
+    media_type: Option<String>,
+    video_id: Option<String>,
+) {
+    let r_type = match media_type.filter(|value| !value.is_empty()) {
+        Some(media_type) => media_type,
+        None => rt
+            .model()
+            .ok()
+            .and_then(|model| {
+                model
+                    .discover
+                    .selected
+                    .as_ref()
+                    .map(|selected| selected.request.path.r#type.clone())
+            })
+            .unwrap_or_else(|| "movie".to_owned()),
+    };
+
+    let meta_path = ResourcePath {
+        resource: "meta".to_owned(),
+        r#type: r_type,
+        id,
+        extra: vec![],
+    };
+
+    rt.dispatch(RuntimeAction {
+        field: None,
+        action: Action::Load(ActionLoad::MetaDetails(details_selection(
+            meta_path, video_id,
+        ))),
+    });
+}
+
+/// Match the web adapter's details route contract: an explicit video opens
+/// that video's streams, while a metadata-only route lets Core select the
+/// appropriate video after the metadata response arrives.
+fn details_selection(meta_path: ResourcePath, video_id: Option<String>) -> DetailsSelected {
+    let stream_path = video_id
+        .filter(|value| !value.is_empty())
+        .map(|id| ResourcePath {
+            resource: "stream".to_owned(),
+            r#type: meta_path.r#type.clone(),
+            id,
+            extra: vec![],
+        });
+
+    DetailsSelected {
+        meta_path,
+        stream_path,
+        guess_stream: true,
+    }
+}
+
+fn reload_stream_for_video(rt: &Arc<Runtime<DesktopEnv, AppModel>>, video_id: String) {
+    let Ok(model) = rt.model() else {
+        return;
+    };
+    let meta_path = model
+        .meta_details
+        .selected
+        .as_ref()
+        .map(|selected| selected.meta_path.clone())
+        .or_else(|| {
+            let selected = model.player.selected.as_ref()?;
+            let meta_request = selected.meta_request.as_ref()?;
+            Some(meta_request.path.clone())
+        })
+        .or_else(|| {
+            let meta_item = model.player.meta_item.as_ref()?.content.as_ref()?.ready()?;
+            Some(ResourcePath {
+                resource: "meta".to_owned(),
+                r#type: meta_item.preview.r#type.clone(),
+                id: meta_item.preview.id.clone(),
+                extra: Vec::new(),
+            })
+        });
+    drop(model);
+
+    if let Some(meta_path) = meta_path {
+        rt.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::MetaDetails(details_selection(
+                meta_path,
+                Some(video_id),
+            ))),
+        });
+    }
+}
+
+#[must_use]
+pub(crate) fn ordered_series_seasons(meta: &MetaItem) -> Vec<i32> {
+    let mut seasons = meta
+        .videos
+        .iter()
+        .filter_map(|video| video.series_info.as_ref().map(|info| info.season as i32))
+        .collect::<Vec<_>>();
+    seasons.sort_unstable_by_key(|season| if *season == 0 { i32::MAX } else { *season });
+    seasons.dedup();
+    seasons
+}
+
+#[must_use]
+pub(crate) fn adjacent_series_season(seasons: &[i32], current: i32, direction: i32) -> i32 {
+    let current_index = seasons
+        .iter()
+        .position(|season| *season == current)
+        .unwrap_or_default();
+    let next_index = if direction < 0 {
+        current_index.saturating_sub(1)
+    } else {
+        (current_index + 1).min(seasons.len().saturating_sub(1))
+    };
+    seasons.get(next_index).copied().unwrap_or(current)
+}
+
+#[must_use]
+fn preferred_series_season(seasons: &[i32], resumed_season: Option<i32>) -> Option<i32> {
+    resumed_season
+        .filter(|season| *season != 0 && seasons.contains(season))
+        .or_else(|| seasons.iter().copied().find(|season| *season != 0))
+        .or_else(|| seasons.first().copied())
+}
+
+#[must_use]
+pub(crate) fn series_videos(meta: &MetaItem, season: i32) -> Vec<&Video> {
+    let mut videos = meta
+        .videos
+        .iter()
+        .filter(|video| {
+            video
+                .series_info
+                .as_ref()
+                .is_some_and(|info| info.season as i32 == season)
+        })
+        .collect::<Vec<_>>();
+    videos.sort_unstable_by(|left, right| {
+        left.series_info
+            .as_ref()
+            .map(|info| info.episode)
+            .unwrap_or_default()
+            .cmp(
+                &right
+                    .series_info
+                    .as_ref()
+                    .map(|info| info.episode)
+                    .unwrap_or_default(),
+            )
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    videos
+}
+
+fn category_matches(category: &str, candidates: &[&str]) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| category.eq_ignore_ascii_case(candidate))
+}
+
+fn projected_links(meta: &MetaItem, categories: &[&str]) -> Vec<String> {
+    meta.preview
+        .links
+        .iter()
+        .filter(|link| category_matches(&link.category, categories))
+        .map(|link| link.name.clone())
+        .collect()
+}
+
+/// Fingerprint only the details state projected by [`sync()`]. Stream addon
+/// results are deliberately excluded: they update the stream selector, but do
+/// not require cloning and rebuilding all metadata, chips, seasons, and
+/// episodes for every individual addon response.
+pub(crate) fn projection_fingerprint(
+    meta_details: &MetaDetails,
+    is_in_library: bool,
+    presentation: DetailsPresentation,
+) -> SyncFingerprint {
+    let mut fingerprint = Fingerprint::new();
+    fingerprint.bool(is_in_library);
+    fingerprint.u64(match presentation {
+        DetailsPresentation::Preview => 0,
+        DetailsPresentation::Full => 1,
+    });
+
+    if let Some(selected) = &meta_details.selected {
+        fingerprint.bool(true);
+        fingerprint.str(&selected.meta_path.r#type);
+        fingerprint.str(&selected.meta_path.id);
+        fingerprint.optional_str(selected.stream_path.as_ref().map(|path| path.id.as_str()));
+    } else {
+        fingerprint.bool(false);
+    }
+
+    fingerprint.bool(
+        meta_details
+            .library_item
+            .as_ref()
+            .is_some_and(|item| item.watched()),
+    );
+    fingerprint.bool(
+        meta_details
+            .library_item
+            .as_ref()
+            .is_none_or(|item| !item.state.no_notif),
+    );
+    fingerprint.optional_str(
+        meta_details
+            .library_item
+            .as_ref()
+            .and_then(|item| item.state.video_id.as_deref()),
+    );
+    fingerprint.u64(
+        meta_details
+            .library_item
+            .as_ref()
+            .map(|item| item.progress().to_bits())
+            .unwrap_or_default(),
+    );
+    fingerprint.usize(meta_details.meta_items.len());
+    for resource in &meta_details.meta_items {
+        fingerprint.str(resource.request.base.as_str());
+        fingerprint.str(&resource.request.path.r#type);
+        fingerprint.str(&resource.request.path.id);
+        match &resource.content {
+            None => fingerprint.u64(0),
+            Some(Loadable::Loading) => fingerprint.u64(1),
+            Some(Loadable::Err(_)) => fingerprint.u64(2),
+            Some(Loadable::Ready(meta)) => {
+                fingerprint.u64(3);
+                fingerprint.str(&meta.preview.id);
+                fingerprint.str(&meta.preview.name);
+                fingerprint.optional_str(meta.preview.logo.as_ref().map(url::Url::as_str));
+                fingerprint.optional_str(meta.preview.description.as_deref());
+                fingerprint.optional_str(meta.preview.release_info.as_deref());
+                fingerprint.optional_str(meta.preview.runtime.as_deref());
+                fingerprint.optional_str(meta.preview.poster.as_ref().map(url::Url::as_str));
+                fingerprint.optional_str(meta.preview.background.as_ref().map(url::Url::as_str));
+                fingerprint.bool(!meta.preview.trailer_streams.is_empty());
+                if let Some(released) = meta.preview.released {
+                    fingerprint.bool(true);
+                    fingerprint.u64(released.timestamp_millis() as u64);
+                } else {
+                    fingerprint.bool(false);
+                }
+                for link in &meta.preview.links {
+                    fingerprint.str(&link.category);
+                    fingerprint.str(&link.name);
+                }
+                fingerprint.usize(meta.videos.len());
+                for video in &meta.videos {
+                    fingerprint.str(&video.id);
+                    fingerprint.str(&video.title);
+                    fingerprint.optional_str(video.thumbnail.as_deref());
+                    if let Some(released) = video.released {
+                        fingerprint.bool(true);
+                        fingerprint.u64(released.timestamp_millis() as u64);
+                    } else {
+                        fingerprint.bool(false);
+                    }
+                    if let Some(series_info) = &video.series_info {
+                        fingerprint.bool(true);
+                        fingerprint.u64(u64::from(series_info.season));
+                        fingerprint.u64(u64::from(series_info.episode));
+                    } else {
+                        fingerprint.bool(false);
+                    }
+                    fingerprint.bool(
+                        meta_details
+                            .watched
+                            .as_ref()
+                            .is_some_and(|watched| watched.get_video(&video.id)),
+                    );
+                }
+            }
+        }
+    }
+
+    fingerprint.u64(
+        *get_active_season()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) as u64,
+    );
+    fingerprint.usize(
+        *get_active_episode_idx()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let query = get_search_query()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fingerprint.str(&query);
+    fingerprint.finish()
+}
+
+/// Projects `meta_details` into [`UiEvent::DetailsSynced`] via `ui`.
+#[tracing::instrument(skip_all)]
+pub fn sync(
+    meta_details: &MetaDetails,
+    is_in_library: bool,
+    navigation: &NavigationController,
+    ui: &UiHandle,
+) {
+    if let Some(view) = build_sync(meta_details, is_in_library, navigation, ui) {
+        ui.emit(UiEvent::DetailsLoading(false));
+        ui.emit(UiEvent::DetailsSynced(view));
+    }
+}
+
+/// Builds a [`DetailsSyncView`] snapshot and triggers enrichment/rating side
+/// effects when navigating into a new full details item.
+pub fn build_sync(
+    meta_details: &MetaDetails,
+    is_in_library: bool,
+    navigation: &NavigationController,
+    ui: &UiHandle,
+) -> Option<DetailsSyncView> {
+    let selected = meta_details.selected.as_ref()?;
+    let selected_id = selected.meta_path.id.as_str();
+    let encoded_type: String =
+        url::form_urlencoded::byte_serialize(selected.meta_path.r#type.as_bytes()).collect();
+    let encoded_id: String =
+        url::form_urlencoded::byte_serialize(selected.meta_path.id.as_bytes()).collect();
+    let share_url = format!("https://web.stremio.com/#/detail/{encoded_type}/{encoded_id}");
+
+    let Some(presentation) = navigation.details_presentation(selected_id) else {
+        tracing::debug!(%selected_id, "discarding metadata for an inactive route");
+        return None;
+    };
+
+    let _span = tracing::info_span!("extract_meta_resource").entered();
+    let meta_item =
+        meta_details
+            .meta_items
+            .iter()
+            .find_map(|resource| match &resource.content {
+                Some(Loadable::Ready(item)) if item.preview.id == selected_id => Some(item),
+                _ => None,
+            })?;
+    let title = meta_item.preview.name.clone();
+    let description = meta_item.preview.description.clone().unwrap_or_default();
+    let year = meta_item
+        .preview
+        .release_info
+        .as_deref()
+        .map(Cow::Borrowed)
+        .or_else(|| {
+            meta_item
+                .preview
+                .released
+                .map(|date| Cow::Owned(date.format("%Y").to_string()))
+        })
+        .unwrap_or(Cow::Borrowed(""))
+        .into_owned();
+    let runtime = meta_item.preview.runtime.clone().unwrap_or_default();
+    let rating = meta_item
+        .preview
+        .links
+        .iter()
+        .find(|link| category_matches(&link.category, &["imdb"]))
+        .map(|link| link.name.clone())
+        .unwrap_or_default();
+    drop(_span);
+
+    let poster_url = meta_item
+        .preview
+        .poster
+        .as_ref()
+        .map(url::Url::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let poster = crate::image_cache::get_poster_image(meta_item.preview.poster.as_ref());
+    let logo_url = meta_item
+        .preview
+        .logo
+        .as_ref()
+        .map(url::Url::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let logo = crate::image_cache::get_poster_image(meta_item.preview.logo.as_ref());
+    let background_ref = meta_item
+        .preview
+        .background
+        .as_ref()
+        .or(meta_item.preview.poster.as_ref());
+    let background_url = background_ref
+        .map(url::Url::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let background = crate::image_cache::get_poster_image(background_ref);
+    let has_trailer = !meta_item.preview.trailer_streams.is_empty();
+    let genres = projected_links(meta_item, &["genre", "genres"]);
+    let cast = projected_links(meta_item, &["actor", "actors", "cast"]);
+    let directors = projected_links(meta_item, &["director", "directors"]);
+    let is_watched = meta_details
+        .library_item
+        .as_ref()
+        .is_some_and(|item| item.watched());
+    let notifications_enabled = meta_details
+        .library_item
+        .as_ref()
+        .is_none_or(|item| !item.state.no_notif);
+
+    if presentation == DetailsPresentation::Preview {
+        let _span = tracing::info_span!("sync_preview_panel").entered();
+        return Some(DetailsSyncView {
+            presentation,
+            share_url,
+            title,
+            description,
+            year,
+            runtime,
+            rating,
+            poster_url,
+            poster,
+            logo_url,
+            logo,
+            background_url,
+            background,
+            has_trailer,
+            genres,
+            cast,
+            directors,
+            is_in_library,
+            is_watched,
+            notifications_enabled,
+            is_series: false,
+            route_reset: false,
+            seasons: Vec::new(),
+            active_season: 1,
+            episode_names: Vec::new(),
+            active_episode_idx: 0,
+            episodes: None,
+        });
+    }
+
+    let _span = tracing::info_span!("sync_full_details").entered();
+    let is_series = selected.meta_path.r#type == "series";
+
+    let id_changed = {
+        let mut last_id_guard = LAST_LOADED_ID
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last_id_guard.as_deref() != Some(selected_id) {
+            *last_id_guard = Some(selected_id.to_owned());
+            true
+        } else {
+            false
+        }
+    };
+    let route_opened = {
+        let mut pending = PENDING_SEASON_SELECTION_ID
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.as_deref() == Some(selected_id) {
+            *pending = None;
+            true
+        } else {
+            false
+        }
+    };
+
+    if id_changed {
+        crate::metadata_enrichment::request(ui.clone(), selected_id.to_owned());
+        let is_anime = selected_id.starts_with("kitsu:")
+            || meta_item.preview.r#type.eq_ignore_ascii_case("anime")
+            || meta_item.preview.links.iter().any(|link| {
+                category_matches(&link.category, &["genre", "genres"])
+                    && (link.name.eq_ignore_ascii_case("anime")
+                        || link.name.eq_ignore_ascii_case("animation"))
+            });
+        let release_year = meta_item.preview.release_info.clone().or_else(|| {
+            meta_item
+                .preview
+                .released
+                .map(|date| date.format("%Y").to_string())
+        });
+        crate::ratings::fetch_and_project(
+            ui.clone(),
+            selected_id.to_owned(),
+            meta_item.preview.name.clone(),
+            release_year,
+            is_series,
+            is_anime,
+        );
+    }
+
+    let route_reset = id_changed || route_opened;
+    if route_reset {
+        let resumed_season = meta_details
+            .library_item
+            .as_ref()
+            .and_then(|item| item.state.video_id.as_deref())
+            .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
+            .and_then(|video| video.series_info.as_ref())
+            .map(|info| info.season as i32);
+        let preferred_season = is_series
+            .then(|| preferred_series_season(&ordered_series_seasons(meta_item), resumed_season))
+            .flatten()
+            .unwrap_or(1);
+        *get_active_season()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = preferred_season;
+        *get_active_episode_idx()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+        if let Ok(mut query) = get_search_query().lock() {
+            query.clear();
+        }
+        LAST_SYNCED_EPISODES.with(|cache| {
+            cache.set(None);
+        });
+    }
+
+    let mut episode_views = Vec::new();
+    let mut episode_fingerprint = Fingerprint::new();
+    let mut seasons = Vec::new();
+    let mut active_season = *get_active_season()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut episode_names = Vec::new();
+    let mut active_episode_idx = 0_i32;
+
+    if is_series {
+        seasons = ordered_series_seasons(meta_item);
+        active_season = {
+            let mut season = get_active_season()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !seasons.contains(&*season) {
+                *season = preferred_series_season(&seasons, None).unwrap_or(1);
+            }
+            *season
+        };
+        let videos_for_active_season = series_videos(meta_item, active_season);
+
+        episode_names = videos_for_active_season
+            .iter()
+            .map(|video| {
+                let ep_num = video
+                    .series_info
+                    .as_ref()
+                    .map(|info| info.episode)
+                    .unwrap_or(0);
+                format!("Episode {ep_num}: {}", video.title)
+            })
+            .collect();
+
+        active_episode_idx = {
+            let mut ep = get_active_episode_idx()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *ep >= videos_for_active_season.len() {
+                *ep = 0;
+            }
+            *ep as i32
+        };
+
+        let search_query = get_search_query()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .to_lowercase();
+        let now = chrono::Utc::now();
+
+        for video in &videos_for_active_season {
+            let ep_num = video
+                .series_info
+                .as_ref()
+                .map(|info| info.episode)
+                .unwrap_or(0);
+            let released_str = video
+                .released
+                .map(|dt| dt.format("%b %d, %Y").to_string())
+                .unwrap_or_default();
+
+            if !search_query.is_empty() {
+                let matches_title = video.title.to_lowercase().contains(&search_query);
+                let matches_num = ep_num.to_string().contains(&search_query);
+                let matches_released = released_str.to_lowercase().contains(&search_query);
+                if !matches_title && !matches_num && !matches_released {
+                    continue;
+                }
+            }
+
+            let is_ep_watched = meta_details
+                .watched
+                .as_ref()
+                .is_some_and(|watched| watched.get_video(&video.id));
+            let is_scheduled = meta_item.preview.behavior_hints.has_scheduled_videos;
+            let is_upcoming = is_scheduled && video.released.is_some_and(|released| released > now);
+            let progress = meta_details
+                .library_item
+                .as_ref()
+                .filter(|item| item.state.video_id.as_deref() == Some(video.id.as_str()))
+                .map(|item| item.progress() as f32)
+                .unwrap_or_default();
+
+            let thumb_url = video
+                .thumbnail
+                .as_ref()
+                .and_then(|url_str| url::Url::parse(url_str).ok());
+            let thumb_img = crate::image_cache::get_poster_image(thumb_url.as_ref());
+
+            episode_fingerprint.str(&video.id);
+            episode_fingerprint.str(&video.title);
+            episode_fingerprint.str(&released_str);
+            episode_fingerprint.optional_str(thumb_url.as_ref().map(url::Url::as_str));
+            episode_fingerprint.u64(active_season as u64);
+            episode_fingerprint.u64(u64::from(ep_num));
+            episode_fingerprint.bool(is_upcoming);
+            episode_fingerprint.bool(is_ep_watched);
+            episode_fingerprint.bool(is_scheduled);
+            episode_fingerprint.u64(u64::from(progress.to_bits()));
+
+            episode_views.push(EpisodeItemView {
+                id: video.id.clone(),
+                title: video.title.clone(),
+                released: released_str,
+                thumbnail_url: thumb_url
+                    .as_ref()
+                    .map(url::Url::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                thumbnail: thumb_img,
+                season: active_season,
+                episode_num: ep_num as i32,
+                is_upcoming,
+                is_watched: is_ep_watched,
+                is_scheduled,
+                progress,
+                can_play: false,
+            });
+        }
+    }
+
+    let episode_fingerprint = episode_fingerprint.finish();
+    let episodes_changed = LAST_SYNCED_EPISODES.with(|cache| {
+        let changed = cache.get() != Some(episode_fingerprint);
+        if changed {
+            cache.set(Some(episode_fingerprint));
+        }
+        changed
+    });
+
+    Some(DetailsSyncView {
+        presentation,
+        share_url,
+        title,
+        description,
+        year,
+        runtime,
+        rating,
+        poster_url,
+        poster,
+        logo_url,
+        logo,
+        background_url,
+        background,
+        has_trailer,
+        genres,
+        cast,
+        directors,
+        is_in_library,
+        is_watched,
+        notifications_enabled,
+        is_series,
+        route_reset,
+        seasons,
+        active_season,
+        episode_names,
+        active_episode_idx,
+        episodes: episodes_changed.then_some(episode_views),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta_path() -> ResourcePath {
+        ResourcePath {
+            resource: "meta".to_owned(),
+            r#type: "series".to_owned(),
+            id: "series-id".to_owned(),
+            extra: vec![],
+        }
+    }
+
+    #[test]
+    fn metadata_route_leaves_stream_selection_to_core() {
+        let selected = details_selection(meta_path(), None);
+
+        assert!(selected.stream_path.is_none());
+        assert!(selected.guess_stream);
+    }
+
+    #[test]
+    fn explicit_video_route_preserves_episode_identity() {
+        let selected = details_selection(meta_path(), Some("series-id:2:4".to_owned()));
+        let stream_path = selected.stream_path.expect("explicit stream path");
+
+        assert_eq!(stream_path.r#type, "series");
+        assert_eq!(stream_path.id, "series-id:2:4");
+        assert!(selected.guess_stream);
+    }
+
+    #[test]
+    fn preferred_season_uses_resume_then_first_non_special() {
+        let seasons = [1, 2, 3, 0];
+
+        assert_eq!(preferred_series_season(&seasons, Some(3)), Some(3));
+        assert_eq!(preferred_series_season(&seasons, Some(9)), Some(1));
+        assert_eq!(preferred_series_season(&[0], Some(0)), Some(0));
+    }
+
+    #[test]
+    fn season_steps_follow_core_order_including_specials() {
+        let seasons = [1, 3, 0];
+
+        assert_eq!(adjacent_series_season(&seasons, 1, 1), 3);
+        assert_eq!(adjacent_series_season(&seasons, 3, 1), 0);
+        assert_eq!(adjacent_series_season(&seasons, 0, 1), 0);
+        assert_eq!(adjacent_series_season(&seasons, 1, -1), 1);
+    }
+}

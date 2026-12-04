@@ -1,0 +1,326 @@
+use std::sync::{Arc, Mutex, OnceLock};
+
+use core_env::DesktopEnv;
+use stremio_core::{
+    models::{
+        catalogs_with_extra::CatalogsWithExtra, continue_watching_preview::ContinueWatchingPreview,
+    },
+    runtime::{
+        Runtime, RuntimeAction,
+        msg::{Action, ActionCtx, ActionLoad},
+    },
+    types::{addon::Descriptor, streams::StreamsItemKey},
+};
+use url::Url;
+
+use crate::{
+    app_model::AppModel,
+    models::{
+        CatalogScope, Fingerprint, SyncFingerprint, catalog_name_index,
+        fingerprint_catalog_projection, library_details_video_id, project_catalog_section,
+        queue_visible_catalog, spawn_catalog_visibility_loader, sync_fingerprint_changed,
+    },
+    navigation::NavigationController,
+    ui::{BoardSectionView, BoardSyncView, MediaCardView, UiEvent, UiHandle},
+};
+
+static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
+
+#[derive(Clone)]
+pub struct BoardController {
+    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    navigation: NavigationController,
+    ui: UiHandle,
+    catalog_loader: tokio::sync::mpsc::Sender<usize>,
+}
+
+impl BoardController {
+    #[must_use]
+    pub fn new(
+        runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+        navigation: NavigationController,
+        ui: UiHandle,
+    ) -> Self {
+        let catalog_loader = spawn_catalog_visibility_loader(&runtime, CatalogScope::Board);
+        Self {
+            runtime,
+            navigation,
+            ui,
+            catalog_loader,
+        }
+    }
+
+    pub fn catalog_visible(&self, index: i32) {
+        queue_visible_catalog(&self.catalog_loader, index);
+    }
+
+    pub fn select_item(&self, id: String, media_type: String, video_id: String) {
+        crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
+        let video_id = (!video_id.is_empty()).then_some(video_id);
+        crate::models::details::load_meta_details_for_video(
+            &self.runtime,
+            id,
+            Some(media_type),
+            video_id,
+        );
+    }
+
+    pub fn remove_continue_watching(&self, id: String) {
+        let rt = Arc::clone(&self.runtime);
+        tokio::spawn(async move {
+            rt.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::RewindLibraryItem(id.clone())),
+            });
+            rt.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::DismissNotificationItem(id)),
+            });
+        });
+    }
+
+    pub fn see_all_continue_watching(&self) {
+        self.ui
+            .emit(UiEvent::SelectTab(crate::navigation::Tab::Library));
+    }
+
+    pub fn see_all_catalog(&self, catalog_index: i32) {
+        let Ok(catalog_index) = usize::try_from(catalog_index) else {
+            return;
+        };
+        let request = self.runtime.model().ok().and_then(|model| {
+            model
+                .board
+                .catalogs
+                .get(catalog_index)
+                .and_then(|catalog| catalog.first())
+                .map(|page| page.request.clone())
+        });
+        let Some(request) = request else {
+            tracing::warn!(catalog_index, "cannot navigate to a missing Board catalog");
+            return;
+        };
+        self.runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::CatalogWithFilters(Some(
+                stremio_core::models::catalog_with_filters::Selected { request },
+            ))),
+        });
+        self.ui
+            .emit(UiEvent::SelectTab(crate::navigation::Tab::Discover));
+    }
+
+    pub fn play_item(&self, id: String) {
+        let play_info = self.runtime.model().ok().and_then(|model| {
+            model
+                .continue_watching_preview
+                .items
+                .iter()
+                .find(|i| i.library_item.id == id)
+                .map(|item| {
+                    let video_id = library_details_video_id(
+                        item.library_item.state.video_id.as_deref(),
+                        item.library_item.state.time_offset,
+                        item.library_item.behavior_hints.default_video_id.as_deref(),
+                        false,
+                    );
+                    let saved_stream = item
+                        .library_item
+                        .state
+                        .video_id
+                        .as_ref()
+                        .and_then(|video_id| {
+                            model.ctx.streams.items.get(&StreamsItemKey {
+                                meta_id: item.library_item.id.clone(),
+                                video_id: video_id.clone(),
+                            })
+                        })
+                        .cloned();
+                    (
+                        item.library_item.r#type.clone(),
+                        video_id.map(String::from),
+                        saved_stream,
+                    )
+                })
+        });
+        if let Some((_media_type, _video_id, Some(saved_stream))) = play_info.as_ref() {
+            crate::deep_link::open_saved_stream(
+                &self.ui,
+                &self.runtime,
+                &self.navigation,
+                saved_stream.clone(),
+            );
+            return;
+        }
+        if let Some((media_type, video_id, _saved_stream)) = play_info {
+            crate::models::details::load_meta_details_for_video(
+                &self.runtime,
+                id.clone(),
+                Some(media_type),
+                video_id,
+            );
+        }
+        crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
+    }
+
+    pub fn dismiss_server_warning() {
+        if let Err(error) = open::that("https://www.stremio.com/download-service") {
+            tracing::warn!(%error, "could not open the streaming-service download page");
+        }
+    }
+
+    pub fn dismiss_server_warning_for_months(&self, months: u32) {
+        let dismissed_until = chrono::Utc::now()
+            .checked_add_months(chrono::Months::new(months))
+            .unwrap_or_else(chrono::Utc::now);
+        crate::models::settings::update_profile_settings(&self.runtime, |settings| {
+            settings.streaming_server_warning_dismissed = Some(dismissed_until);
+        });
+    }
+}
+
+#[tracing::instrument(skip_all)]
+#[cfg_attr(feature = "profiling", hotpath::measure)]
+pub fn build_sync(
+    continue_watching: &ContinueWatchingPreview,
+    board: &CatalogsWithExtra,
+    addons: &[Descriptor],
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+) -> Option<BoardSyncView> {
+    let show_server_warning = runtime.model().ok().is_some_and(|model| {
+        model
+            .ctx
+            .profile
+            .settings
+            .streaming_server_warning_dismissed
+            .is_none_or(|dismissed_until| dismissed_until < chrono::Utc::now())
+            && matches!(
+                &model.streaming_server.settings,
+                stremio_core::models::common::Loadable::Err(_)
+            )
+    });
+
+    let mut fingerprint = Fingerprint::new();
+    fingerprint.bool(show_server_warning);
+    for item in &continue_watching.items {
+        let library_item = &item.library_item;
+        fingerprint.str(&library_item.id);
+        fingerprint.str(&library_item.r#type);
+        fingerprint.optional_str(library_item.state.video_id.as_deref());
+        fingerprint.optional_str(library_item.behavior_hints.default_video_id.as_deref());
+        fingerprint.str(&library_item.name);
+        fingerprint.optional_str(library_item.poster.as_ref().map(Url::as_str));
+        fingerprint.u64(library_item.progress().to_bits());
+        fingerprint.usize(item.notifications);
+    }
+    for addon in addons {
+        fingerprint.str(addon.transport_url.as_str());
+        for catalog in &addon.manifest.catalogs {
+            fingerprint.str(&catalog.id);
+            fingerprint.str(&catalog.r#type);
+            fingerprint.optional_str(catalog.name.as_deref());
+        }
+    }
+    fingerprint_catalog_projection(&mut fingerprint, board);
+    if !sync_fingerprint_changed(&LAST_SYNC_STATE, fingerprint.finish()) {
+        return None;
+    }
+
+    let saved_stream_keys = runtime
+        .model()
+        .ok()
+        .map(|model| {
+            model
+                .ctx
+                .streams
+                .items
+                .keys()
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+
+    let continue_watching_items: Vec<MediaCardView> = continue_watching
+        .items
+        .iter()
+        .map(|item| {
+            let library_item = &item.library_item;
+            let prog = library_item.progress();
+            MediaCardView {
+                id: library_item.id.clone(),
+                media_type: library_item.r#type.clone(),
+                video_id: library_details_video_id(
+                    library_item.state.video_id.as_deref(),
+                    library_item.state.time_offset,
+                    library_item.behavior_hints.default_video_id.as_deref(),
+                    false,
+                )
+                .unwrap_or_default()
+                .to_owned(),
+                title: library_item.name.clone(),
+                poster_url: library_item
+                    .poster
+                    .as_ref()
+                    .map(Url::to_string)
+                    .unwrap_or_default(),
+                poster: crate::image_cache::get_cached_image(library_item.poster.as_ref()),
+                description: library_item.r#type.clone(),
+                show_checkmark: false,
+                show_progress: prog > 0.0,
+                progress_value: (prog / 100.0).clamp(0.0, 1.0) as f32,
+                new_videos: i32::try_from(item.notifications.min(99)).unwrap_or(99),
+                can_play: library_item
+                    .state
+                    .video_id
+                    .as_ref()
+                    .is_some_and(|video_id| {
+                        saved_stream_keys.contains(&StreamsItemKey {
+                            meta_id: library_item.id.clone(),
+                            video_id: video_id.clone(),
+                        })
+                    }),
+            }
+        })
+        .collect();
+
+    let has_continue_watching = !continue_watching_items.is_empty();
+    let catalog_names = catalog_name_index(addons);
+    let mut sections =
+        Vec::with_capacity(board.catalogs.len() + usize::from(has_continue_watching));
+    if has_continue_watching {
+        sections.push(BoardSectionView {
+            title: "Continue watching".to_owned(),
+            r_type: String::new(),
+            catalog_id: String::new(),
+            addon_base: String::new(),
+            catalog_index: -1,
+            loading: false,
+            error_message: String::new(),
+            items: continue_watching_items.clone(),
+            is_continue_watching: true,
+            poster_shape: "poster".to_owned(),
+        });
+    }
+    for (catalog_index, catalog) in board.catalogs.iter().enumerate() {
+        let Some(page) = catalog.first() else {
+            continue;
+        };
+        let catalog_name = catalog_names
+            .get(&(
+                page.request.base.as_str(),
+                page.request.path.id.as_str(),
+                page.request.path.r#type.as_str(),
+            ))
+            .copied()
+            .unwrap_or(page.request.path.id.as_str());
+        if let Some(section) = project_catalog_section(catalog_index, catalog, catalog_name) {
+            sections.push(section);
+        }
+    }
+
+    Some(BoardSyncView {
+        show_server_warning,
+        continue_watching: continue_watching_items,
+        sections,
+    })
+}

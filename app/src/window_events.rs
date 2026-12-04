@@ -1,91 +1,46 @@
-use crate::{AppModel, AppModelField, MainWindow};
-use core_env::DesktopEnv;
-use slint::winit_030::{EventResult, winit};
+//! Winit window event adapter delegating focus-sync, resize metrics, and `.torrent` drops to `client-core`.
+
 use std::{
     cell::Cell,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
-use stremio_core::runtime::{
-    Runtime, RuntimeAction,
-    msg::{Action, ActionCtx, ActionStreamingServer, CreateTorrentArgs},
+
+use client_core::{app_session::WindowController, ui_state::AppUiState};
+use slint::{
+    ComponentHandle as _,
+    winit_030::{EventResult, winit},
 };
+
+use crate::MainWindow;
 
 const FOCUS_SYNC_DEBOUNCE: Duration = Duration::from_secs(2);
 
-fn dispatch_focus_sync(runtime: &Runtime<DesktopEnv, AppModel>) {
-    for action in [
-        ActionCtx::PullAddonsFromAPI,
-        ActionCtx::PullUserFromAPI { token: None },
-        ActionCtx::SyncLibraryWithAPI,
-        ActionCtx::PullNotifications,
-    ] {
-        runtime.dispatch(RuntimeAction {
-            field: Some(AppModelField::Ctx),
-            action: Action::Ctx(action),
-        });
-    }
-}
-
-fn is_torrent(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("torrent"))
-}
-
-fn import_torrent(runtime: Arc<Runtime<DesktopEnv, AppModel>>, path: PathBuf) {
-    tokio::spawn(async move {
-        let display_path = path.display().to_string();
-        let read_result = tokio::task::spawn_blocking(move || std::fs::read(path)).await;
-        match read_result {
-            Ok(Ok(bytes)) => {
-                runtime.dispatch(RuntimeAction {
-                    field: Some(AppModelField::StreamingServer),
-                    action: Action::StreamingServer(ActionStreamingServer::CreateTorrent(
-                        CreateTorrentArgs::File(bytes),
-                    )),
-                });
-                tracing::info!(path = %display_path, "torrent file imported from window drop");
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(path = %display_path, %error, "failed to read dropped torrent file");
-            }
-            Err(error) => {
-                tracing::warn!(path = %display_path, %error, "torrent import task stopped");
-            }
-        }
-    });
-}
-
-pub fn install(ui: &MainWindow, runtime: Arc<Runtime<DesktopEnv, AppModel>>) {
+pub fn install(ui: &MainWindow, window_controller: WindowController, ui_state: Arc<AppUiState>) {
     let last_focus_sync = Cell::new(Instant::now());
+    let ui_weak = ui.as_weak();
     crate::window_hooks::register(ui, move |_window, event| {
         match event {
             winit::event::WindowEvent::Focused(true)
                 if last_focus_sync.get().elapsed() >= FOCUS_SYNC_DEBOUNCE =>
             {
                 last_focus_sync.set(Instant::now());
-                dispatch_focus_sync(&runtime);
+                window_controller.dispatch_focus_sync();
             }
-            winit::event::WindowEvent::DroppedFile(path) if is_torrent(path) => {
-                import_torrent(runtime.clone(), path.clone());
+            winit::event::WindowEvent::Resized(_) => {
+                if let Some(ui) = ui_weak.upgrade() {
+                    let window = ui.window();
+                    let logical_width = window.size().width as f32 / window.scale_factor().max(1.0);
+                    ui_state.set_logical_width(logical_width);
+                }
+            }
+            winit::event::WindowEvent::DroppedFile(path)
+                if WindowController::is_torrent_file(path) =>
+            {
+                window_controller.import_dropped_torrent(path.clone());
             }
             _ => {}
         }
         EventResult::Propagate
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_torrent;
-    use std::path::Path;
-
-    #[test]
-    fn recognizes_torrent_extension_case_insensitively() {
-        assert!(is_torrent(Path::new("movie.torrent")));
-        assert!(is_torrent(Path::new("show.TORRENT")));
-        assert!(!is_torrent(Path::new("video.mp4")));
-    }
 }

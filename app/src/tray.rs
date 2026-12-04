@@ -12,11 +12,15 @@ mod platform;
 #[path = "tray/windows.rs"]
 mod platform;
 
+use client_core::{
+    navigation::{NavigationController, NavigationIntent, Tab},
+    paths,
+};
 use slint::{
     CloseRequestResponse, ComponentHandle, SharedString, Weak, winit_030::WinitWindowAccessor,
 };
 
-use crate::{MainWindow, NavigationController, NavigationIntent, Tab};
+use crate::{MainWindow, slint_ui};
 
 /// The live tray. Dropping it removes the icon from the notification area.
 pub struct Tray(platform::Tray);
@@ -69,7 +73,7 @@ impl TrayView {
 
 impl TrayActions {
     fn new(ui: &MainWindow, navigation: &NavigationController) -> Self {
-        let log_directory = crate::paths::get().logs().to_path_buf();
+        let log_directory = paths::get().logs().to_path_buf();
         Self {
             open_window: Box::new({
                 let ui = ui.as_weak();
@@ -139,7 +143,8 @@ fn queue_show_window(ui: Weak<MainWindow>) {
 
 fn queue_open_settings(ui: Weak<MainWindow>, navigation: NavigationController) {
     if let Err(error) = ui.upgrade_in_event_loop(move |ui| {
-        navigation.dispatch_and_project(&ui, NavigationIntent::SelectTab(Tab::Settings));
+        let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Settings));
+        slint_ui::project_navigation(&ui, &transition.after);
         show_window(&ui);
     }) {
         tracing::warn!(%error, "failed to queue the tray settings action");
@@ -148,7 +153,8 @@ fn queue_open_settings(ui: Weak<MainWindow>, navigation: NavigationController) {
 
 fn queue_update_action(ui: Weak<MainWindow>, navigation: NavigationController, install: bool) {
     if let Err(error) = ui.upgrade_in_event_loop(move |ui| {
-        navigation.dispatch_and_project(&ui, NavigationIntent::SelectTab(Tab::Settings));
+        let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Settings));
+        slint_ui::project_navigation(&ui, &transition.after);
         show_window(&ui);
         if install {
             ui.invoke_update_install();

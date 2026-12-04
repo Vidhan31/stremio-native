@@ -1,0 +1,135 @@
+use std::sync::{Mutex, OnceLock};
+
+use futures::{StreamExt, stream::FuturesUnordered};
+use media_integrations::ProviderKind;
+
+use crate::ui::{UiEvent, UiHandle};
+
+static LAST_REQUEST: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+static CURRENT_ENRICHMENT_ID: OnceLock<Mutex<String>> = OnceLock::new();
+
+pub fn request(ui: UiHandle, external_id: String) {
+    *CURRENT_ENRICHMENT_ID
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = external_id.clone();
+
+    tokio::spawn(async move {
+        let Ok(profile_id) = crate::profiles::active_profile_id().await else {
+            return;
+        };
+        let request_key = (profile_id.as_str().to_owned(), external_id.clone());
+        {
+            let mut last = LAST_REQUEST
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.as_ref() == Some(&request_key) {
+                return;
+            }
+            *last = Some(request_key);
+        }
+        ui.emit(UiEvent::EnrichmentStarted {
+            external_id: external_id.clone(),
+        });
+        let Ok(providers) =
+            crate::integrations::enabled_metadata_providers(profile_id.as_str()).await
+        else {
+            return;
+        };
+        let region = crate::config::load_config().region;
+        let mut pending = FuturesUnordered::new();
+        for provider in providers.into_iter().filter(|provider| {
+            if external_id.starts_with("tt") {
+                !matches!(provider.kind(), ProviderKind::Kitsu | ProviderKind::AniZip)
+            } else {
+                true
+            }
+        }) {
+            let id = external_id.clone();
+            let region = region.clone();
+            pending.push(async move {
+                let kind = provider.kind();
+                let enriched = provider.enrich(&id).await;
+                let watch = match &enriched {
+                    Ok(meta) if kind == ProviderKind::Tmdb => {
+                        let watch_id = meta
+                            .external_ids
+                            .get("tmdb")
+                            .map(String::as_str)
+                            .unwrap_or(id.as_str());
+                        provider
+                            .watch_providers(watch_id, &region)
+                            .await
+                            .unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                (kind, enriched, watch)
+            });
+        }
+        let mut parts = Vec::<String>::new();
+        let mut attribution_url = String::new();
+        let mut watch_names = Vec::<String>::new();
+        while let Some((kind, enriched, watch)) = pending.next().await {
+            let Ok(enriched) = enriched else {
+                tracing::debug!(
+                    provider = kind.display_name(),
+                    "optional metadata provider unavailable"
+                );
+                continue;
+            };
+            let mut part = kind.display_name().to_owned();
+            if let Some(rating) = enriched.rating {
+                part.push_str(&format!(" ★ {rating:.1}"));
+            }
+            if let Some(attribution) = enriched.attribution {
+                if attribution_url.is_empty() {
+                    attribution_url = attribution.url;
+                }
+                part.push_str(&format!(" · {}", attribution.label));
+            }
+            parts.push(part);
+            for offer in watch {
+                if !watch_names.contains(&offer.provider_name) {
+                    watch_names.push(offer.provider_name);
+                }
+            }
+            let mut summary = parts.join("  |  ");
+            if !watch_names.is_empty() {
+                summary.push_str(&format!(
+                    "  |  Where to watch ({}): {}",
+                    region,
+                    watch_names.join(", ")
+                ));
+            }
+            project_if_current(&ui, &external_id, summary, attribution_url.clone());
+        }
+    });
+}
+
+pub fn clear() {
+    *LAST_REQUEST
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    *CURRENT_ENRICHMENT_ID
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = String::new();
+}
+
+fn project_if_current(ui: &UiHandle, external_id: &str, summary: String, attribution_url: String) {
+    let is_current = CURRENT_ENRICHMENT_ID
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .map(|current| current.as_str() == external_id)
+        .unwrap_or(false);
+    if is_current {
+        ui.emit(UiEvent::EnrichmentUpdated {
+            external_id: external_id.to_owned(),
+            summary,
+            attribution_url,
+        });
+    }
+}

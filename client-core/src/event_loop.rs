@@ -1,0 +1,877 @@
+use std::sync::{Arc, Mutex};
+
+use core_env::DesktopEnv;
+use futures::StreamExt;
+use stremio_core::{
+    models::common::Loadable,
+    runtime::{
+        Runtime, RuntimeAction, RuntimeEvent,
+        msg::{Action, ActionCtx, Event},
+    },
+};
+
+use crate::{
+    app_model::{AppModel, AppModelField, format_rate},
+    discord::DiscordRpc,
+    image_cache, models,
+    mpv_integration::NativePlaybackBridge,
+    navigation::{NavigationController, Tab},
+    playback::{PlaybackSelections, StreamSelectionView, TrailerPreview},
+    preview_player::PreviewPlayer,
+    ui::{CastDeviceView, EventModalView, StreamLinkView, StreamingStatsView, UiEvent, UiHandle},
+    ui_state::AppUiState,
+};
+
+/// Projects ranked stream selection views into UI-agnostic stream links + provider filters.
+#[must_use]
+pub fn build_stream_selections_event(stream_selection_views: Vec<StreamSelectionView>) -> UiEvent {
+    let streams: Vec<StreamLinkView> = stream_selection_views
+        .into_iter()
+        .map(|link| {
+            let score_summary = link.score_reasons.join(", ");
+            let thumbnail_url = link.thumbnail.clone().unwrap_or_default();
+            let thumbnail = link
+                .thumbnail
+                .as_deref()
+                .and_then(|url_str| url::Url::parse(url_str).ok())
+                .and_then(|url| image_cache::get_poster_image(Some(&url)));
+            StreamLinkView {
+                id: link.id,
+                name: link.name,
+                description: link.description,
+                provider: link.provider,
+                thumbnail_url,
+                thumbnail,
+                progress: link.progress,
+                score: link.score,
+                score_reasons: link.score_reasons,
+                score_summary,
+                filtered: link.filtered,
+            }
+        })
+        .collect();
+    let mut providers = vec!["All".to_owned()];
+    for stream in &streams {
+        if !providers
+            .iter()
+            .any(|provider| provider == &stream.provider)
+        {
+            providers.push(stream.provider.clone());
+        }
+    }
+    UiEvent::StreamSelectionsSynced { streams, providers }
+}
+
+/// Projects stream selection views to the attached UI sink.
+pub fn project_stream_selection_views(
+    ui: &UiHandle,
+    stream_selection_views: Vec<StreamSelectionView>,
+) {
+    ui.emit(build_stream_selections_event(stream_selection_views));
+}
+
+fn schedule_debrid_annotations(
+    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    playback_selections: Arc<PlaybackSelections>,
+    ui: UiHandle,
+) {
+    let (generation, candidates) = playback_selections.debrid_candidates();
+    if candidates.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(profile_id) = crate::profiles::active_profile_id().await else {
+            return;
+        };
+        let Ok(providers) =
+            crate::integrations::enabled_debrid_providers(profile_id.as_str()).await
+        else {
+            return;
+        };
+        if providers.is_empty() {
+            return;
+        }
+        let checks = candidates.into_iter().map(|(selection_id, hash)| {
+            let providers = providers.clone();
+            async move {
+                let results = futures::future::join_all(
+                    providers
+                        .iter()
+                        .map(|provider| provider.availability(&hash)),
+                )
+                .await;
+                let available = if results
+                    .iter()
+                    .any(|result| matches!(result, Ok(debrid::DebridAvailability::Cached)))
+                {
+                    Some(stream_ranking::DebridAvailability::Cached)
+                } else if results
+                    .iter()
+                    .any(|result| matches!(result, Ok(debrid::DebridAvailability::Uncached)))
+                {
+                    Some(stream_ranking::DebridAvailability::Uncached)
+                } else {
+                    None
+                };
+                available.map(|available| (selection_id, available))
+            }
+        });
+        let availability = futures::future::join_all(checks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        if !playback_selections.apply_debrid_availability(generation, availability) {
+            return;
+        }
+        let Ok(model) = runtime.model() else {
+            return;
+        };
+        let views = playback_selections.rebuild(&model.meta_details, &model.ctx.profile.addons);
+        drop(model);
+        project_stream_selection_views(&ui, views);
+    });
+}
+
+/// Controller driving hover trailer preview interactions from catalog cards.
+#[derive(Clone)]
+pub struct HoverPreviewController {
+    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    playback_selections: Arc<PlaybackSelections>,
+    preview: PreviewPlayer,
+    navigation: NavigationController,
+    ui: UiHandle,
+}
+
+impl HoverPreviewController {
+    #[must_use]
+    pub fn new(
+        runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+        playback_selections: Arc<PlaybackSelections>,
+        preview: PreviewPlayer,
+        navigation: NavigationController,
+        ui: UiHandle,
+    ) -> Self {
+        Self {
+            runtime,
+            playback_selections,
+            preview,
+            navigation,
+            ui,
+        }
+    }
+
+    pub fn requested(&self, meta_id: &str, _media_type: &str) {
+        let Some(trailer) = resolve_trailer(&self.runtime, &self.playback_selections, meta_id)
+        else {
+            tracing::debug!(%meta_id, "no catalog metadata for the hovered item");
+            self.ui.emit(UiEvent::HoverPreviewClose);
+            return;
+        };
+        self.preview.begin(&trailer);
+    }
+
+    pub fn dismissed(&self) {
+        self.preview.dismiss();
+    }
+
+    pub fn toggle_muted(&self) {
+        let muted = self.preview.toggle_muted();
+        tracing::debug!(muted, "hover trailer preview mute toggled");
+    }
+
+    pub fn play(&self) {
+        let Some(meta_id) = self.preview.active_id() else {
+            return;
+        };
+        self.preview.dismiss();
+        crate::models::details::open_details_route(
+            &self.ui,
+            &self.runtime,
+            &self.navigation,
+            &meta_id,
+        );
+    }
+
+    pub fn toggle_library(&self) {
+        let Some(meta_id) = self.preview.active_id() else {
+            return;
+        };
+        let Some(trailer) = resolve_trailer(&self.runtime, &self.playback_selections, &meta_id)
+        else {
+            return;
+        };
+        let action = if trailer.in_library {
+            Some(ActionCtx::RemoveFromLibrary(trailer.meta_id.clone()))
+        } else {
+            trailer.preview.clone().map(ActionCtx::AddToLibrary)
+        };
+        let Some(action) = action else {
+            tracing::debug!(
+                %meta_id,
+                "hovered item cannot be added without catalog metadata"
+            );
+            return;
+        };
+        self.ui
+            .emit(UiEvent::HoverPreviewInLibrary(!trailer.in_library));
+        self.runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Ctx(action),
+        });
+    }
+}
+
+fn resolve_trailer(
+    runtime: &Runtime<DesktopEnv, AppModel>,
+    playback_selections: &PlaybackSelections,
+    meta_id: &str,
+) -> Option<TrailerPreview> {
+    let model = runtime.model().ok()?;
+    playback_selections.resolve_trailer_for_meta_id(&model, meta_id)
+}
+
+/// Spawns the `stremio-core` runtime event loop that diffs model changes and
+/// emits typed [`UiEvent`] projections onto `ui` with zero UI-toolkit coupling.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "startup wiring passes independent subsystem handles once"
+)]
+pub fn start_event_loop(
+    mut rx: futures::channel::mpsc::Receiver<RuntimeEvent<DesktopEnv, AppModel>>,
+    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: UiHandle,
+    ui_state: Arc<AppUiState>,
+    playback_selections: Arc<PlaybackSelections>,
+    native_playback_bridge: Option<NativePlaybackBridge>,
+    navigation: NavigationController,
+    discord_rpc: Arc<DiscordRpc>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut first_render = true;
+        let mut last_discord_enabled: Option<bool> = None;
+        let mut last_profile_catalogs_fingerprint = None;
+        let mut last_profile_addons_fingerprint = None;
+        let mut last_auth_projection: Option<(String, Option<String>)> = None;
+        let mut last_calendar_fingerprint = None;
+        let mut last_details_projection_fingerprint = None;
+        let last_stream_fingerprint = Arc::new(Mutex::new(None));
+        let last_details_id = Arc::new(Mutex::new(None));
+
+        while let Some(event) = rx.next().await {
+            match event {
+                RuntimeEvent::NewState(mut fields, ..) => {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(RuntimeEvent::NewState(next_fields, ..)) => {
+                                for field in next_fields {
+                                    if !fields.contains(&field) {
+                                        fields.push(field);
+                                    }
+                                }
+                            }
+                            Ok(RuntimeEvent::CoreEvent(event)) => {
+                                handle_core_event(event, &ui);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+
+                    let _state_span = tracing::debug_span!("NewState", ?fields).entered();
+                    #[cfg(debug_assertions)]
+                    let state_started = std::time::Instant::now();
+                    #[cfg(debug_assertions)]
+                    let lock_start = std::time::Instant::now();
+
+                    let Ok(model) = runtime.model() else {
+                        continue;
+                    };
+                    let discord_enabled = model.ctx.profile.settings.discord_rpc_enabled;
+                    if last_discord_enabled != Some(discord_enabled) {
+                        last_discord_enabled = Some(discord_enabled);
+                        if discord_enabled {
+                            let _ = discord_rpc.connect();
+                        } else {
+                            let _ = discord_rpc.disconnect();
+                        }
+                    }
+                    #[cfg(debug_assertions)]
+                    {
+                        let lock_elapsed = lock_start.elapsed().as_millis();
+                        if lock_elapsed > 15 {
+                            tracing::warn!(
+                                elapsed_ms = lock_elapsed,
+                                "Model read lock acquisition took too long in NewState"
+                            );
+                        }
+                    }
+
+                    let active_tab = navigation.active_tab_index();
+                    let profile_sync_needed = first_render || fields.contains(&AppModelField::Ctx);
+                    let profile_catalogs_changed = if profile_sync_needed {
+                        let fingerprint =
+                            models::profile_catalogs_fingerprint(&model.ctx.profile.addons);
+                        let changed = last_profile_catalogs_fingerprint != Some(fingerprint);
+                        last_profile_catalogs_fingerprint = Some(fingerprint);
+                        changed
+                    } else {
+                        false
+                    };
+                    let profile_addons_changed = if profile_sync_needed {
+                        let fingerprint =
+                            models::profile_addons_fingerprint(&model.ctx.profile.addons);
+                        let changed = last_profile_addons_fingerprint != Some(fingerprint);
+                        last_profile_addons_fingerprint = Some(fingerprint);
+                        changed
+                    } else {
+                        false
+                    };
+                    let auth_projection = profile_sync_needed.then(|| {
+                        let email = model
+                            .ctx
+                            .profile
+                            .auth
+                            .as_ref()
+                            .map(|auth| auth.user.email.clone())
+                            .unwrap_or_default();
+                        let avatar = model
+                            .ctx
+                            .profile
+                            .auth
+                            .as_ref()
+                            .and_then(|auth| auth.user.avatar.clone());
+                        (email, avatar)
+                    });
+                    let auth_update = auth_projection.and_then(|projection| {
+                        if last_auth_projection.as_ref() == Some(&projection) {
+                            None
+                        } else {
+                            last_auth_projection = Some(projection.clone());
+                            Some(projection)
+                        }
+                    });
+                    let event_modal = profile_sync_needed.then(|| match &model.ctx.events.modal {
+                        Loadable::Ready(Some(event)) => Some((
+                            event.id.clone(),
+                            event.title.clone(),
+                            event.message.clone(),
+                            event.image_url.clone(),
+                            event
+                                .addon
+                                .as_ref()
+                                .map(|addon| addon.name.clone())
+                                .unwrap_or_default(),
+                            event
+                                .addon
+                                .as_ref()
+                                .map(|addon| addon.manifest_url.to_string())
+                                .unwrap_or_default(),
+                            event
+                                .external_url
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .unwrap_or_default(),
+                        )),
+                        _ => None,
+                    });
+
+                    let board_sync_needed = (first_render
+                        || fields.contains(&AppModelField::ContinueWatching)
+                        || fields.contains(&AppModelField::ContinueWatchingPreview)
+                        || fields.contains(&AppModelField::Board)
+                        || profile_catalogs_changed)
+                        && active_tab == 0;
+                    let discover_tab = Tab::try_from(active_tab).is_ok_and(Tab::is_discovery);
+                    let discover_sync_needed =
+                        (first_render || fields.contains(&AppModelField::Discover)) && discover_tab;
+                    let library_sync_needed = (first_render
+                        || fields.contains(&AppModelField::Library)
+                        || fields.contains(&AppModelField::ContinueWatching)
+                        || fields.contains(&AppModelField::Ctx))
+                        && active_tab == 2;
+                    let addons_sync_needed = (first_render
+                        || fields.contains(&AppModelField::RemoteAddons)
+                        || fields.contains(&AppModelField::InstalledAddons)
+                        || profile_addons_changed)
+                        && active_tab == 3;
+                    let addon_details_sync_needed = fields.contains(&AppModelField::AddonDetails);
+                    let meta_details_changed = fields.contains(&AppModelField::MetaDetails);
+                    let details_context_changed = fields.contains(&AppModelField::Ctx);
+                    let details_route = (meta_details_changed || details_context_changed)
+                        .then(|| {
+                            model.meta_details.selected.as_ref().and_then(|selected| {
+                                navigation.details_presentation(&selected.meta_path.id).map(
+                                    |presentation| (selected.meta_path.id.clone(), presentation),
+                                )
+                            })
+                        })
+                        .flatten();
+                    let details_route_id = details_route
+                        .as_ref()
+                        .map(|(media_id, _presentation)| media_id.clone());
+                    let (details_is_in_library, details_is_watched, details_notifications_enabled) =
+                        details_route_id
+                            .as_deref()
+                            .and_then(|id| model.ctx.library.items.get(id))
+                            .map(|item| (!item.removed, item.watched(), !item.state.no_notif))
+                            .unwrap_or((false, false, true));
+                    let details_projection_changed = if meta_details_changed {
+                        details_route
+                            .as_ref()
+                            .is_some_and(|(_media_id, presentation)| {
+                                let fingerprint = models::details::projection_fingerprint(
+                                    &model.meta_details,
+                                    details_is_in_library,
+                                    *presentation,
+                                );
+                                let changed =
+                                    last_details_projection_fingerprint != Some(fingerprint);
+                                last_details_projection_fingerprint = Some(fingerprint);
+                                changed
+                            })
+                    } else {
+                        false
+                    };
+                    let details_sync_needed = meta_details_changed && details_projection_changed;
+                    let details_stream_sync_needed =
+                        meta_details_changed && details_route_id.is_some();
+                    let details_library_sync_needed =
+                        details_context_changed && details_route_id.is_some();
+                    let settings_sync_needed = first_render
+                        || ((fields.contains(&AppModelField::Ctx)
+                            || fields.contains(&AppModelField::StreamingServer))
+                            && active_tab == 4);
+                    let data_export_sync_needed =
+                        fields.contains(&AppModelField::DataExport) && active_tab == 4;
+                    let calendar_fingerprint_changed = if active_tab == 5
+                        && (first_render
+                            || fields.contains(&AppModelField::Calendar)
+                            || fields.contains(&AppModelField::Ctx))
+                    {
+                        let fingerprint = models::calendar::state_fingerprint(&model.calendar);
+                        let changed = last_calendar_fingerprint != Some(fingerprint);
+                        last_calendar_fingerprint = Some(fingerprint);
+                        changed
+                    } else {
+                        false
+                    };
+                    let calendar_sync_needed = active_tab == 5
+                        && (first_render
+                            || fields.contains(&AppModelField::Calendar)
+                            || calendar_fingerprint_changed);
+                    let calendar_context_refresh_needed =
+                        active_tab == 5 && fields.contains(&AppModelField::Ctx);
+                    let search_sync_needed = (first_render
+                        || fields.contains(&AppModelField::Search)
+                        || profile_catalogs_changed)
+                        && active_tab == 6;
+                    let local_search_sync_needed = fields.contains(&AppModelField::LocalSearch);
+                    let player_sync_needed = fields.contains(&AppModelField::Player);
+                    let streaming_stats_sync_needed =
+                        first_render || fields.contains(&AppModelField::StreamingServer);
+
+                    first_render = false;
+
+                    let _clone_span = tracing::debug_span!("clone_model_state").entered();
+                    let continue_watching_cloned =
+                        board_sync_needed.then(|| model.continue_watching_preview.clone());
+                    let board_cloned = board_sync_needed.then(|| model.board.clone());
+                    let addons_cloned = (board_sync_needed || addons_sync_needed)
+                        .then(|| model.ctx.profile.addons.clone());
+                    let discover_cloned = discover_sync_needed.then(|| model.discover.clone());
+                    let library_cloned = library_sync_needed.then(|| model.library.clone());
+                    let continue_watching_library_cloned =
+                        library_sync_needed.then(|| model.continue_watching.clone());
+                    let remote_addons_cloned =
+                        addons_sync_needed.then(|| model.remote_addons.clone());
+                    let addon_details_cloned =
+                        addon_details_sync_needed.then(|| model.addon_details.clone());
+                    let meta_details_cloned =
+                        details_sync_needed.then(|| model.meta_details.clone());
+                    let settings_cloned = settings_sync_needed.then(|| {
+                        (
+                            model.ctx.profile.settings.clone(),
+                            model
+                                .ctx
+                                .profile
+                                .auth
+                                .as_ref()
+                                .map(|auth| auth.user.id.0.clone())
+                                .unwrap_or_default(),
+                            model.ctx.profile.has_trakt::<DesktopEnv>(),
+                            model.ctx.streaming_server_urls.clone(),
+                            match &model.streaming_server.settings {
+                                Loadable::Ready(settings) => Some(settings.clone()),
+                                _ => None,
+                            },
+                        )
+                    });
+                    let data_export_cloned =
+                        data_export_sync_needed.then(|| model.data_export.clone());
+                    let calendar_cloned = calendar_sync_needed.then(|| model.calendar.clone());
+                    let search_cloned = search_sync_needed.then(|| model.search.clone());
+                    let search_addons_cloned =
+                        search_sync_needed.then(|| model.ctx.profile.addons.clone());
+                    let local_search_cloned =
+                        local_search_sync_needed.then(|| model.local_search.clone());
+
+                    let streaming_stats = streaming_stats_sync_needed
+                        .then(|| model.streaming_server.statistics.clone())
+                        .flatten()
+                        .and_then(|statistics| match statistics {
+                            Loadable::Ready(statistics) => Some(StreamingStatsView {
+                                download_speed: format_rate(statistics.download_speed),
+                                upload_speed: format_rate(statistics.upload_speed),
+                                peer_count: i32::try_from(statistics.peers).unwrap_or(i32::MAX),
+                                stream_progress: (statistics.stream_progress.unwrap_or_default()
+                                    * 100.0)
+                                    .clamp(0.0, 100.0)
+                                    as f32,
+                            }),
+                            _ => None,
+                        });
+                    let cast_devices = streaming_stats_sync_needed.then(|| {
+                        match &model.streaming_server.playback_devices {
+                            Loadable::Ready(devices) => (
+                                devices
+                                    .iter()
+                                    .map(|device| CastDeviceView {
+                                        id: device.id.clone(),
+                                        name: device.name.clone(),
+                                    })
+                                    .collect::<Vec<_>>(),
+                                false,
+                            ),
+                            Loadable::Loading => (Vec::new(), true),
+                            _ => (Vec::new(), false),
+                        }
+                    });
+
+                    let stream_selection_views = if details_stream_sync_needed {
+                        playback_selections.rebuild(&model.meta_details, &model.ctx.profile.addons)
+                    } else {
+                        Default::default()
+                    };
+                    let stream_selection_fingerprint = details_stream_sync_needed.then(|| {
+                        let mut fingerprint = models::Fingerprint::new();
+                        for stream in &stream_selection_views {
+                            fingerprint.str(&stream.id);
+                            fingerprint.str(&stream.name);
+                            fingerprint.str(&stream.description);
+                            fingerprint.str(&stream.provider);
+                            fingerprint.optional_str(stream.thumbnail.as_deref());
+                            fingerprint.u64(u64::from(stream.progress.to_bits()));
+                        }
+                        fingerprint.finish()
+                    });
+                    let trailer_selection_id = details_stream_sync_needed
+                        .then(|| playback_selections.trailer_id())
+                        .flatten();
+                    let detail_stream_loading_count = details_stream_sync_needed.then(|| {
+                        i32::try_from(
+                            model
+                                .meta_details
+                                .streams
+                                .iter()
+                                .filter(|resource| {
+                                    matches!(resource.content, Some(Loadable::Loading))
+                                })
+                                .count(),
+                        )
+                        .unwrap_or(i32::MAX)
+                    });
+                    let player_cloned = player_sync_needed.then(|| {
+                        (
+                            model.player.clone(),
+                            model.ctx.streams.clone(),
+                            model
+                                .ctx
+                                .profile
+                                .addons
+                                .iter()
+                                .map(|addon| {
+                                    (addon.transport_url.to_string(), addon.manifest.name.clone())
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    });
+
+                    drop(_clone_span);
+                    drop(model);
+
+                    let calendar_refresh_started = calendar_context_refresh_needed
+                        && models::calendar::ensure_loaded(&runtime);
+                    if let (Some(playback), Some((player, streams, addon_names))) =
+                        (&native_playback_bridge, player_cloned.as_ref())
+                        && navigation.is_player_visible()
+                    {
+                        playback.sync_player(player, streams, addon_names, &navigation);
+                    }
+
+                    if let Some((email, avatar_url)) = auth_update.as_ref() {
+                        if !email.is_empty() {
+                            ui_state.set_guest_mode(false);
+                            let avatar_letter = email
+                                .chars()
+                                .next()
+                                .unwrap_or('U')
+                                .to_string()
+                                .to_uppercase();
+                            let parsed_url = avatar_url
+                                .as_deref()
+                                .and_then(|url_str| url::Url::parse(url_str).ok());
+                            let avatar_image = parsed_url
+                                .as_ref()
+                                .and_then(|u| image_cache::get_poster_image(Some(u)));
+                            ui.emit(UiEvent::AuthUpdated {
+                                email: email.clone(),
+                                avatar_letter,
+                                avatar_image,
+                                has_avatar_image: parsed_url.is_some(),
+                            });
+                        } else if !ui_state.guest_mode() {
+                            ui.emit(UiEvent::AuthUpdated {
+                                email: String::new(),
+                                avatar_letter: String::new(),
+                                avatar_image: None,
+                                has_avatar_image: false,
+                            });
+                        }
+                    }
+
+                    if let Some(event) = event_modal {
+                        if let Some((
+                            id,
+                            title,
+                            message,
+                            image_url,
+                            addon_name,
+                            addon_manifest_url,
+                            external_url,
+                        )) = event
+                        {
+                            ui_state.set_event_modal_addon_manifest_url(addon_manifest_url.clone());
+                            let artwork = image_cache::get_poster_image(Some(&image_url));
+                            ui.emit(UiEvent::EventModalUpdated(Some(EventModalView {
+                                id,
+                                title,
+                                message,
+                                artwork,
+                                addon_name,
+                                addon_manifest_url,
+                                external_url,
+                            })));
+                        } else {
+                            ui_state.set_event_modal_addon_manifest_url(String::new());
+                            ui.emit(UiEvent::EventModalUpdated(None));
+                        }
+                    }
+
+                    if board_sync_needed
+                        || discover_sync_needed
+                        || library_sync_needed
+                        || addons_sync_needed
+                        || calendar_sync_needed
+                        || search_sync_needed
+                    {
+                        ui.emit(UiEvent::Loading(false));
+                    }
+
+                    if streaming_stats_sync_needed {
+                        ui.emit(UiEvent::StreamingStatsUpdated(streaming_stats));
+                        if let Some((devices, loading)) = cast_devices {
+                            ui.emit(UiEvent::CastDevicesUpdated { devices, loading });
+                        }
+                    }
+
+                    let details_patch_allowed = details_route_id
+                        .as_ref()
+                        .is_some_and(|id| navigation.details_presentation(id).is_some());
+
+                    if details_library_sync_needed && details_patch_allowed {
+                        ui.emit(UiEvent::DetailsLibraryFlagsUpdated {
+                            is_in_library: details_is_in_library,
+                            is_watched: details_is_watched,
+                            notifications_enabled: details_notifications_enabled,
+                        });
+                    }
+
+                    if details_stream_sync_needed && details_patch_allowed {
+                        ui.emit(UiEvent::DetailsTrailerSelectionId(
+                            trailer_selection_id.unwrap_or_default(),
+                        ));
+                        if let Ok(mut last_id_guard) = last_details_id.lock()
+                            && *last_id_guard != details_route_id
+                        {
+                            *last_id_guard = details_route_id.clone();
+                            if let Ok(mut fingerprint) = last_stream_fingerprint.lock() {
+                                *fingerprint = None;
+                            }
+                        }
+
+                        let links_changed = last_stream_fingerprint
+                            .lock()
+                            .map(|last| *last != stream_selection_fingerprint)
+                            .unwrap_or(true);
+                        if links_changed {
+                            if let Ok(mut last) = last_stream_fingerprint.lock() {
+                                *last = stream_selection_fingerprint;
+                            }
+                            project_stream_selection_views(&ui, stream_selection_views);
+                            schedule_debrid_annotations(
+                                Arc::clone(&runtime),
+                                Arc::clone(&playback_selections),
+                                ui.clone(),
+                            );
+                        }
+                        if let Some(loading_count) = detail_stream_loading_count {
+                            ui.emit(UiEvent::DetailsStreamLoadingCount(loading_count));
+                        }
+                    }
+
+                    if local_search_sync_needed
+                        && let Some(local_search) = &local_search_cloned
+                        && let Some(suggestions) =
+                            models::search::build_local_search_sync(local_search)
+                    {
+                        ui.emit(UiEvent::SearchLocalSynced(suggestions));
+                    }
+
+                    if addon_details_sync_needed
+                        && ui_state.addon_details_open()
+                        && let Some(addon_details) = &addon_details_cloned
+                    {
+                        let view = models::addons::build_details_sync(addon_details);
+                        ui.emit(UiEvent::AddonDetailsSynced(view));
+                    }
+
+                    let current_active_tab = navigation.active_tab_index();
+                    let logical_width = ui_state.logical_width();
+
+                    if current_active_tab == 0 && board_sync_needed {
+                        if let (Some(cw), Some(brd), Some(ads)) =
+                            (&continue_watching_cloned, &board_cloned, &addons_cloned)
+                            && let Some(view) = models::board::build_sync(cw, brd, ads, &runtime)
+                        {
+                            ui.emit(UiEvent::BoardSynced(view));
+                        }
+                    } else if discover_tab && discover_sync_needed {
+                        if let Some(disc) = &discover_cloned {
+                            let (has_next_page, maybe_view) = models::discover::build_sync(
+                                disc,
+                                &runtime,
+                                &navigation,
+                                logical_width,
+                            );
+                            if let Some(view) = maybe_view {
+                                ui.emit(UiEvent::DiscoverSynced(view));
+                            } else {
+                                ui.emit(UiEvent::DiscoverHasNextPage(has_next_page));
+                            }
+                        }
+                    } else if current_active_tab == 2 && library_sync_needed {
+                        if ui_state.continue_watching_mode() {
+                            if let Some(lib) = &continue_watching_library_cloned {
+                                let ((has_next_page, authenticated), maybe_view) =
+                                    models::library::build_sync(lib, &runtime, true, logical_width);
+                                if let Some(view) = maybe_view {
+                                    ui.emit(UiEvent::LibrarySynced(view));
+                                } else {
+                                    ui.emit(UiEvent::LibraryMeta {
+                                        has_next_page,
+                                        authenticated,
+                                    });
+                                }
+                            }
+                        } else if let Some(lib) = &library_cloned {
+                            let ((has_next_page, authenticated), maybe_view) =
+                                models::library::build_sync(lib, &runtime, false, logical_width);
+                            if let Some(view) = maybe_view {
+                                ui.emit(UiEvent::LibrarySynced(view));
+                            } else {
+                                ui.emit(UiEvent::LibraryMeta {
+                                    has_next_page,
+                                    authenticated,
+                                });
+                            }
+                        }
+                    } else if current_active_tab == 3 && addons_sync_needed {
+                        if let (Some(rem), Some(ads)) = (&remote_addons_cloned, &addons_cloned) {
+                            let raw_query = ui_state.addons_search_query();
+                            if let Some((has_next_page, items)) =
+                                models::addons::build_sync(rem, ads, &raw_query)
+                            {
+                                ui.emit(UiEvent::AddonsSynced {
+                                    has_next_page,
+                                    items,
+                                });
+                            }
+                        }
+                    } else if current_active_tab == 5 && calendar_sync_needed {
+                        if let Some(calendar) = &calendar_cloned
+                            && let Some(view) = models::calendar::build_sync(calendar)
+                        {
+                            ui.emit(UiEvent::CalendarSynced(view));
+                        }
+                    } else if current_active_tab == 6
+                        && search_sync_needed
+                        && let (Some(search), Some(addons)) =
+                            (&search_cloned, &search_addons_cloned)
+                        && let Some(view) = models::search::build_results_sync(search, addons)
+                    {
+                        ui.emit(UiEvent::SearchResultsSynced(view));
+                    }
+
+                    if calendar_refresh_started && navigation.active_tab_index() == 5 {
+                        ui.emit(UiEvent::CalendarLoading(true));
+                    }
+
+                    if details_sync_needed
+                        && details_patch_allowed
+                        && let Some(det) = &meta_details_cloned
+                    {
+                        models::details::sync(det, details_is_in_library, &navigation, &ui);
+                    }
+
+                    if settings_sync_needed
+                        && let Some((
+                            settings,
+                            user_id,
+                            trakt_authenticated,
+                            server_urls,
+                            streaming_settings,
+                        )) = &settings_cloned
+                    {
+                        models::settings::sync(
+                            &ui,
+                            settings,
+                            user_id,
+                            *trakt_authenticated,
+                            server_urls,
+                            streaming_settings.as_ref(),
+                        );
+                    }
+                    if data_export_sync_needed && let Some(data_export) = &data_export_cloned {
+                        models::settings::sync_data_export(&ui, data_export, &runtime);
+                    }
+
+                    #[cfg(debug_assertions)]
+                    tracing::trace!(
+                        elapsed_micros = state_started.elapsed().as_micros(),
+                        "core state projected and emitted"
+                    );
+                }
+                RuntimeEvent::CoreEvent(event) => handle_core_event(event, &ui),
+            }
+        }
+    })
+}
+
+fn handle_core_event(event: Event, ui: &UiHandle) {
+    if let Event::Error { error, .. } = &event {
+        tracing::warn!("core error event received");
+        ui.emit(UiEvent::CoreError(format!("{error:?}")));
+    } else {
+        tracing::debug!("core event received");
+    }
+}
