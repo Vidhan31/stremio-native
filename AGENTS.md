@@ -3,10 +3,12 @@
 - Rewrite of stremio-server from server.js is already completed.
 - We are now in process of rewriting UI from slint to QT QML 6.12.
 - Do not add dependencies unless the user explicitly gives permission.
+- Windows and Linux Wayland are priority for now.
 - Sibling checkouts: `~/Projects/stremio-core`. Consult before changing integrations.
   - `stremio-core` is the open-source Rust core engine behind Stremio.
     - This domain layer contains the shared logic used by Stremio apps, including addon communication, catalogs, library and profile state, notifications, playback state, deep links, and streaming models.
     - We forked upstream `stremio-core` to fix dependency conflicts.
+    - Avoid any modifications in the `stremio-core` source code.
 - The server subsystem is a reverse-engineered Rust rewrite of Stremio's closed-source `server.js`. The server subsystem is split into modular crates:
   - `server/`: HTTP server, Axum routes, local addon indexing, and casting.
   - `enginefs/`: Torrent streaming engine, libtorrent alerts, piece caching, and transcoding.

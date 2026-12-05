@@ -20,6 +20,7 @@ _in-env cmd:
             export VCPKGRS_TRIPLET="${VCPKGRS_TRIPLET:-x64-linux-release}"
             export STREMIO_MPV_DIR="${STREMIO_MPV_DIR:-/opt/stremio-mpv}"
             export PKG_CONFIG_PATH="${STREMIO_MPV_DIR}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+            export QT_DIR="${QT_DIR:-/opt/qt/6.12.1/gcc_64}"
         fi
         exec bash -euo pipefail -c '{{cmd}}'
     fi
@@ -33,6 +34,7 @@ _in-env cmd:
         export VCPKGRS_TRIPLET="${VCPKGRS_TRIPLET:-x64-linux-release}"
         export STREMIO_MPV_DIR="${STREMIO_MPV_DIR:-/opt/stremio-mpv}"
         export PKG_CONFIG_PATH="${STREMIO_MPV_DIR}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        export QT_DIR="${QT_DIR:-/opt/qt/6.12.1/gcc_64}"
         eval "$1"
     ' _ '{{cmd}}'
 
@@ -67,6 +69,26 @@ build-server:
 # Run the stremio-native GUI application
 run *args="":
     @just _in-env "cargo run --package stremio-native {{ if args == "" { "" } else { "-- " + args } }}"
+
+# Configure the Qt QML frontend with CMake
+qt-configure preset="linux-qt6-debug":
+    @just _in-env "cd qt && cmake --preset {{preset}}"
+
+# Build the Qt QML frontend (CMake drives Cargo for qt-bridge)
+qt-build preset="build-debug":
+    @just _in-env "cd qt && cmake --build --preset {{preset}}"
+
+# Run Qt QML C++ and link smoke tests
+qt-test preset="test-debug":
+    @just _in-env "cd qt && ctest --preset {{preset}}"
+
+# Run qmllint on the Qt QML frontend
+qt-lint build_dir="qt/build":
+    @just _in-env "cmake --build {{build_dir}} --target all_qmllint"
+
+# Run the Qt QML smoke-test application
+qt-run build_dir="qt/build":
+    @just _in-env "./{{build_dir}}/stremio-qt"
 
 # Run dependency security, license, and unused-crate checks
 audit:

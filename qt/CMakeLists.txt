@@ -1,0 +1,228 @@
+cmake_minimum_required(VERSION 3.28...4.4)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+set(CMAKE_TLS_VERIFY ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Strip empty entries and fall back to QT_DIR, CMAKE_PREFIX_PATH, or Distrobox/local Qt 6.12.
+if(DEFINED CMAKE_PREFIX_PATH)
+    list(REMOVE_ITEM CMAKE_PREFIX_PATH "")
+endif()
+if(NOT CMAKE_PREFIX_PATH)
+    if(DEFINED ENV{QT_DIR} AND NOT "$ENV{QT_DIR}" STREQUAL "")
+        list(APPEND CMAKE_PREFIX_PATH "$ENV{QT_DIR}")
+    elseif(DEFINED ENV{CMAKE_PREFIX_PATH} AND NOT "$ENV{CMAKE_PREFIX_PATH}" STREQUAL "")
+        list(APPEND CMAKE_PREFIX_PATH "$ENV{CMAKE_PREFIX_PATH}")
+    elseif(EXISTS "/opt/qt/6.12.1/gcc_64")
+        list(APPEND CMAKE_PREFIX_PATH "/opt/qt/6.12.1/gcc_64")
+    elseif(EXISTS "$ENV{HOME}/Qt/6.12.1/gcc_64")
+        list(APPEND CMAKE_PREFIX_PATH "$ENV{HOME}/Qt/6.12.1/gcc_64")
+    elseif(EXISTS "$ENV{HOME}/Qt/6.12.0/gcc_64")
+        list(APPEND CMAKE_PREFIX_PATH "$ENV{HOME}/Qt/6.12.0/gcc_64")
+    endif()
+endif()
+
+project(StremioQt VERSION 1.0.6 LANGUAGES C CXX)
+
+option(STREMIO_QT_WERROR "Treat compiler warnings as errors for first-party C++ targets" OFF)
+option(ENABLE_CLANG_TIDY "Enable clang-tidy static analysis on first-party targets" OFF)
+option(ENABLE_LTO "Enable Link-Time Optimization (LTO) for release executables" OFF)
+
+set(CMAKE_INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib:$ORIGIN/lib")
+set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+find_package(Qt6 6.12 REQUIRED COMPONENTS Gui Qml Quick QuickControls2 QuickTemplates2)
+qt_standard_project_setup(REQUIRES 6.12)
+
+include(cmake/CompilerFlags.cmake)
+include(FetchContent)
+
+# Fetch Corrosion (CMake <-> Cargo integration)
+FetchContent_Declare(
+    Corrosion
+    GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
+    GIT_TAG        v0.6.0
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(Corrosion)
+
+# CMake drives Cargo for the Rust bridge crate while sharing the workspace Cargo.lock and target/.
+corrosion_import_crate(
+    MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml"
+    CRATES qt-bridge
+    LOCKED
+)
+
+corrosion_add_cxxbridge(qt_bridge_cxx
+    CRATE qt_bridge
+    FILES lib.rs
+)
+
+if(ENABLE_CLANG_TIDY)
+    find_program(CLANG_TIDY_EXE NAMES clang-tidy-22 clang-tidy-21 clang-tidy-20 clang-tidy-19 clang-tidy-18 clang-tidy)
+    if(CLANG_TIDY_EXE)
+        set(CMAKE_CXX_CLANG_TIDY "${CLANG_TIDY_EXE}")
+        message(STATUS "clang-tidy static analysis enabled: ${CLANG_TIDY_EXE}")
+    else()
+        message(FATAL_ERROR "ENABLE_CLANG_TIDY is ON but clang-tidy was not found")
+    endif()
+endif()
+
+if(STREMIO_QT_WERROR)
+    set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+endif()
+
+# Keep Corrosion-generated CXX glue free of strict first-party clang-tidy/werror overrides.
+set_target_properties(qt_bridge_cxx PROPERTIES
+    COMPILE_WARNING_AS_ERROR OFF
+    CXX_CLANG_TIDY ""
+    C_CLANG_TIDY ""
+)
+
+qt_add_library(stremio_qt_ui STATIC)
+qt_add_qml_module(stremio_qt_ui
+    URI Stremio
+    VERSION 1.0
+    OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Stremio"
+    IMPORTS
+        QtQuick
+        QtQuick.Controls
+        QtQuick.Layouts
+        QtQuick.Templates
+    SOURCES
+        src/BridgeClient.h
+        src/BridgeClient.cpp
+    QML_FILES
+        src/ui/Main.qml
+)
+
+target_include_directories(stremio_qt_ui
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(stremio_qt_ui
+    PUBLIC
+        Qt6::Gui
+        Qt6::Qml
+        Qt6::Quick
+        Qt6::QuickControls2
+        Qt6::QuickTemplates2
+        qt_bridge_cxx
+        qt_bridge
+    PRIVATE
+        stremio::compiler_flags
+)
+
+qt_add_executable(stremio-qt
+    src/main.cpp
+)
+
+target_compile_definitions(stremio-qt
+    PRIVATE
+        STREMIO_QT_VERSION="${PROJECT_VERSION}"
+)
+
+target_link_libraries(stremio-qt
+    PRIVATE
+        stremio_qt_ui
+        stremio_qt_uiplugin
+        stremio::compiler_flags
+)
+
+if(ENABLE_LTO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT ipo_supported OUTPUT ipo_error)
+    if(ipo_supported)
+        set_target_properties(stremio-qt PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+    endif()
+endif()
+
+# Formatting targets (clang-format & qmlformat)
+find_program(CLANG_FORMAT_BIN
+    NAMES clang-format clang-format-22 clang-format-21 clang-format-20 clang-format-19 clang-format-18 clang-format-17
+)
+
+find_program(QMLFORMAT_BIN
+    NAMES qmlformat qmlformat-qt6
+    HINTS
+        ${QT6_INSTALL_BINS}
+        ${_qt6_install_prefix}/bin
+)
+
+if(CLANG_FORMAT_BIN)
+    file(GLOB_RECURSE ALL_CXX_SOURCE_FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp
+    )
+    add_custom_target(format-cpp
+        COMMAND ${CLANG_FORMAT_BIN} -i -style=file ${ALL_CXX_SOURCE_FILES}
+        COMMENT "Formatting C++ source files with clang-format"
+    )
+    add_custom_target(format-check-cpp
+        COMMAND ${CLANG_FORMAT_BIN} --dry-run --Werror -style=file ${ALL_CXX_SOURCE_FILES}
+        COMMENT "Checking C++ source file formatting with clang-format"
+    )
+endif()
+
+if(QMLFORMAT_BIN)
+    file(GLOB_RECURSE ALL_QML_SOURCE_FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/*.qml
+    )
+    add_custom_target(format-qml
+        COMMAND ${QMLFORMAT_BIN} --inplace ${ALL_QML_SOURCE_FILES}
+        COMMENT "Formatting QML source files with qmlformat"
+    )
+endif()
+
+if(TARGET format-cpp AND TARGET format-qml)
+    add_custom_target(format
+        DEPENDS format-cpp format-qml
+        COMMENT "Formatting all C++ and QML files"
+    )
+elseif(TARGET format-cpp)
+    add_custom_target(format DEPENDS format-cpp)
+elseif(TARGET format-qml)
+    add_custom_target(format DEPENDS format-qml)
+endif()
+
+include(CTest)
+enable_testing()
+
+if(BUILD_TESTING)
+    find_package(Qt6 6.12 REQUIRED COMPONENTS Test)
+
+    qt_add_executable(test_bridge
+        tests/test_bridge.cpp
+    )
+    target_link_libraries(test_bridge
+        PRIVATE
+            stremio_qt_ui
+            stremio::compiler_flags
+            Qt6::Test
+    )
+    set_target_properties(test_bridge PROPERTIES
+        INTERPROCEDURAL_OPTIMIZATION FALSE
+        CXX_CLANG_TIDY ""
+        C_CLANG_TIDY ""
+    )
+
+    add_test(NAME BridgeSmokeTest COMMAND test_bridge)
+    set_tests_properties(BridgeSmokeTest PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        TIMEOUT 30
+    )
+
+    if(UNIX AND NOT APPLE)
+        add_test(NAME NoQtCopyRelocTest
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-no-qt-copy-reloc.sh" "$<TARGET_FILE:stremio-qt>"
+        )
+    endif()
+endif()
