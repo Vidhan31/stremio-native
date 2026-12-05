@@ -1,0 +1,336 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use core_env::DesktopEnv;
+use serde::Deserialize;
+use stremio_core::{
+    runtime::{
+        Runtime, RuntimeAction,
+        msg::{Action, ActionCtx},
+    },
+    types::{api::AuthRequest, profile::GDPRConsent},
+};
+use tokio::time::{Duration, sleep};
+
+use crate::{
+    app_model::AppModel,
+    ui::{UiEvent, UiHandle},
+    ui_state::AppUiState,
+};
+
+const STREMIO_URL: &str = "https://www.strem.io";
+const MAX_SOCIAL_LOGIN_TRIES: usize = 25;
+
+#[must_use]
+pub fn is_valid_email(value: &str) -> bool {
+    let value = value.trim();
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+        && !value.chars().any(char::is_whitespace)
+}
+
+#[derive(Deserialize)]
+struct FacebookLoginResponse {
+    user: FacebookLoginUser,
+}
+
+#[derive(Deserialize)]
+struct FacebookLoginUser {
+    email: String,
+    #[serde(rename = "fbLoginToken")]
+    login_token: String,
+}
+
+#[derive(Deserialize)]
+struct AppleLoginResponse {
+    user: AppleLoginUser,
+}
+
+#[derive(Deserialize)]
+struct AppleLoginUser {
+    token: String,
+    sub: String,
+    email: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// UI-agnostic controller for Stremio account login, registration, OAuth, and guest mode.
+#[derive(Clone)]
+pub struct AuthController {
+    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: UiHandle,
+    ui_state: Arc<AppUiState>,
+    social_login_generation: Arc<AtomicUsize>,
+    http_client: reqwest::Client,
+}
+
+impl AuthController {
+    #[must_use]
+    pub fn new(
+        runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+        ui: UiHandle,
+        ui_state: Arc<AppUiState>,
+    ) -> Self {
+        Self {
+            runtime,
+            ui,
+            ui_state,
+            social_login_generation: Arc::new(AtomicUsize::new(0)),
+            http_client: reqwest::Client::new(),
+        }
+    }
+
+    pub fn submit_login(&self, email: &str, password: &str) {
+        let email = email.trim();
+        if !is_valid_email(email) {
+            self.ui.emit(UiEvent::ErrorMessage(
+                "Please enter a valid email address".to_owned(),
+            ));
+            return;
+        }
+        self.ui_state.set_guest_mode(false);
+        self.ui.emit(UiEvent::AuthLoading(true));
+        let rt = Arc::clone(&self.runtime);
+        let email = email.to_owned();
+        let password = password.to_owned();
+        tokio::spawn(async move {
+            rt.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Login {
+                    email,
+                    password,
+                    facebook: false,
+                })),
+            });
+        });
+    }
+
+    pub fn submit_register(
+        &self,
+        email: &str,
+        password: &str,
+        tos: bool,
+        privacy: bool,
+        marketing: bool,
+    ) {
+        let email = email.trim();
+        if !is_valid_email(email) {
+            self.ui.emit(UiEvent::ErrorMessage(
+                "Please enter a valid email address".to_owned(),
+            ));
+            return;
+        }
+        self.ui_state.set_guest_mode(false);
+        self.ui.emit(UiEvent::AuthLoading(true));
+        let rt = Arc::clone(&self.runtime);
+        let email = email.to_owned();
+        let password = password.to_owned();
+        tokio::spawn(async move {
+            let gdpr_consent = GDPRConsent {
+                tos,
+                privacy,
+                marketing,
+                from: Some("desktop".to_owned()),
+            };
+            rt.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Register {
+                    email,
+                    password,
+                    gdpr_consent,
+                })),
+            });
+        });
+    }
+
+    pub fn facebook_login(&self) {
+        let attempt = self.social_login_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let state = uuid::Uuid::new_v4().simple().to_string();
+        let login_url = format!("{STREMIO_URL}/login-fb/{state}");
+
+        self.ui_state.set_guest_mode(false);
+        self.ui.emit(UiEvent::AuthLoading(true));
+
+        if let Err(error) = open::that(&login_url) {
+            self.ui.emit(UiEvent::AuthError(format!(
+                "Could not open Facebook login: {error}"
+            )));
+            return;
+        }
+
+        let runtime = Arc::clone(&self.runtime);
+        let ui = self.ui.clone();
+        let http_client = self.http_client.clone();
+        let social_login_generation = Arc::clone(&self.social_login_generation);
+        tokio::spawn(async move {
+            let credentials_url = format!("{STREMIO_URL}/login-fb-get-acc/{state}");
+            for _ in 0..MAX_SOCIAL_LOGIN_TRIES {
+                sleep(Duration::from_secs(1)).await;
+                if social_login_generation.load(Ordering::SeqCst) != attempt {
+                    return;
+                }
+
+                let response = match http_client.get(&credentials_url).send().await {
+                    Ok(response) if response.status().is_success() => response,
+                    _ => continue,
+                };
+                let response = match response.json::<FacebookLoginResponse>().await {
+                    Ok(response) => response,
+                    Err(_) => continue,
+                };
+
+                if social_login_generation
+                    .compare_exchange(attempt, attempt + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
+                runtime.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Login {
+                        email: response.user.email,
+                        password: response.user.login_token,
+                        facebook: true,
+                    })),
+                });
+                return;
+            }
+
+            if social_login_generation.load(Ordering::SeqCst) == attempt {
+                ui.emit(UiEvent::AuthError(
+                    "Failed to authenticate with Facebook. Please try again.".to_owned(),
+                ));
+            }
+        });
+    }
+
+    pub fn apple_login(&self) {
+        let attempt = self.social_login_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let state = uuid::Uuid::new_v4().simple().to_string();
+        let login_url = format!("{STREMIO_URL}/login-apple/{state}");
+
+        self.ui_state.set_guest_mode(false);
+        self.ui.emit(UiEvent::AuthLoading(true));
+
+        if let Err(error) = open::that(&login_url) {
+            self.ui.emit(UiEvent::AuthError(format!(
+                "Could not open Apple login: {error}"
+            )));
+            return;
+        }
+
+        let runtime = Arc::clone(&self.runtime);
+        let ui = self.ui.clone();
+        let http_client = self.http_client.clone();
+        let social_login_generation = Arc::clone(&self.social_login_generation);
+        tokio::spawn(async move {
+            let credentials_url = format!("{STREMIO_URL}/login-apple-get-acc/{state}");
+            for _ in 0..MAX_SOCIAL_LOGIN_TRIES {
+                sleep(Duration::from_secs(2)).await;
+                if social_login_generation.load(Ordering::SeqCst) != attempt {
+                    return;
+                }
+
+                let response = match http_client.get(&credentials_url).send().await {
+                    Ok(response) if response.status().is_success() => response,
+                    _ => continue,
+                };
+                let response = match response.json::<AppleLoginResponse>().await {
+                    Ok(response) => response,
+                    Err(_) => continue,
+                };
+
+                if social_login_generation
+                    .compare_exchange(attempt, attempt + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
+                runtime.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Apple {
+                        token: response.user.token,
+                        sub: response.user.sub,
+                        email: response.user.email,
+                        name: response.user.name,
+                    })),
+                });
+                return;
+            }
+
+            if social_login_generation.load(Ordering::SeqCst) == attempt {
+                ui.emit(UiEvent::AuthError(
+                    "Failed to authenticate with Apple. Please try again.".to_owned(),
+                ));
+            }
+        });
+    }
+
+    pub fn cancel_auth(&self) {
+        self.social_login_generation.fetch_add(1, Ordering::SeqCst);
+        self.ui.emit(UiEvent::Loading(false));
+    }
+
+    pub fn request_password_reset(email: &str) {
+        let email = email.trim();
+        if !is_valid_email(email) {
+            tracing::warn!(%email, "ignored password reset for an invalid email address");
+            return;
+        }
+        let mut reset_url = match url::Url::parse(&format!("{STREMIO_URL}/reset-password/")) {
+            Ok(url) => url,
+            Err(error) => {
+                tracing::error!(%error, "invalid Stremio password-reset base URL");
+                return;
+            }
+        };
+        if let Ok(mut path) = reset_url.path_segments_mut() {
+            path.push(email);
+        }
+        if let Err(error) = open::that(reset_url.as_str()) {
+            tracing::warn!(%error, "could not open the password-reset URL");
+        }
+    }
+
+    pub fn logout(&self) {
+        let rt = Arc::clone(&self.runtime);
+        let ui = self.ui.clone();
+        self.ui_state.set_guest_mode(false);
+        tokio::spawn(async move {
+            rt.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::Logout),
+            });
+            ui.emit(UiEvent::LoggedOut);
+        });
+    }
+
+    pub fn guest_login(&self) {
+        self.social_login_generation.fetch_add(1, Ordering::SeqCst);
+        self.ui_state.set_guest_mode(true);
+        self.ui.emit(UiEvent::GuestLogin);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_email;
+
+    #[test]
+    fn validates_email_shape_before_authentication() {
+        assert!(is_valid_email("viewer@example.com"));
+        assert!(is_valid_email("viewer@localhost"));
+        assert!(!is_valid_email("viewer"));
+        assert!(!is_valid_email("@example.com"));
+        assert!(!is_valid_email("viewer @example.com"));
+    }
+}
