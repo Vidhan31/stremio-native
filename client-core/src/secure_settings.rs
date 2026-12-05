@@ -10,10 +10,15 @@ pub fn install(store: Arc<dyn CredentialStore>) {
     let _ = STORE.set(store);
 }
 
-pub async fn activate_profile(
+pub struct PreparedProfile {
+    profile_id: String,
+    key: Vec<u8>,
+}
+
+pub async fn prepare_profile(
     profile_id: &str,
     legacy_tidb_key: Option<String>,
-) -> Result<(), CredentialError> {
+) -> Result<PreparedProfile, CredentialError> {
     let reference = tidb_reference(profile_id)?;
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     if let Some(mut legacy) = legacy_tidb_key {
@@ -38,10 +43,25 @@ pub async fn activate_profile(
     } else {
         Vec::new()
     };
-    replace_cached_secret(key);
+    Ok(PreparedProfile {
+        profile_id: profile_id.to_owned(),
+        key,
+    })
+}
+
+pub fn commit_prepared_profile(prepared: PreparedProfile) {
+    replace_cached_secret(prepared.key);
     *ACTIVE_PROFILE
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = profile_id.to_owned();
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = prepared.profile_id;
+}
+
+pub async fn activate_profile(
+    profile_id: &str,
+    legacy_tidb_key: Option<String>,
+) -> Result<(), CredentialError> {
+    let prepared = prepare_profile(profile_id, legacy_tidb_key).await?;
+    commit_prepared_profile(prepared);
     Ok(())
 }
 

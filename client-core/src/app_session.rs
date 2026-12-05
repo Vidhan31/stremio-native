@@ -171,13 +171,11 @@ impl ProfileController {
                     .await
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?
                     .unwrap_or_default();
-                secure_settings::activate_profile(target_id.as_str(), None)
+                let prepared_secure = secure_settings::prepare_profile(target_id.as_str(), None)
                     .await
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                if let Err(error) = profiles::set_active_profile(&target_id).await {
-                    let _ = secure_settings::activate_profile(previous_id.as_str(), None).await;
-                    return Err(error.into());
-                }
+                profiles::set_active_profile(&target_id).await?;
+                secure_settings::commit_prepared_profile(prepared_secure);
                 core_env::set_active_profile_scope(target_id.as_str());
                 if let Err(error) = download_manager.pause_profile(previous_id.as_str()).await {
                     tracing::warn!(%error, "could not pause every previous-profile download");
@@ -270,7 +268,7 @@ impl ProfileController {
         let profile_id = profile_id.to_owned();
         let owner_pin = owner_pin.to_owned();
         tokio::spawn(async move {
-            let result: Result<(), profiles::ProfileError> = async {
+            let result: Result<bool, profiles::ProfileError> = async {
                 profiles::authorize_owner_pin(&owner_pin, &limiter).await?;
                 let profile_id = profiles::ProfileId::parse(profile_id)?;
                 if profiles::active_profile_id().await? == profile_id {
@@ -299,19 +297,37 @@ impl ProfileController {
                 core_env::queue_profile_credential_delete(profile_id.as_str())
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                profiles::delete_profile(&profile_id).await?;
-                if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await {
-                    tracing::warn!(
-                        %error,
-                        profile_id = profile_id.as_str(),
-                        "failed to remove account credential after deleting profile"
-                    );
+                if let Err(error) = profiles::delete_profile(&profile_id).await {
+                    let _ = core_env::dequeue_profile_credential_delete(profile_id.as_str()).await;
+                    return Err(error);
                 }
-                Ok(())
+                let cleanup_incomplete =
+                    if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await
+                    {
+                        tracing::warn!(
+                            %error,
+                            profile_id = profile_id.as_str(),
+                            "failed to remove account credential after deleting profile"
+                        );
+                        true
+                    } else {
+                        false
+                    };
+                Ok(cleanup_incomplete)
             }
             .await;
             match result {
-                Ok(()) => refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await,
+                Ok(false) => refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await,
+                Ok(true) => {
+                    refresh_profile_projection(
+                        &ui,
+                        Some(
+                            "Profile deleted, but account credential cleanup is pending until the credential vault is available."
+                                .to_owned(),
+                        ),
+                    )
+                    .await
+                }
                 Err(error) => ui.emit(UiEvent::ProfileManagerError(error.to_string())),
             }
         });
@@ -1277,10 +1293,11 @@ impl StreamActionController {
             tracing::warn!(tab, "ignoring invalid tab navigation");
             return;
         };
-        if selected_tab != Tab::Library || !self.ui_state.take_continue_watching_tab_entry() {
-            self.ui_state.set_continue_watching_mode(false);
-            self.ui.emit(UiEvent::LibraryContinueWatchingMode(false));
-        }
+        let continue_watching =
+            selected_tab == Tab::Library && self.ui_state.take_continue_watching_tab_entry();
+        self.ui_state.set_continue_watching_mode(continue_watching);
+        self.ui
+            .emit(UiEvent::LibraryContinueWatchingMode(continue_watching));
         let transition = self
             .navigation
             .dispatch(NavigationIntent::SelectTab(selected_tab));

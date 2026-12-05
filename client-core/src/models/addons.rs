@@ -448,17 +448,16 @@ impl AddonsController {
     }
 
     pub fn reorder_addon(&self, from: i32, to: i32) {
+        let Ok(_switch_guard) = self.switch_lock.try_lock() else {
+            tracing::debug!("ignoring addon reorder while profile switch is in progress");
+            return;
+        };
         let Some((mut profile, remote_addons)) = self
             .runtime
             .model()
             .ok()
             .map(|model| (model.ctx.profile.clone(), model.remote_addons.clone()))
         else {
-            return;
-        };
-
-        let Ok(_switch_guard) = self.switch_lock.try_lock() else {
-            tracing::debug!("ignoring addon reorder while profile switch is in progress");
             return;
         };
         let profile_id = core_env::active_profile_scope();

@@ -419,6 +419,24 @@ fn vault_reference(profile_id: &str) -> Result<credential_store::CredentialRef, 
 }
 
 const PENDING_CREDENTIAL_DELETES_KEY: &str = "pending_credential_deletes";
+static PENDING_CREDENTIAL_DELETE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn pending_credential_delete_lock() -> &'static tokio::sync::Mutex<()> {
+    PENDING_CREDENTIAL_DELETE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn profile_exists_in_db(conn: &turso::Connection, profile_id: &str) -> bool {
+    let Ok(mut rows) = conn
+        .query(
+            "SELECT 1 FROM local_profiles WHERE id = ? LIMIT 1",
+            [profile_id],
+        )
+        .await
+    else {
+        return false;
+    };
+    matches!(rows.next().await, Ok(Some(_)))
+}
 
 async fn read_pending_credential_deletes(conn: &turso::Connection) -> Result<Vec<String>, EnvError> {
     let mut rows = conn
@@ -467,6 +485,7 @@ async fn write_pending_credential_deletes(
 }
 
 pub async fn queue_profile_credential_delete(profile_id: &str) -> Result<(), EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
     let conn = get_db_conn().await?;
     let mut pending = read_pending_credential_deletes(&conn).await?;
     if !pending.iter().any(|id| id == profile_id) {
@@ -476,42 +495,67 @@ pub async fn queue_profile_credential_delete(profile_id: &str) -> Result<(), Env
     Ok(())
 }
 
+pub async fn dequeue_profile_credential_delete(profile_id: &str) -> Result<(), EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
+    let conn = get_db_conn().await?;
+    let mut pending = read_pending_credential_deletes(&conn).await?;
+    let before = pending.len();
+    pending.retain(|id| id != profile_id);
+    if pending.len() != before {
+        write_pending_credential_deletes(&conn, &pending).await?;
+    }
+    Ok(())
+}
+
 pub async fn flush_pending_credential_deletes() {
     let Ok(conn) = get_db_conn().await else {
         return;
     };
-    let Ok(pending) = read_pending_credential_deletes(&conn).await else {
-        return;
+    let pending = {
+        let _guard = pending_credential_delete_lock().lock().await;
+        let Ok(pending) = read_pending_credential_deletes(&conn).await else {
+            return;
+        };
+        pending
     };
     if pending.is_empty() {
         return;
     }
-    let mut remaining = Vec::new();
+    let mut resolved = Vec::new();
     for profile_id in pending {
+        if profile_exists_in_db(&conn, &profile_id).await {
+            resolved.push(profile_id);
+            continue;
+        }
         let Ok(reference) = vault_reference(&profile_id) else {
+            resolved.push(profile_id);
             continue;
         };
         match credential_store().delete(&reference).await {
-            Ok(()) | Err(credential_store::CredentialError::Missing) => {}
-            Err(_) => remaining.push(profile_id),
+            Ok(()) | Err(credential_store::CredentialError::Missing) => {
+                resolved.push(profile_id);
+            }
+            Err(_) => {}
         }
     }
-    let _ = write_pending_credential_deletes(&conn, &remaining).await;
+    if resolved.is_empty() {
+        return;
+    }
+    let _guard = pending_credential_delete_lock().lock().await;
+    if let Ok(mut current) = read_pending_credential_deletes(&conn).await {
+        let before = current.len();
+        current.retain(|id| !resolved.iter().any(|done| done == id));
+        if current.len() != before {
+            let _ = write_pending_credential_deletes(&conn, &current).await;
+        }
+    }
 }
 
 pub async fn delete_profile_credential(profile_id: &str) -> Result<(), EnvError> {
     let reference = vault_reference(profile_id)?;
     match credential_store().delete(&reference).await {
         Ok(()) | Err(credential_store::CredentialError::Missing) => {
-            if let Ok(conn) = get_db_conn().await
-                && let Ok(mut pending) = read_pending_credential_deletes(&conn).await
-            {
-                let before = pending.len();
-                pending.retain(|id| id != profile_id);
-                if pending.len() != before {
-                    let _ = write_pending_credential_deletes(&conn, &pending).await;
-                }
-            }
+            let _ = dequeue_profile_credential_delete(profile_id).await;
             flush_pending_credential_deletes().await;
             Ok(())
         }

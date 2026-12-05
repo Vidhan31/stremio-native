@@ -433,10 +433,13 @@ fn apply_ui_event(
             ui.set_search_suggestions(ModelRc::new(VecModel::from(items)));
         }
         UiEvent::SearchSubmitted { query } => {
+            let query_changed = ui.get_search_query().as_str() != query;
             ui.set_search_query(query.into());
             ui.set_search_suggestions(ModelRc::new(VecModel::default()));
-            ui.set_search_sections(ModelRc::new(VecModel::default()));
-            ui.set_search_catalog_count(0);
+            if query_changed {
+                ui.set_search_sections(ModelRc::new(VecModel::default()));
+                ui.set_search_catalog_count(0);
+            }
         }
         UiEvent::SearchResultsSynced(view) => apply_search_results_sync(ui, view),
 
@@ -1174,7 +1177,11 @@ fn apply_details_sync(
     view: DetailsSyncView,
 ) {
     if view.filter_revision != client_core::models::details::current_filter_revision()
-        || view.route_revision != navigation.snapshot().revision
+        || !navigation.snapshot().matches_details_view(
+            view.route_revision,
+            &view.media_id,
+            view.presentation,
+        )
     {
         return;
     }

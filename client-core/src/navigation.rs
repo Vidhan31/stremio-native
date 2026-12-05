@@ -144,7 +144,7 @@ impl NavigationSnapshot {
         matches!(self.routes.last(), Some(Route::AddonDetails { .. }))
     }
 
-    fn details_presentation(&self, media_id: &str) -> Option<DetailsPresentation> {
+    pub fn details_presentation(&self, media_id: &str) -> Option<DetailsPresentation> {
         if self.routes.iter().rev().any(
             |route| matches!(route, Route::Details { media_id: expected } if expected == media_id),
         ) {
@@ -153,6 +153,16 @@ impl NavigationSnapshot {
 
         (self.root_tab().is_discovery() && self.discover_preview_id.as_deref() == Some(media_id))
             .then_some(DetailsPresentation::Preview)
+    }
+
+    pub fn matches_details_view(
+        &self,
+        route_revision: u64,
+        media_id: &str,
+        presentation: DetailsPresentation,
+    ) -> bool {
+        self.revision == route_revision
+            || self.details_presentation(media_id) == Some(presentation)
     }
 }
 

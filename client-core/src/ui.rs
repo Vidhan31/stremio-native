@@ -229,6 +229,7 @@ pub struct EpisodeItemView {
 /// UI-agnostic details / preview metadata snapshot.
 #[derive(Clone, Debug)]
 pub struct DetailsSyncView {
+    pub media_id: String,
     pub presentation: DetailsPresentation,
     pub share_url: String,
     pub title: String,

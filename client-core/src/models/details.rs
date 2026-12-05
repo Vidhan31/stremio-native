@@ -797,7 +797,11 @@ pub fn sync(
         route_revision,
     ) {
         if view.filter_revision != current_filter_revision()
-            || view.route_revision != navigation.snapshot().revision
+            || !navigation.snapshot().matches_details_view(
+                view.route_revision,
+                &view.media_id,
+                view.presentation,
+            )
         {
             LAST_SYNCED_EPISODES.with(|cache| cache.set(None));
             return;
@@ -906,6 +910,7 @@ pub fn build_sync(
     if presentation == DetailsPresentation::Preview {
         let _span = tracing::info_span!("sync_preview_panel").entered();
         return Some(DetailsSyncView {
+            media_id: selected.meta_path.id.clone(),
             presentation,
             share_url,
             title,
@@ -1151,6 +1156,7 @@ pub fn build_sync(
     });
 
     Some(DetailsSyncView {
+        media_id: selected.meta_path.id.clone(),
         presentation,
         share_url,
         title,
