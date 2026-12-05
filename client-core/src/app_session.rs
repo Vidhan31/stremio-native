@@ -288,12 +288,7 @@ impl ProfileController {
                 {
                     return Err(profiles::ProfileError::LastOwner);
                 }
-                static PROFILE_DELETE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
-                    std::sync::OnceLock::new();
-                let _delete_guard = PROFILE_DELETE_LOCK
-                    .get_or_init(|| tokio::sync::Mutex::new(()))
-                    .lock()
-                    .await;
+                let _delete_guard = core_env::profile_delete_lock().lock().await;
                 let integration_refs = integrations::profile_credential_refs(profile_id.as_str())
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
