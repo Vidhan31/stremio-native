@@ -1,6 +1,7 @@
 # Architectural boundaries
 
-- Rewrite of Stremio UI and server in Rust for native performance.
+- Rewrite of stremio-server from server.js is already completed.
+- We are now in process of rewriting UI from slint to QT QML 6.12.
 - Do not add dependencies unless the user explicitly gives permission.
 - Sibling checkouts: `~/Projects/stremio-core`. Consult before changing integrations.
   - `stremio-core` is the open-source Rust core engine behind Stremio.
@@ -10,6 +11,9 @@
   - `server/`: HTTP server, Axum routes, local addon indexing, and casting.
   - `enginefs/`: Torrent streaming engine, libtorrent alerts, piece caching, and transcoding.
   - `bindings/`: Native C++ FFI bridges (`libtorrent-sys`, `async-rar`, `async-sevenz`).
+- The desktop client separates business logic from the Slint UI across two crates:
+  - `client-core/`: Application state, session lifecycle, models, playback orchestration, storage, and UI event definitions. Put all non-UI state and business logic here. Keep `client-core/` free of `slint`, `slint-build`, `winit`, Qt, and all other UI toolkit dependencies.
+  - `app/`: Thin Slint presentation shell, UI callback bindings, and OS window adapters. Keep only toolkit presentation and platform window code in `app/`.
 
 # Upstream reference
 

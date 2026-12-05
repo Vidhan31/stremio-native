@@ -294,11 +294,99 @@ pub async fn load_profile_scope(
         .map_err(|error| EnvError::Serde(error.to_string()))
 }
 
-fn active_profile_scope() -> String {
+pub fn active_profile_scope() -> String {
     ACTIVE_PROFILE_ID
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+pub async fn get_profile_storage<T: for<'de> Deserialize<'de> + Send + 'static>(
+    profile_id: &str,
+    key: &str,
+) -> Result<Option<T>, EnvError> {
+    let mut conn = get_db_conn().await?;
+    let mut rows = conn
+        .query(
+            "SELECT value FROM profile_core_storage WHERE profile_id = ? AND key = ?",
+            (profile_id, key),
+        )
+        .await
+        .map_err(|e| EnvError::StorageReadError(e.to_string()))?;
+
+    let value_str = if let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| EnvError::StorageReadError(e.to_string()))?
+    {
+        Some(
+            row.get::<String>(0)
+                .map_err(|e| EnvError::StorageReadError(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    drop(rows);
+    let Some(value_str) = value_str else {
+        return Ok(None);
+    };
+    let mut json: serde_json::Value =
+        serde_json::from_str(&value_str).map_err(|error| EnvError::Serde(error.to_string()))?;
+    if key == PROFILE_STORAGE_KEY {
+        rehydrate_profile_from_vault(&mut conn, profile_id, &mut json).await?;
+    }
+    serde_json::from_value(json)
+        .map(Some)
+        .map_err(|error| EnvError::Serde(error.to_string()))
+}
+
+pub async fn set_profile_storage<T: Serialize>(
+    profile_id: &str,
+    key: &str,
+    value: Option<&T>,
+) -> Result<(), EnvError> {
+    let value_json = match value {
+        Some(v) => Some(serde_json::to_value(v).map_err(|e| EnvError::Serde(e.to_string()))?),
+        None => None,
+    };
+    set_profile_storage_json(profile_id, key, value_json).await
+}
+
+async fn set_profile_storage_json(
+    profile_id: &str,
+    key: &str,
+    value_json: Option<serde_json::Value>,
+) -> Result<(), EnvError> {
+    let conn = get_db_conn().await?;
+    if key == PROFILE_STORAGE_KEY && value_json.is_none() {
+        let reference = vault_reference(profile_id)?;
+        credential_store()
+            .delete(&reference)
+            .await
+            .map_err(|error| credential_error("delete profile credential", error))?;
+    }
+    if let Some(mut value) = value_json {
+        if key == PROFILE_STORAGE_KEY {
+            prepare_profile_for_storage(profile_id, &mut value).await?;
+        }
+        let val =
+            serde_json::to_string(&value).map_err(|error| EnvError::Serde(error.to_string()))?;
+        conn.execute(
+            "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, ?, ?)
+             ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value",
+            (profile_id, key, val),
+        )
+        .await
+        .map_err(|e| EnvError::StorageWriteError(e.to_string()))?;
+    } else {
+        conn.execute(
+            "DELETE FROM profile_core_storage WHERE profile_id = ? AND key = ?",
+            (profile_id, key),
+        )
+        .await
+        .map_err(|e| EnvError::StorageWriteError(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn credential_store() -> &'static Arc<dyn credential_store::CredentialStore> {
@@ -330,10 +418,322 @@ fn vault_reference(profile_id: &str) -> Result<credential_store::CredentialRef, 
         .map_err(|error| credential_error("credential reference", error))
 }
 
+pub const PENDING_CREDENTIAL_DELETES_KEY: &str = "pending_credential_deletes";
+static PENDING_CREDENTIAL_DELETE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static PROFILE_DELETE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn pending_credential_delete_lock() -> &'static tokio::sync::Mutex<()> {
+    PENDING_CREDENTIAL_DELETE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Shared lock synchronizing profile deletion with deferred credential cleanup recovery.
+pub fn profile_delete_lock() -> &'static tokio::sync::Mutex<()> {
+    PROFILE_DELETE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn profile_exists_in_db(
+    conn: &turso::Connection,
+    profile_id: &str,
+) -> Result<bool, EnvError> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM local_profiles WHERE id = ? LIMIT 1",
+            [profile_id],
+        )
+        .await
+        .map_err(|error| EnvError::StorageReadError(error.to_string()))?;
+    let exists = rows
+        .next()
+        .await
+        .map_err(|error| EnvError::StorageReadError(error.to_string()))?
+        .is_some();
+    Ok(exists)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct PendingCredentialDelete {
+    profile_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    references: Vec<credential_store::CredentialRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredPendingCredentialDelete {
+    Legacy(String),
+    Entry(PendingCredentialDelete),
+}
+
+fn push_unique_ref(
+    references: &mut Vec<credential_store::CredentialRef>,
+    reference: credential_store::CredentialRef,
+) {
+    if !references.iter().any(|existing| existing == &reference) {
+        references.push(reference);
+    }
+}
+
+async fn read_pending_credential_deletes(
+    conn: &turso::Connection,
+) -> Result<Vec<PendingCredentialDelete>, EnvError> {
+    let mut rows = conn
+        .query(
+            "SELECT value FROM app_state WHERE key = ?",
+            [PENDING_CREDENTIAL_DELETES_KEY],
+        )
+        .await
+        .map_err(|error| EnvError::StorageReadError(error.to_string()))?;
+    let value = rows
+        .next()
+        .await
+        .map_err(|error| EnvError::StorageReadError(error.to_string()))?
+        .map(|row| row.get::<String>(0))
+        .transpose()
+        .map_err(|error| EnvError::StorageReadError(error.to_string()))?;
+    drop(rows);
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<StoredPendingCredentialDelete> =
+        serde_json::from_str(&value).map_err(|error| EnvError::Serde(error.to_string()))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            StoredPendingCredentialDelete::Legacy(profile_id) => PendingCredentialDelete {
+                references: vault_reference(&profile_id).into_iter().collect(),
+                profile_id,
+            },
+            StoredPendingCredentialDelete::Entry(mut entry) => {
+                if let Ok(account_ref) = vault_reference(&entry.profile_id)
+                    && entry.references.is_empty()
+                {
+                    entry.references.push(account_ref);
+                }
+                entry
+            }
+        })
+        .collect())
+}
+
+async fn write_pending_credential_deletes(
+    conn: &turso::Connection,
+    pending: &[PendingCredentialDelete],
+) -> Result<(), EnvError> {
+    if pending.is_empty() {
+        conn.execute(
+            "DELETE FROM app_state WHERE key = ?",
+            [PENDING_CREDENTIAL_DELETES_KEY],
+        )
+        .await
+        .map_err(|error| EnvError::StorageWriteError(error.to_string()))?;
+    } else {
+        let serialized =
+            serde_json::to_string(pending).map_err(|error| EnvError::Serde(error.to_string()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_state (key, value) VALUES (?, ?)",
+            (PENDING_CREDENTIAL_DELETES_KEY, serialized.as_str()),
+        )
+        .await
+        .map_err(|error| EnvError::StorageWriteError(error.to_string()))?;
+    }
+    Ok(())
+}
+
+async fn queue_profile_credential_delete_with(
+    conn: &turso::Connection,
+    profile_id: &str,
+    extra_refs: &[credential_store::CredentialRef],
+) -> Result<bool, EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
+    let mut pending = read_pending_credential_deletes(conn).await?;
+    let account_ref = vault_reference(profile_id)?;
+    if let Some(entry) = pending
+        .iter_mut()
+        .find(|entry| entry.profile_id == profile_id)
+    {
+        let before = entry.references.len();
+        push_unique_ref(&mut entry.references, account_ref);
+        for reference in extra_refs {
+            push_unique_ref(&mut entry.references, reference.clone());
+        }
+        if entry.references.len() != before {
+            write_pending_credential_deletes(conn, &pending).await?;
+        }
+        Ok(false)
+    } else {
+        let mut references = Vec::with_capacity(1 + extra_refs.len());
+        references.push(account_ref);
+        for reference in extra_refs {
+            push_unique_ref(&mut references, reference.clone());
+        }
+        pending.push(PendingCredentialDelete {
+            profile_id: profile_id.to_owned(),
+            references,
+        });
+        write_pending_credential_deletes(conn, &pending).await?;
+        Ok(true)
+    }
+}
+
+pub async fn queue_profile_credential_delete(
+    profile_id: &str,
+    extra_refs: &[credential_store::CredentialRef],
+) -> Result<bool, EnvError> {
+    let conn = get_db_conn().await?;
+    queue_profile_credential_delete_with(&conn, profile_id, extra_refs).await
+}
+
+async fn resolve_pending_credential_refs_with(
+    conn: &turso::Connection,
+    profile_id: &str,
+    resolved: &[credential_store::CredentialRef],
+) -> Result<(), EnvError> {
+    if resolved.is_empty() {
+        return Ok(());
+    }
+    let _guard = pending_credential_delete_lock().lock().await;
+    let mut pending = read_pending_credential_deletes(conn).await?;
+    let mut changed = false;
+    pending.retain_mut(|entry| {
+        if entry.profile_id != profile_id {
+            return true;
+        }
+        let before = entry.references.len();
+        entry
+            .references
+            .retain(|reference| !resolved.iter().any(|done| done == reference));
+        if entry.references.len() != before {
+            changed = true;
+        }
+        !entry.references.is_empty()
+    });
+    if changed {
+        write_pending_credential_deletes(conn, &pending).await?;
+    }
+    Ok(())
+}
+
+pub async fn resolve_pending_credential_refs(
+    profile_id: &str,
+    resolved: &[credential_store::CredentialRef],
+) -> Result<(), EnvError> {
+    let conn = get_db_conn().await?;
+    resolve_pending_credential_refs_with(&conn, profile_id, resolved).await
+}
+
+pub async fn dequeue_profile_credential_delete(profile_id: &str) -> Result<(), EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
+    let conn = get_db_conn().await?;
+    let mut pending = read_pending_credential_deletes(&conn).await?;
+    let before = pending.len();
+    pending.retain(|entry| entry.profile_id != profile_id);
+    if pending.len() != before {
+        write_pending_credential_deletes(&conn, &pending).await?;
+    }
+    Ok(())
+}
+
+async fn flush_pending_credential_deletes_with(
+    conn: &turso::Connection,
+    store: &dyn credential_store::CredentialStore,
+) -> bool {
+    let _delete_guard = profile_delete_lock().lock().await;
+    let pending = {
+        let _guard = pending_credential_delete_lock().lock().await;
+        let Ok(pending) = read_pending_credential_deletes(conn).await else {
+            return true;
+        };
+        pending
+    };
+    if pending.is_empty() {
+        return false;
+    }
+    let mut drop_profiles = Vec::new();
+    let mut resolved_by_profile: Vec<(String, Vec<credential_store::CredentialRef>)> = Vec::new();
+    for entry in pending {
+        match profile_exists_in_db(conn, &entry.profile_id).await {
+            Ok(true) => {
+                drop_profiles.push(entry.profile_id);
+                continue;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    profile_id = entry.profile_id.as_str(),
+                    "skipping pending credential cleanup because profile existence could not be verified"
+                );
+                continue;
+            }
+        }
+        let mut resolved_refs = Vec::new();
+        for reference in entry.references {
+            match store.delete(&reference).await {
+                Ok(()) | Err(credential_store::CredentialError::Missing) => {
+                    resolved_refs.push(reference);
+                }
+                Err(_) => {}
+            }
+        }
+        if !resolved_refs.is_empty() {
+            resolved_by_profile.push((entry.profile_id, resolved_refs));
+        }
+    }
+    if drop_profiles.is_empty() && resolved_by_profile.is_empty() {
+        return true;
+    }
+    let _guard = pending_credential_delete_lock().lock().await;
+    if let Ok(mut current) = read_pending_credential_deletes(conn).await {
+        let mut changed = false;
+        current.retain_mut(|entry| {
+            if drop_profiles.iter().any(|id| id == &entry.profile_id) {
+                changed = true;
+                return false;
+            }
+            if let Some((_, resolved_refs)) = resolved_by_profile
+                .iter()
+                .find(|(id, _)| id == &entry.profile_id)
+            {
+                let before = entry.references.len();
+                entry
+                    .references
+                    .retain(|reference| !resolved_refs.iter().any(|done| done == reference));
+                if entry.references.len() != before {
+                    changed = true;
+                }
+            }
+            if entry.references.is_empty() {
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if changed {
+            let _ = write_pending_credential_deletes(conn, &current).await;
+        }
+        !current.is_empty()
+    } else {
+        true
+    }
+}
+
+/// Attempts to delete any queued profile credentials and returns whether pending entries remain.
+pub async fn flush_pending_credential_deletes() -> bool {
+    let Ok(conn) = get_db_conn().await else {
+        return true;
+    };
+    flush_pending_credential_deletes_with(&conn, credential_store().as_ref()).await
+}
+
 pub async fn delete_profile_credential(profile_id: &str) -> Result<(), EnvError> {
     let reference = vault_reference(profile_id)?;
     match credential_store().delete(&reference).await {
-        Ok(()) | Err(credential_store::CredentialError::Missing) => Ok(()),
+        Ok(()) | Err(credential_store::CredentialError::Missing) => {
+            let _ =
+                resolve_pending_credential_refs(profile_id, std::slice::from_ref(&reference)).await;
+            Ok(())
+        }
         Err(error) => Err(credential_error("delete profile credential", error)),
     }
 }
@@ -549,40 +949,8 @@ impl Env for DesktopEnv {
     ) -> TryEnvFuture<Option<T>> {
         let key = key.to_owned();
         async move {
-            let mut conn = get_db_conn().await?;
             let profile_id = active_profile_scope();
-            let mut rows = conn
-                .query(
-                    "SELECT value FROM profile_core_storage WHERE profile_id = ? AND key = ?",
-                    (profile_id.as_str(), key.as_str()),
-                )
-                .await
-                .map_err(|e| EnvError::StorageReadError(e.to_string()))?;
-
-            let value_str = if let Some(row) = rows
-                .next()
-                .await
-                .map_err(|e| EnvError::StorageReadError(e.to_string()))?
-            {
-                Some(
-                    row.get::<String>(0)
-                        .map_err(|e| EnvError::StorageReadError(e.to_string()))?,
-                )
-            } else {
-                None
-            };
-            drop(rows);
-            let Some(value_str) = value_str else {
-                return Ok(None);
-            };
-            let mut json: serde_json::Value = serde_json::from_str(&value_str)
-                .map_err(|error| EnvError::Serde(error.to_string()))?;
-            if key == PROFILE_STORAGE_KEY {
-                rehydrate_profile_from_vault(&mut conn, &profile_id, &mut json).await?;
-            }
-            serde_json::from_value(json)
-                .map(Some)
-                .map_err(|error| EnvError::Serde(error.to_string()))
+            get_profile_storage(&profile_id, &key).await
         }
         .boxed()
     }
@@ -597,37 +965,8 @@ impl Env for DesktopEnv {
             None => None,
         };
         async move {
-            let conn = get_db_conn().await?;
             let profile_id = active_profile_scope();
-            if key == PROFILE_STORAGE_KEY && value_json.is_none() {
-                let reference = vault_reference(&profile_id)?;
-                credential_store()
-                    .delete(&reference)
-                    .await
-                    .map_err(|error| credential_error("delete profile credential", error))?;
-            }
-            if let Some(mut value) = value_json {
-                if key == PROFILE_STORAGE_KEY {
-                    prepare_profile_for_storage(&profile_id, &mut value).await?;
-                }
-                let val = serde_json::to_string(&value)
-                    .map_err(|error| EnvError::Serde(error.to_string()))?;
-                conn.execute(
-                    "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, ?, ?)
-                     ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value",
-                    (profile_id, key, val),
-                )
-                .await
-                .map_err(|e| EnvError::StorageWriteError(e.to_string()))?;
-            } else {
-                conn.execute(
-                    "DELETE FROM profile_core_storage WHERE profile_id = ? AND key = ?",
-                    (profile_id, key),
-                )
-                .await
-                .map_err(|e| EnvError::StorageWriteError(e.to_string()))?;
-            }
-            Ok(())
+            set_profile_storage_json(&profile_id, &key, value_json).await
         }
         .boxed()
     }
@@ -798,5 +1137,342 @@ mod tests {
             sanitized_url_for_log("definitely not a URL"),
             "<invalid-url>"
         );
+    }
+
+    struct FlakyCredentialStore {
+        inner: credential_store::MemoryCredentialStore,
+        fail_delete: Mutex<std::collections::HashSet<credential_store::CredentialRef>>,
+    }
+
+    impl FlakyCredentialStore {
+        fn new() -> Self {
+            Self {
+                inner: credential_store::MemoryCredentialStore::default(),
+                fail_delete: Mutex::new(std::collections::HashSet::new()),
+            }
+        }
+    }
+
+    impl credential_store::CredentialStore for FlakyCredentialStore {
+        fn put<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            reference: &'life1 credential_store::CredentialRef,
+            kind: credential_store::SecretKind,
+            value: credential_store::SecretValue,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), credential_store::CredentialError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(self.inner.put(reference, kind, value))
+        }
+
+        fn get<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            reference: &'life1 credential_store::CredentialRef,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            credential_store::SecretValue,
+                            credential_store::CredentialError,
+                        >,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(self.inner.get(reference))
+        }
+
+        fn delete<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            reference: &'life1 credential_store::CredentialRef,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), credential_store::CredentialError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let should_fail = self
+                .fail_delete
+                .lock()
+                .expect("fail_delete lock")
+                .contains(reference);
+            Box::pin(async move {
+                if should_fail {
+                    return Err(credential_store::CredentialError::Unavailable);
+                }
+                self.inner.delete(reference).await
+            })
+        }
+    }
+
+    async fn setup_pending_cleanup_db() -> turso::Connection {
+        let db = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("build in-memory db");
+        let conn = db.connect().expect("connect in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE local_profiles (id TEXT PRIMARY KEY);",
+        )
+        .await
+        .expect("create tables");
+        conn
+    }
+
+    #[tokio::test]
+    async fn pending_cleanup_retains_failed_integration_refs_until_flushed() {
+        use credential_store::{
+            CredentialError, CredentialRef, CredentialStore, SecretKind, SecretValue,
+        };
+
+        let conn = setup_pending_cleanup_db().await;
+        let store = FlakyCredentialStore::new();
+        let profile_id = "profile-1";
+        let account_ref = super::vault_reference(profile_id).expect("account ref");
+        let debrid_ref = CredentialRef::new("debrid/profile-1/realdebrid").expect("debrid ref");
+        let tidb_ref = CredentialRef::new("provider/profile-1/theintrodb").expect("tidb ref");
+        let download_ref = CredentialRef::new("download/profile-1/job-1").expect("download ref");
+
+        for (reference, kind) in [
+            (&account_ref, SecretKind::StremioAuth),
+            (&debrid_ref, SecretKind::DebridCredential),
+            (&tidb_ref, SecretKind::ProviderApiKey),
+            (&download_ref, SecretKind::DownloadSource),
+        ] {
+            store
+                .put(reference, kind, SecretValue::new(b"secret".to_vec()))
+                .await
+                .expect("seed secret");
+        }
+
+        let newly_queued = super::queue_profile_credential_delete_with(
+            &conn,
+            profile_id,
+            &[debrid_ref.clone(), tidb_ref.clone(), download_ref.clone()],
+        )
+        .await
+        .expect("queue delete");
+        assert!(newly_queued);
+
+        // Resolving only the account ref leaves the integration, TheIntroDB, and download refs.
+        super::resolve_pending_credential_refs_with(
+            &conn,
+            profile_id,
+            std::slice::from_ref(&account_ref),
+        )
+        .await
+        .expect("resolve account ref");
+        let pending = super::read_pending_credential_deletes(&conn)
+            .await
+            .expect("read pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].references,
+            vec![debrid_ref.clone(), tidb_ref.clone(), download_ref.clone()]
+        );
+
+        // Fail deletion for debrid_ref while tidb_ref and download_ref succeed.
+        store
+            .fail_delete
+            .lock()
+            .expect("fail_delete lock")
+            .insert(debrid_ref.clone());
+        super::flush_pending_credential_deletes_with(&conn, &store).await;
+
+        assert_eq!(
+            store.get(&tidb_ref).await,
+            Err(CredentialError::Missing),
+            "tidb ref should be deleted"
+        );
+        assert_eq!(
+            store.get(&download_ref).await,
+            Err(CredentialError::Missing),
+            "download ref should be deleted"
+        );
+        assert!(
+            store.get(&debrid_ref).await.is_ok(),
+            "failed debrid ref should still exist in vault"
+        );
+        let pending = super::read_pending_credential_deletes(&conn)
+            .await
+            .expect("read pending after partial flush");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].references, vec![debrid_ref.clone()]);
+
+        // Once the vault recovers, the next flush deletes debrid_ref and clears the queue.
+        store
+            .fail_delete
+            .lock()
+            .expect("fail_delete lock")
+            .remove(&debrid_ref);
+        super::flush_pending_credential_deletes_with(&conn, &store).await;
+
+        assert_eq!(store.get(&debrid_ref).await, Err(CredentialError::Missing));
+        let pending = super::read_pending_credential_deletes(&conn)
+            .await
+            .expect("read pending after full flush");
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_pending_cleanup_entries_flush_account_credential() {
+        use credential_store::{CredentialError, CredentialStore, SecretKind, SecretValue};
+
+        let conn = setup_pending_cleanup_db().await;
+        let store = FlakyCredentialStore::new();
+        let profile_id = "legacy-profile";
+        let account_ref = super::vault_reference(profile_id).expect("account ref");
+        store
+            .put(
+                &account_ref,
+                SecretKind::StremioAuth,
+                SecretValue::new(b"secret".to_vec()),
+            )
+            .await
+            .expect("seed legacy secret");
+
+        conn.execute(
+            "INSERT INTO app_state (key, value) VALUES (?, ?)",
+            (
+                super::PENDING_CREDENTIAL_DELETES_KEY,
+                r#"["legacy-profile"]"#,
+            ),
+        )
+        .await
+        .expect("insert legacy entry");
+
+        super::flush_pending_credential_deletes_with(&conn, &store).await;
+
+        assert_eq!(store.get(&account_ref).await, Err(CredentialError::Missing));
+        assert!(
+            super::read_pending_credential_deletes(&conn)
+                .await
+                .expect("read pending")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_cleanup_waits_for_profile_delete_lock() {
+        use credential_store::{CredentialStore, SecretKind, SecretValue};
+
+        let conn = setup_pending_cleanup_db().await;
+        let store = std::sync::Arc::new(FlakyCredentialStore::new());
+        let profile_id = "profile-in-flight";
+        let account_ref = super::vault_reference(profile_id).expect("account ref");
+        store
+            .put(
+                &account_ref,
+                SecretKind::StremioAuth,
+                SecretValue::new(b"secret".to_vec()),
+            )
+            .await
+            .expect("seed secret");
+        conn.execute("INSERT INTO local_profiles (id) VALUES (?)", [profile_id])
+            .await
+            .expect("insert profile");
+
+        let delete_guard = super::profile_delete_lock().lock().await;
+        super::queue_profile_credential_delete_with(&conn, profile_id, &[])
+            .await
+            .expect("queue delete");
+
+        let flush_conn = conn.clone();
+        let flush_store = std::sync::Arc::clone(&store);
+        let mut flush_task = tokio::spawn(async move {
+            super::flush_pending_credential_deletes_with(&flush_conn, flush_store.as_ref()).await;
+        });
+
+        tokio::select! {
+            _ = &mut flush_task => panic!("flush should block while profile_delete_lock is held"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+        }
+
+        // Simulate profile row deletion succeeding while vault cleanup fails.
+        conn.execute("DELETE FROM local_profiles WHERE id = ?", [profile_id])
+            .await
+            .expect("delete profile row");
+        store
+            .fail_delete
+            .lock()
+            .expect("fail_delete lock")
+            .insert(account_ref.clone());
+        drop(delete_guard);
+
+        flush_task.await.expect("flush task completes");
+
+        assert!(
+            store.get(&account_ref).await.is_ok(),
+            "secret should remain when vault delete failed"
+        );
+        let pending = super::read_pending_credential_deletes(&conn)
+            .await
+            .expect("read pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].profile_id, profile_id);
+        assert_eq!(pending[0].references, vec![account_ref]);
+    }
+
+    #[tokio::test]
+    async fn pending_cleanup_skips_delete_when_profile_query_fails() {
+        use credential_store::{CredentialStore, SecretKind, SecretValue};
+
+        let db = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("build in-memory db");
+        let conn = db.connect().expect("connect in-memory db");
+        conn.execute_batch("CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .await
+            .expect("create app_state without local_profiles");
+
+        let store = FlakyCredentialStore::new();
+        let profile_id = "profile-query-err";
+        let account_ref = super::vault_reference(profile_id).expect("account ref");
+        store
+            .put(
+                &account_ref,
+                SecretKind::StremioAuth,
+                SecretValue::new(b"secret".to_vec()),
+            )
+            .await
+            .expect("seed secret");
+
+        super::queue_profile_credential_delete_with(&conn, profile_id, &[])
+            .await
+            .expect("queue delete");
+
+        super::flush_pending_credential_deletes_with(&conn, &store).await;
+
+        assert!(
+            store.get(&account_ref).await.is_ok(),
+            "secret must not be deleted when profile existence query fails"
+        );
+        let pending = super::read_pending_credential_deletes(&conn)
+            .await
+            .expect("read pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].profile_id, profile_id);
     }
 }

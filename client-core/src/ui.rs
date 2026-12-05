@@ -1,0 +1,1006 @@
+//! Frontend-agnostic UI bridge types and event port.
+//!
+//! `client-core` emits [`UiEvent`] values through a [`UiHandle`] without
+//! depending on any UI toolkit (`slint`, Qt/QML, etc.). Frontends implement
+//! [`UiSink`] to marshal events onto their own UI event loop.
+
+use std::{path::PathBuf, sync::Arc};
+
+use crate::{
+    config::RgbaColor,
+    navigation::{DetailsPresentation, NavigationSnapshot, Tab},
+    playback::TrailerPreview,
+    ratings::MediaRatings,
+};
+
+/// Decoded RGBA8 image buffer shared across caches and UI frontends.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<[u8]>,
+}
+
+impl RgbaImage {
+    /// Creates an RGBA8 image from tightly packed `width * height * 4` pixel bytes.
+    #[must_use]
+    pub fn from_rgba8(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            pixels: Arc::from(pixels),
+        }
+    }
+
+    /// Returns the total byte length of the pixel buffer (`width * height * 4`).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4)
+    }
+}
+
+/// UI-agnostic media card view model shared across board, discover, library, and search.
+#[derive(Clone, Debug)]
+pub struct MediaCardView {
+    pub id: String,
+    pub media_type: String,
+    pub video_id: String,
+    pub title: String,
+    pub poster_url: String,
+    pub poster: Option<RgbaImage>,
+    pub description: String,
+    pub show_checkmark: bool,
+    pub show_progress: bool,
+    pub progress_value: f32,
+    pub new_videos: i32,
+    pub can_play: bool,
+}
+
+/// UI-agnostic catalog section view model for Board and Search.
+#[derive(Clone, Debug)]
+pub struct BoardSectionView {
+    pub title: String,
+    pub r_type: String,
+    pub catalog_id: String,
+    pub addon_base: String,
+    pub catalog_index: i32,
+    pub loading: bool,
+    pub error_message: String,
+    pub items: Vec<MediaCardView>,
+    pub is_continue_watching: bool,
+    pub poster_shape: String,
+}
+
+/// UI-agnostic Board page projection snapshot.
+#[derive(Clone, Debug)]
+pub struct BoardSyncView {
+    pub show_server_warning: bool,
+    pub continue_watching: Vec<MediaCardView>,
+    pub sections: Vec<BoardSectionView>,
+}
+
+/// UI-agnostic extra filter option on Discover.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoverFilterOptionView {
+    pub extra_name: String,
+    pub extra_label: String,
+    pub value: String,
+    pub label: String,
+    pub selected: bool,
+}
+
+/// UI-agnostic Discover page projection snapshot.
+#[derive(Clone, Debug)]
+pub struct DiscoverSyncView {
+    pub has_next_page: bool,
+    pub types: Vec<String>,
+    pub active_type: String,
+    pub catalogs: Vec<String>,
+    pub active_catalog: String,
+    pub genres: Vec<String>,
+    pub active_genre: String,
+    pub extra_options: Vec<DiscoverFilterOptionView>,
+    pub selected_addon_installed: bool,
+    pub selected_addon_name: String,
+    pub column_count: usize,
+    pub items: Vec<MediaCardView>,
+}
+
+/// UI-agnostic Library page projection snapshot.
+#[derive(Clone, Debug)]
+pub struct LibrarySyncView {
+    pub has_next_page: bool,
+    pub authenticated: bool,
+    pub active_type: Option<String>,
+    pub active_sort: String,
+    pub column_count: usize,
+    pub items: Vec<MediaCardView>,
+}
+
+/// UI-agnostic Calendar item view model.
+#[derive(Clone, Debug)]
+pub struct CalendarMediaItemView {
+    pub meta_id: String,
+    pub media_type: String,
+    pub video_id: String,
+    pub title: String,
+    pub poster_url: String,
+    pub poster: Option<RgbaImage>,
+}
+
+/// UI-agnostic Calendar day cell view model.
+#[derive(Clone, Debug)]
+pub struct CalendarCellView {
+    pub blank: bool,
+    pub day: i32,
+    pub today: bool,
+    pub items: Vec<CalendarMediaItemView>,
+}
+
+/// UI-agnostic Calendar week row view model.
+#[derive(Clone, Debug)]
+pub struct CalendarRowView {
+    pub cells: Vec<CalendarCellView>,
+}
+
+/// UI-agnostic Calendar page projection snapshot.
+#[derive(Clone, Debug)]
+pub struct CalendarSyncView {
+    pub selected_year: i32,
+    pub selected_month: String,
+    pub previous_month: String,
+    pub next_month: String,
+    pub rows: Vec<CalendarRowView>,
+}
+
+/// UI-agnostic Search autocomplete suggestion view model.
+#[derive(Clone, Debug)]
+pub struct SearchSuggestionView {
+    pub id: String,
+    pub media_type: String,
+    pub title: String,
+    pub release_info: String,
+    pub poster_url: String,
+    pub poster: Option<RgbaImage>,
+}
+
+/// UI-agnostic Search results projection snapshot.
+#[derive(Clone, Debug)]
+pub struct SearchResultsSyncView {
+    pub catalog_count: i32,
+    pub loading: bool,
+    pub sections: Vec<BoardSectionView>,
+}
+
+/// UI-agnostic addon catalog/installed item view model.
+#[derive(Clone, Debug)]
+pub struct AddonItemView {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub logo_url: String,
+    pub logo: Option<RgbaImage>,
+    pub is_installed: bool,
+    pub transport_url: String,
+    pub configuration_url: String,
+    pub types_label: String,
+    pub configurable: bool,
+    pub configuration_required: bool,
+    pub supports_movie: bool,
+    pub supports_series: bool,
+    pub supports_anime: bool,
+    pub supports_tv: bool,
+    pub background_url: String,
+    pub background_image: Option<RgbaImage>,
+    pub adult: bool,
+    pub p2p: bool,
+}
+
+/// UI-agnostic Addon details drawer snapshot.
+#[derive(Clone, Debug)]
+pub struct AddonDetailsSyncView {
+    pub loading: bool,
+    pub error: String,
+    pub addon: Option<AddonItemView>,
+    pub configurable: bool,
+    pub configuration_required: bool,
+}
+
+/// UI-agnostic series episode item view model.
+#[derive(Clone, Debug)]
+pub struct EpisodeItemView {
+    pub id: String,
+    pub title: String,
+    pub released: String,
+    pub thumbnail_url: String,
+    pub thumbnail: Option<RgbaImage>,
+    pub season: i32,
+    pub episode_num: i32,
+    pub is_upcoming: bool,
+    pub is_watched: bool,
+    pub is_scheduled: bool,
+    pub progress: f32,
+    pub can_play: bool,
+}
+
+/// UI-agnostic details / preview metadata snapshot.
+#[derive(Clone, Debug)]
+pub struct DetailsSyncView {
+    pub media_id: String,
+    pub presentation: DetailsPresentation,
+    pub share_url: String,
+    pub title: String,
+    pub description: String,
+    pub year: String,
+    pub runtime: String,
+    pub rating: String,
+    pub poster_url: String,
+    pub poster: Option<RgbaImage>,
+    pub logo_url: String,
+    pub logo: Option<RgbaImage>,
+    pub background_url: String,
+    pub background: Option<RgbaImage>,
+    pub has_trailer: bool,
+    pub genres: Vec<String>,
+    pub cast: Vec<String>,
+    pub directors: Vec<String>,
+    pub is_in_library: bool,
+    pub is_watched: bool,
+    pub notifications_enabled: bool,
+    pub is_series: bool,
+    pub route_reset: bool,
+    pub seasons: Vec<i32>,
+    pub active_season: i32,
+    pub episode_names: Vec<String>,
+    pub active_episode_idx: i32,
+    pub episodes: Option<Vec<EpisodeItemView>>,
+    pub filter_revision: u64,
+    pub route_revision: u64,
+}
+
+/// UI-agnostic stream link view model.
+#[derive(Clone, Debug)]
+pub struct StreamLinkView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub provider: String,
+    pub thumbnail_url: String,
+    pub thumbnail: Option<RgbaImage>,
+    pub progress: f32,
+    pub score: i32,
+    pub score_reasons: Vec<String>,
+    pub score_summary: String,
+    pub filtered: bool,
+}
+
+/// UI-agnostic casting target descriptor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CastDeviceView {
+    pub id: String,
+    pub name: String,
+}
+
+/// UI-agnostic streaming server telemetry snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StreamingStatsView {
+    pub download_speed: String,
+    pub upload_speed: String,
+    pub peer_count: i32,
+    pub stream_progress: f32,
+}
+
+/// UI-agnostic Omniphony spatial audio settings view model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OmniphonyAudioSettingsView {
+    pub headphones: bool,
+    pub hrir_source: String,
+    pub sofa_path: String,
+    pub pinna_preset: String,
+    pub pinna_d_scale_pct: i32,
+    pub pinna_depth_pct: i32,
+    pub prtf_frequency_scale_pct: i32,
+    pub prtf_depth_pct: i32,
+    pub unit_scale_m: f32,
+    pub head_radius_m: f32,
+    pub reflections_enabled: bool,
+    pub reflection_level: f32,
+    pub room_width_m: f32,
+    pub room_depth_m: f32,
+    pub room_height_m: f32,
+    pub reverb_enabled: bool,
+    pub reverb_level: f32,
+    pub reverb_rt60_s: f32,
+    pub reverb_predelay_ms: f32,
+    pub air_absorption: bool,
+    pub tracking_address: String,
+    pub tracking_format: String,
+    pub tracking_smoothing: f32,
+    pub tracking_invert: bool,
+    pub osc_rx_port: i32,
+}
+
+/// UI-agnostic profile + streaming server settings snapshot.
+#[derive(Clone, Debug)]
+pub struct SettingsSyncView {
+    pub locale: String,
+    pub interface_language: String,
+    pub subtitles_language: String,
+    pub hardware_acceleration: bool,
+    pub binge_watching: bool,
+    pub discord_rpc_enabled: bool,
+    pub hide_spoilers: bool,
+    pub gamepad_support: bool,
+    pub play_in_background: bool,
+    pub subtitles_auto_select: bool,
+    pub subtitles_font: String,
+    pub subtitles_size: String,
+    pub subtitles_bold: bool,
+    pub subtitles_offset: String,
+    pub seek_duration: String,
+    pub seek_short_duration: String,
+    pub next_video_popup_duration: String,
+    pub external_player: String,
+    pub audio_language: String,
+    pub ass_subtitles_styling: bool,
+    pub subtitles_text_color: Option<RgbaColor>,
+    pub subtitles_background_color: Option<RgbaColor>,
+    pub subtitles_outline_color: Option<RgbaColor>,
+    pub user_id: String,
+    pub trakt_authenticated: bool,
+    pub streaming_server_urls: Vec<String>,
+    pub streaming_https_endpoint: Option<String>,
+    pub streaming_transcode_profile: Option<String>,
+    pub pause_on_minimize: bool,
+    pub quit_on_close: bool,
+    pub player_seek_step_seconds: f32,
+    pub player_subtitle_size_percent: f32,
+    pub player_subtitle_offset_percent: f32,
+}
+
+/// UI-agnostic data export progress snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DataExportSyncView {
+    pub loading: bool,
+    pub state: Option<i32>,
+    pub detail: Option<String>,
+}
+
+/// UI-agnostic system event modal snapshot.
+#[derive(Clone, Debug)]
+pub struct EventModalView {
+    pub id: String,
+    pub title: String,
+    pub message: String,
+    pub artwork: Option<RgbaImage>,
+    pub addon_name: String,
+    pub addon_manifest_url: String,
+    pub external_url: String,
+}
+
+/// UI-agnostic player opening metadata for deep links and stream launches.
+#[derive(Clone, Debug, Default)]
+pub struct PlayerOpeningView {
+    pub title: String,
+    pub stream_name: String,
+    pub is_series: bool,
+    pub active_video_id: String,
+    pub poster: Option<RgbaImage>,
+    pub clear_menus: bool,
+}
+
+/// UI-agnostic local profile list item view model.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProfileItemView {
+    pub id: String,
+    pub name: String,
+    pub avatar: String,
+    pub role: String,
+    pub has_pin: bool,
+}
+
+/// Theme / appearance payload emitted by `client-core` customization loaders.
+#[derive(Clone, Debug)]
+pub enum ThemeAppearanceUpdate {
+    Config(Box<crate::config::AppConfig>),
+    Manifest(Box<crate::customization::ThemeManifestV1>),
+}
+
+/// Profile-specific startup config & paths snapshot projected after DB activation.
+#[derive(Clone, Debug)]
+pub struct StartupConfigView {
+    pub hardware_acceleration: bool,
+    pub thumbnail_previews: bool,
+    pub tidb_has_api_key: bool,
+    pub tidb_show_intro: bool,
+    pub tidb_show_recap: bool,
+    pub tidb_show_credits: bool,
+    pub tidb_show_preview: bool,
+    pub operations_region: String,
+    pub operations_bandwidth_mbps: String,
+    pub operations_backup_path: String,
+    pub operations_diagnostic_path: String,
+}
+
+/// UI-agnostic player episode selector projection for series playback.
+#[derive(Clone, Debug)]
+pub struct PlayerEpisodeSelectorView {
+    pub meta_id: String,
+    pub seasons: Vec<i32>,
+    pub active_season: i32,
+    pub episodes: Vec<EpisodeItemView>,
+    pub active_episode_idx: i32,
+    pub active_video_id: String,
+    pub has_next_episode: bool,
+    pub next_episode_title: String,
+    pub next_episode_poster: Option<RgbaImage>,
+    pub series_name: String,
+    pub series_runtime: String,
+    pub series_release_year: String,
+    pub series_description: String,
+    pub series_logo_url: String,
+    pub series_logo: Option<RgbaImage>,
+    pub active_season_watched: bool,
+}
+
+/// Deferred, coalesced playback-state delta producer.
+///
+/// The frontend invokes [`PendingPlayerStateDelta::take`] on the UI thread when
+/// ready to apply the update, keeping at most one outstanding UI callback while
+/// always projecting the latest playback snapshot.
+#[derive(Clone)]
+pub struct PendingPlayerStateDelta(Arc<dyn Fn() -> Option<PlayerStateDelta> + Send + Sync>);
+
+impl PendingPlayerStateDelta {
+    /// Wraps a callback that computes the latest [`PlayerStateDelta`] on demand.
+    #[must_use]
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn() -> Option<PlayerStateDelta> + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    /// Computes and returns the latest [`PlayerStateDelta`], if any.
+    #[must_use]
+    pub fn take(&self) -> Option<PlayerStateDelta> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for PendingPlayerStateDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PendingPlayerStateDelta").finish()
+    }
+}
+
+/// Diffed player playback state update projected from MPV.
+#[derive(Clone, Debug, Default)]
+pub struct PlayerStateDelta {
+    pub loading: Option<bool>,
+    pub buffering: Option<bool>,
+    pub buffering_percent: Option<f32>,
+    pub paused: Option<bool>,
+    pub volume: Option<f32>,
+    pub muted: Option<bool>,
+    pub playback_speed: Option<f32>,
+    pub progress: Option<f32>,
+    pub elapsed_time_str: Option<String>,
+    pub total_time_str: Option<String>,
+    pub duration_seconds: Option<f32>,
+    pub audio_tracks: Option<Vec<String>>,
+    pub audio_track_languages: Option<Vec<String>>,
+    pub audio_track_labels: Option<Vec<String>>,
+    pub active_audio_idx: Option<i32>,
+    pub subtitles_tracks: Option<Vec<String>>,
+    pub subtitle_track_languages: Option<Vec<String>>,
+    pub subtitle_track_origins: Option<Vec<String>>,
+    pub subtitle_languages: Option<Vec<String>>,
+    pub subtitle_language_track_indices: Option<Vec<i32>>,
+    pub active_subtitle_idx: Option<i32>,
+    pub active_secondary_subtitle_idx: Option<i32>,
+    pub ab_loop_a: Option<f32>,
+    pub ab_loop_b: Option<f32>,
+    pub hdr_mode: Option<i32>,
+    pub hdr_content: Option<bool>,
+    pub hdr_passthrough_available: Option<bool>,
+    pub video_format: Option<String>,
+    pub audio_format: Option<String>,
+    pub file_format: Option<String>,
+    pub hwdec: Option<String>,
+    pub buffered_percent: Option<f32>,
+}
+
+/// OS taskbar playback button state (used on Windows thumbnail toolbar).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskbarButtonState {
+    Hidden,
+    Playing,
+    Paused,
+}
+
+/// UI-agnostic download row view model.
+#[derive(Clone, Debug)]
+pub struct DownloadItemView {
+    pub id: String,
+    pub title: String,
+    pub filename: String,
+    pub destination: String,
+    pub status: String,
+    pub progress: f32,
+    pub can_pause: bool,
+    pub can_resume: bool,
+    pub can_play: bool,
+    pub can_cancel: bool,
+    pub can_delete: bool,
+}
+
+/// UI-agnostic Lua plugin action descriptor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginActionView {
+    pub id: String,
+    pub label: String,
+    pub icon: String,
+}
+
+/// UI-agnostic hotkey editor row view model.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HotkeyItemView {
+    pub id: String,
+    pub label: String,
+    pub context: String,
+    pub binding: String,
+}
+
+/// Update status reflected in settings and tray views.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum UpdateSettingsState {
+    Current = 0,
+    Checking = 1,
+    Available = 2,
+    UpToDate = 3,
+    Failed = 4,
+}
+
+/// Action button state for the updater settings control.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum UpdateActionKind {
+    CheckNow = 0,
+    Checking = 1,
+    ViewUpdate = 2,
+    CheckAgain = 3,
+}
+
+/// Status indicator inside the update confirmation dialog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum UpdateDialogStatus {
+    None = 0,
+    Downloading = 1,
+    OpenReleaseFailed = 2,
+    InstallFailed = 3,
+}
+
+/// Updater settings and tray status snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdateSettingsView {
+    pub state: UpdateSettingsState,
+    pub version: String,
+    pub action: UpdateActionKind,
+    pub enabled: bool,
+}
+
+/// Update release details presented in the update dialog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdateAvailableView {
+    pub version: String,
+    pub notes_markdown: String,
+    pub can_install: bool,
+}
+
+/// Hover trailer preview state snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreviewProjection {
+    pub generation: u64,
+    pub loading: bool,
+    pub has_frame: bool,
+    pub muted: bool,
+    pub status: String,
+}
+
+/// Timeline thumbnail preview state snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThumbnailProjection {
+    pub token: u64,
+    pub visible: bool,
+    pub loading: bool,
+    pub has_frame: bool,
+    pub aspect_ratio: f32,
+    pub hover_x: f32,
+    pub time_label: String,
+    pub status: String,
+    pub clear_image: bool,
+}
+
+/// Sink implemented by the active UI frontend (Slint today, Qt QML later).
+pub trait UiSink: Send + Sync + 'static {
+    /// Schedules delivery of a [`UiEvent`] onto the frontend's UI thread.
+    fn send(&self, event: UiEvent);
+
+    /// Requests the UI event loop to terminate cleanly.
+    fn quit(&self);
+}
+
+/// Cheaply clonable handle used by `client-core` services to notify the UI.
+#[derive(Clone)]
+pub struct UiHandle(Arc<dyn UiSink>);
+
+impl UiHandle {
+    /// Wraps a frontend [`UiSink`] implementation.
+    #[must_use]
+    pub fn new<S: UiSink>(sink: S) -> Self {
+        Self(Arc::new(sink))
+    }
+
+    /// Returns a no-op handle suitable for headless tests and CLI contexts.
+    #[must_use]
+    pub fn noop() -> Self {
+        struct NoopSink;
+        impl UiSink for NoopSink {
+            fn send(&self, _event: UiEvent) {}
+            fn quit(&self) {}
+        }
+        Self::new(NoopSink)
+    }
+
+    /// Dispatches `event` to the attached frontend.
+    pub fn emit(&self, event: UiEvent) {
+        self.0.send(event);
+    }
+
+    /// Requests the frontend event loop to exit.
+    pub fn quit(&self) {
+        self.0.quit();
+    }
+}
+
+/// Events emitted by `client-core` subsystems for presentation by the UI shell.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum UiEvent {
+    /// Requests the main application window to be shown and focused.
+    ShowWindow,
+    /// Updates global loading spinner state.
+    Loading(bool),
+    /// Requests the main window to display a global error toast/banner.
+    ErrorMessage(String),
+    /// Core runtime error event (clears loading spinners and shows error message).
+    CoreError(String),
+    /// Requests switching the active UI translation locale.
+    SetLocale(String),
+    /// Notifies the UI that decoded images for these URLs are now in cache.
+    ImagesRefreshed(Vec<String>),
+
+    /// Navigation snapshot changed.
+    NavigationChanged(NavigationSnapshot),
+    /// Requests switching root tab via frontend tab handler.
+    SelectTab(Tab),
+    SelectLibraryContinueWatching,
+
+    /// Auth / user avatar presentation changed.
+    AuthUpdated {
+        email: String,
+        avatar_letter: String,
+        avatar_image: Option<RgbaImage>,
+        has_avatar_image: bool,
+    },
+    /// Auth loading indicator changed.
+    AuthLoading(bool),
+    /// Auth failure message (clears loading and sets error).
+    AuthError(String),
+    /// Guest mode activated.
+    GuestLogin,
+    /// User logged out.
+    LoggedOut,
+
+    /// System event modal opened or closed.
+    EventModalUpdated(Option<EventModalView>),
+    /// Onboarding dialog opened with optional changelog markdown.
+    OnboardingOpen(bool),
+    /// Onboarding changelog markdown fetched from GitHub.
+    OnboardingChangelog(String),
+
+    /// Board projection updated.
+    BoardSynced(BoardSyncView),
+    /// Discover projection updated.
+    DiscoverSynced(DiscoverSyncView),
+    /// Discover pagination flag changed without full grid reprojection.
+    DiscoverHasNextPage(bool),
+    /// Discover filters reset before catalog reload.
+    DiscoverResetScroll,
+    LibraryResetScroll,
+    /// Library projection updated.
+    LibrarySynced(LibrarySyncView),
+    /// Library pagination/auth flags changed without full grid reprojection.
+    LibraryMeta {
+        has_next_page: bool,
+        authenticated: bool,
+    },
+    /// Library continue-watching mode toggled.
+    LibraryContinueWatchingMode(bool),
+
+    /// Calendar loading state changed.
+    CalendarLoading(bool),
+    /// Calendar projection updated.
+    CalendarSynced(CalendarSyncView),
+
+    /// Search autocomplete suggestions updated.
+    SearchLocalSynced(Vec<SearchSuggestionView>),
+    /// Search submitted from deep link or query box.
+    SearchSubmitted { query: String },
+    /// Search catalog results updated.
+    SearchResultsSynced(SearchResultsSyncView),
+
+    /// Installed + remote addons list updated.
+    AddonsSynced {
+        has_next_page: bool,
+        items: Vec<AddonItemView>,
+    },
+    /// Addon details drawer updated.
+    AddonDetailsSynced(AddonDetailsSyncView),
+    /// Requests opening the addon details view for a transport URL.
+    OpenAddonDetails(String),
+
+    /// Details loading spinner changed.
+    DetailsLoading(bool),
+    /// Details metadata or preview panel updated.
+    DetailsSynced(DetailsSyncView),
+    /// Details library/watched/notification flags updated.
+    DetailsLibraryFlagsUpdated {
+        is_in_library: bool,
+        is_watched: bool,
+        notifications_enabled: bool,
+    },
+    /// Details active season changed.
+    DetailsActiveSeason(i32),
+    /// Details trailer selection ID updated.
+    DetailsTrailerSelectionId(String),
+    /// Details stream list and providers updated.
+    StreamSelectionsSynced {
+        streams: Vec<StreamLinkView>,
+        providers: Vec<String>,
+    },
+    /// Details stream loading addon count changed.
+    DetailsStreamLoadingCount(i32),
+
+    /// Streaming server stats updated.
+    StreamingStatsUpdated(Option<StreamingStatsView>),
+    /// Cast devices updated.
+    CastDevicesUpdated {
+        devices: Vec<CastDeviceView>,
+        loading: bool,
+    },
+    /// Player opening state from deep link / saved stream.
+    PlayerOpening(PlayerOpeningView),
+    /// Diffed MPV playback property update, evaluated on the UI thread when consumed.
+    PlayerStateChanged(PendingPlayerStateDelta),
+    /// Player window/overlay title changed.
+    PlayerTitle(String),
+    /// Resets player surface state before loading a new stream or local file.
+    PlayerResetForLoad {
+        clear_error: bool,
+        loading: bool,
+        local_stream_label: Option<String>,
+    },
+    /// Player fatal/recoverable playback error shown in player overlay.
+    PlayerError(String),
+    /// Transient player status banner message.
+    PlayerStatusMessage(String),
+    /// Player sleep timer badge text changed.
+    PlayerSleepTimerLabel(String),
+    /// Skip intro/recap/credits/preview button visibility & label changed.
+    PlayerSkipSegment { visible: bool, label: String },
+    /// Last captured frame file path updated.
+    PlayerLastCapturePath(String),
+    /// Player subtitle / seek preference values synchronized.
+    PlayerSubtitlePrefs {
+        delay_seconds: Option<f32>,
+        size_percent: Option<f32>,
+        offset_percent: Option<f32>,
+        seek_step_seconds: Option<f32>,
+        short_seek_step_seconds: Option<f32>,
+    },
+    /// Video shader preset availability and active preset updated.
+    PlayerShaderUpdated(crate::shaders::ShaderUiProjection),
+    /// Player series episode selector & next-episode metadata updated or cleared.
+    PlayerEpisodeSelectorUpdated(Option<Box<PlayerEpisodeSelectorView>>),
+    /// Player active episode index changed (including return-to-details switch).
+    PlayerActiveEpisodeIdx(i32),
+    /// Returning from player to details after selecting an episode without saved stream.
+    PlayerEpisodeFallbackToDetails {
+        episode_idx: i32,
+        clear_episode_selector: bool,
+    },
+    /// HDR mode / capability updated.
+    PlayerHdrUpdated {
+        mode: i32,
+        content_hdr: bool,
+        passthrough_available: bool,
+        status_message: Option<String>,
+    },
+    /// Requests reclaiming keyboard focus for app shortcuts after stream load.
+    PlayerFocusAppShortcuts,
+    /// Player controls overlay visibility changed.
+    PlayerControlsVisible(bool),
+    /// Autohide timer elapsed; frontend should hide controls & pointer if playing and no menus open.
+    PlayerAutoHideElapsed,
+    /// Requests exiting Picture-in-Picture if active (e.g., sleep timer / EOF).
+    PlayerExitPip,
+    /// Requests closing any open player menus and resetting fullscreen/PiP/cursor on exit.
+    PlayerExitedCleanup,
+    /// Requests closing the player screen (e.g., to stream list or details).
+    PlayerCloseRequested { clear_details_stream_view: bool },
+    /// Updates the OS taskbar thumbnail button state.
+    TaskbarMediaState(TaskbarButtonState),
+    /// Updates the OS taskbar progress indicator.
+    TaskbarMediaProgress {
+        position_secs: i64,
+        duration_secs: i64,
+    },
+
+    /// Settings state projected.
+    SettingsSynced(SettingsSyncView),
+    /// Data export progress updated.
+    DataExportSynced(DataExportSyncView),
+    /// Spatial audio mode & Omniphony settings updated.
+    SpatialAudioSettingsUpdated {
+        mode_label: String,
+        omniphony: OmniphonyAudioSettingsView,
+    },
+    /// Spatial audio status banner text updated.
+    SpatialAudioStatus(String),
+    /// Streaming server runtime settings (cache/seeding/DHT/PEX/LSD/profile) updated.
+    StreamingServerConfigUpdated {
+        cache_size: String,
+        seeding: bool,
+        dht: bool,
+        pex: bool,
+        lsd: bool,
+        server_version: String,
+        torrent_profile: String,
+    },
+    /// Streaming server cache size text updated.
+    TorrentCacheSize(String),
+    /// Combined application + streaming logs text updated.
+    StreamingLogsText(String),
+
+    /// Clears third-party rating badges on the details view.
+    RatingsCleared,
+    /// Updates third-party rating badges if `media_id` is still active.
+    RatingsUpdated {
+        media_id: String,
+        ratings: MediaRatings,
+    },
+
+    /// Resets enrichment summary when starting enrichment for a new ID.
+    EnrichmentStarted { external_id: String, token: u64 },
+    /// Updates enrichment summary and attribution link if still current.
+    EnrichmentUpdated {
+        external_id: String,
+        summary: String,
+        attribution_url: String,
+        token: u64,
+    },
+
+    /// Community addons request started.
+    CommunityAddonsLoading,
+    /// Community addons page loaded.
+    CommunityAddonsLoaded {
+        items: Vec<AddonItemView>,
+        has_next_page: bool,
+        append: bool,
+        revision: u64,
+    },
+    /// Community addons directory failed.
+    CommunityAddonsUnavailable {
+        message: String,
+        revision: u64,
+    },
+    /// Owner unlocked NSFW addons in community directory.
+    CommunityAdultUnlocked,
+
+    /// Downloads list and error/loading flags changed.
+    DownloadsUpdated {
+        profile_id: String,
+        items: Vec<DownloadItemView>,
+        error: Option<String>,
+        loading: bool,
+    },
+    /// Downloads-specific error banner message.
+    DownloadsError(String),
+    /// Requests the frontend/playback host to play a completed local file.
+    PlayLocalFile { path: PathBuf, title: String },
+
+    /// Local library items and scan status updated.
+    LocalLibraryUpdated {
+        items: Vec<MediaCardView>,
+        status: String,
+    },
+    /// Local library scan status text changed.
+    LocalLibraryScanStatus(String),
+
+    /// Updater settings & tray state changed.
+    UpdateSettingsChanged(UpdateSettingsView),
+    /// Update release details are ready for display.
+    UpdateDialogAvailable(UpdateAvailableView),
+    /// Update installer download/launch started.
+    UpdateDialogInstalling { version: String },
+    /// Update installation/open-release failed.
+    UpdateDialogError(UpdateDialogStatus),
+    /// Update dialog should close.
+    UpdateDialogClosed,
+
+    /// Registered Lua plugin actions changed.
+    PluginActions(Vec<PluginActionView>),
+
+    /// Hover trailer preview metadata changed.
+    HoverPreviewMetadata(Box<TrailerPreview>),
+    /// Hover trailer preview playback state/frame changed.
+    HoverPreviewUpdated {
+        projection: PreviewProjection,
+        frame: Option<RgbaImage>,
+        clear_frame: bool,
+    },
+    /// Hover preview requested for an item with no trailer metadata.
+    HoverPreviewClose,
+    /// Hover preview in-library flag toggled optimistically.
+    HoverPreviewInLibrary(bool),
+
+    /// Timeline thumbnail preview state/frame changed.
+    ThumbnailPreviewUpdated {
+        projection: ThumbnailProjection,
+        frame: Option<RgbaImage>,
+    },
+
+    /// Profile-specific config values synchronized during startup.
+    StartupConfigLoaded(StartupConfigView),
+    /// Theme colors or manifest changed.
+    ThemeAppearance(ThemeAppearanceUpdate),
+    /// Home layout preset label changed.
+    HomeLayoutPreset(String),
+    /// Embedded streaming server URL and online status changed.
+    ServerStatus { url: String, status: String },
+    /// Stream ranking mode / filtered visibility settings updated.
+    RankingSettings { mode: String, show_filtered: bool },
+    /// Hover preview enablement and delay changed.
+    HoverPreviewConfig { enabled: bool, delay_ms: i32 },
+    /// Initial profile-scoped settings snapshot ready after startup.
+    SettingsBootstrapped(crate::models::settings::SettingsBootstrapView),
+
+    /// Local profile directory updated.
+    LocalProfilesUpdated {
+        profiles: Vec<ProfileItemView>,
+        selected_id: Option<String>,
+    },
+    /// Profile picker visibility and error message changed.
+    ProfilePickerState { open: bool, error: String },
+    /// Profile manager error or status text changed.
+    ProfileManagerError(String),
+    /// Clears transient UI dialogs and caches immediately on profile switch.
+    ProfileSwitchedCleanup,
+
+    /// Configured third-party integrations list and status changed.
+    ConfiguredIntegrationsUpdated { names: Vec<String>, status: String },
+    /// Integration status message changed.
+    IntegrationsStatus(String),
+    /// Operations status banner and restore confirmation availability changed.
+    OperationsStatus {
+        message: String,
+        restore_ready: bool,
+    },
+}
