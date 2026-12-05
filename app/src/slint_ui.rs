@@ -433,7 +433,15 @@ fn apply_ui_event(
             ui.set_search_suggestions(ModelRc::new(VecModel::from(items)));
         }
         UiEvent::SearchSubmitted { query } => {
-            let query_changed = ui.get_search_query().as_str() != query;
+            thread_local! {
+                static LAST_SUBMITTED_QUERY: RefCell<Option<String>> = const { RefCell::new(None) };
+            }
+            let query_changed = LAST_SUBMITTED_QUERY.with(|last| {
+                let mut last = last.borrow_mut();
+                let changed = last.as_deref() != Some(query.as_str());
+                *last = Some(query.clone());
+                changed
+            });
             ui.set_search_query(query.into());
             ui.set_search_suggestions(ModelRc::new(VecModel::default()));
             if query_changed {

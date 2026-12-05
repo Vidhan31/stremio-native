@@ -294,11 +294,20 @@ impl ProfileController {
                 integrations::delete_profile_credentials(profile_id.as_str())
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                core_env::queue_profile_credential_delete(profile_id.as_str())
+                static PROFILE_DELETE_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+                    std::sync::OnceLock::new();
+                let _delete_guard = PROFILE_DELETE_LOCK
+                    .get_or_init(|| tokio::sync::Mutex::new(()))
+                    .lock()
+                    .await;
+                let newly_queued = core_env::queue_profile_credential_delete(profile_id.as_str())
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
                 if let Err(error) = profiles::delete_profile(&profile_id).await {
-                    let _ = core_env::dequeue_profile_credential_delete(profile_id.as_str()).await;
+                    if newly_queued {
+                        let _ =
+                            core_env::dequeue_profile_credential_delete(profile_id.as_str()).await;
+                    }
                     return Err(error);
                 }
                 let cleanup_incomplete =

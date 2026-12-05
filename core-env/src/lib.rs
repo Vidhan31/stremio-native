@@ -484,15 +484,17 @@ async fn write_pending_credential_deletes(
     Ok(())
 }
 
-pub async fn queue_profile_credential_delete(profile_id: &str) -> Result<(), EnvError> {
+pub async fn queue_profile_credential_delete(profile_id: &str) -> Result<bool, EnvError> {
     let _guard = pending_credential_delete_lock().lock().await;
     let conn = get_db_conn().await?;
     let mut pending = read_pending_credential_deletes(&conn).await?;
     if !pending.iter().any(|id| id == profile_id) {
         pending.push(profile_id.to_owned());
         write_pending_credential_deletes(&conn, &pending).await?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
-    Ok(())
 }
 
 pub async fn dequeue_profile_credential_delete(profile_id: &str) -> Result<(), EnvError> {
