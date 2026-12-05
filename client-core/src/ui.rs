@@ -445,6 +445,37 @@ pub struct PlayerEpisodeSelectorView {
     pub active_season_watched: bool,
 }
 
+/// Deferred, coalesced playback-state delta producer.
+///
+/// The frontend invokes [`PendingPlayerStateDelta::take`] on the UI thread when
+/// ready to apply the update, keeping at most one outstanding UI callback while
+/// always projecting the latest playback snapshot.
+#[derive(Clone)]
+pub struct PendingPlayerStateDelta(Arc<dyn Fn() -> Option<PlayerStateDelta> + Send + Sync>);
+
+impl PendingPlayerStateDelta {
+    /// Wraps a callback that computes the latest [`PlayerStateDelta`] on demand.
+    #[must_use]
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn() -> Option<PlayerStateDelta> + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    /// Computes and returns the latest [`PlayerStateDelta`], if any.
+    #[must_use]
+    pub fn take(&self) -> Option<PlayerStateDelta> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for PendingPlayerStateDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PendingPlayerStateDelta").finish()
+    }
+}
+
 /// Diffed player playback state update projected from MPV.
 #[derive(Clone, Debug, Default)]
 pub struct PlayerStateDelta {
@@ -754,8 +785,8 @@ pub enum UiEvent {
     },
     /// Player opening state from deep link / saved stream.
     PlayerOpening(PlayerOpeningView),
-    /// Diffed MPV playback property update.
-    PlayerStateChanged(Box<PlayerStateDelta>),
+    /// Diffed MPV playback property update, evaluated on the UI thread when consumed.
+    PlayerStateChanged(PendingPlayerStateDelta),
     /// Player window/overlay title changed.
     PlayerTitle(String),
     /// Resets player surface state before loading a new stream or local file.
@@ -883,6 +914,7 @@ pub enum UiEvent {
 
     /// Downloads list and error/loading flags changed.
     DownloadsUpdated {
+        profile_id: String,
         items: Vec<DownloadItemView>,
         error: Option<String>,
         loading: bool,

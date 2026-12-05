@@ -59,8 +59,8 @@ use crate::{
     theintrodb::TidbSegment,
     thumbnail_preview::{ThumbnailPreview, disable_legacy_script},
     ui::{
-        EpisodeItemView, PlayerEpisodeSelectorView, PlayerStateDelta, TaskbarButtonState, UiEvent,
-        UiHandle,
+        EpisodeItemView, PendingPlayerStateDelta, PlayerEpisodeSelectorView, PlayerStateDelta,
+        TaskbarButtonState, UiEvent, UiHandle,
     },
 };
 
@@ -3432,6 +3432,19 @@ fn restore_stream_state(
     });
 }
 
+struct PendingCallbackGuard {
+    scheduler: Arc<UiStateScheduler>,
+    taken: AtomicBool,
+}
+
+impl Drop for PendingCallbackGuard {
+    fn drop(&mut self) {
+        if !self.taken.load(Ordering::Acquire) {
+            self.scheduler.pending.store(false, Ordering::Release);
+        }
+    }
+}
+
 fn schedule_ui_state(
     ui: &UiHandle,
     state: &SharedPlaybackState,
@@ -3454,29 +3467,50 @@ fn enqueue_ui_state(
         return;
     }
 
-    let applied_generation = scheduler.generation.load(Ordering::Acquire);
-    let snapshot = read_state(state).clone();
-    let (delta, resumed_playing) = {
-        let mut projection = scheduler
-            .projection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = projection.previous.as_deref();
-        let was_paused = previous.is_some_and(|p| p.paused);
-        let resumed_playing = was_paused && !snapshot.paused;
-        let delta = compute_state_delta(previous, &snapshot);
-        projection.previous = Some(snapshot);
-        (delta, resumed_playing)
+    let ui_clone = ui.clone();
+    let state_clone = Arc::clone(state);
+    let scheduler_clone = Arc::clone(scheduler);
+    let autohide_clone = Arc::clone(autohide_task);
+    let runtime_clone = runtime_handle.clone();
+    let guard = PendingCallbackGuard {
+        scheduler: Arc::clone(scheduler),
+        taken: AtomicBool::new(false),
     };
-    ui.emit(UiEvent::PlayerStateChanged(Box::new(delta)));
-    if resumed_playing {
-        reset_autohide_timer(ui, false, autohide_task, runtime_handle);
-    }
 
-    scheduler.pending.store(false, Ordering::Release);
-    if scheduler.generation.load(Ordering::Acquire) != applied_generation {
-        enqueue_ui_state(ui, state, scheduler, autohide_task, runtime_handle);
-    }
+    let pending = PendingPlayerStateDelta::new(move || {
+        guard.taken.store(true, Ordering::Release);
+        let applied_generation = scheduler_clone.generation.load(Ordering::Acquire);
+        let snapshot = read_state(&state_clone).clone();
+        let (delta, resumed_playing) = {
+            let mut projection = scheduler_clone
+                .projection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = projection.previous.as_deref();
+            let was_paused = previous.is_some_and(|p| p.paused);
+            let resumed_playing = was_paused && !snapshot.paused;
+            let delta = compute_state_delta(previous, &snapshot);
+            projection.previous = Some(snapshot);
+            (delta, resumed_playing)
+        };
+        if resumed_playing {
+            reset_autohide_timer(&ui_clone, false, &autohide_clone, &runtime_clone);
+        }
+
+        scheduler_clone.pending.store(false, Ordering::Release);
+        if scheduler_clone.generation.load(Ordering::Acquire) != applied_generation {
+            enqueue_ui_state(
+                &ui_clone,
+                &state_clone,
+                &scheduler_clone,
+                &autohide_clone,
+                &runtime_clone,
+            );
+        }
+        Some(delta)
+    });
+
+    ui.emit(UiEvent::PlayerStateChanged(pending));
 }
 
 /// Computes a sparse delta between `previous` and `state` for UI presentation.
@@ -4345,5 +4379,94 @@ mod player_title_tests {
 
         let title = format_player_title(&player, Some(&library));
         assert_eq!(title, Some("The Mandalorian".to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod ui_state_scheduler_tests {
+    use super::{PlaybackState, UiStateScheduler, schedule_ui_state};
+    use crate::ui::{PendingPlayerStateDelta, UiEvent, UiHandle, UiSink};
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn schedule_ui_state_coalesces_until_ui_consumes_callback() {
+        struct RecordingSink(Mutex<Vec<PendingPlayerStateDelta>>);
+        impl UiSink for RecordingSink {
+            fn send(&self, event: UiEvent) {
+                if let UiEvent::PlayerStateChanged(pending) = event {
+                    self.0.lock().unwrap().push(pending);
+                }
+            }
+            fn quit(&self) {}
+        }
+
+        struct ArcSink(Arc<RecordingSink>);
+        impl UiSink for ArcSink {
+            fn send(&self, event: UiEvent) {
+                self.0.send(event);
+            }
+            fn quit(&self) {
+                self.0.quit();
+            }
+        }
+
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let ui = UiHandle::new(ArcSink(Arc::clone(&sink)));
+
+        let state = Arc::new(std::sync::RwLock::new(Arc::new(PlaybackState::default())));
+        let scheduler = Arc::new(UiStateScheduler::default());
+        let autohide_task = Arc::new(Mutex::new(None));
+        let rt_handle = tokio::runtime::Handle::current();
+
+        // Simulate 3 rapid MPV state updates while the UI thread is stalled.
+        for volume in [10.0, 20.0, 35.0] {
+            *state.write().unwrap() = Arc::new(PlaybackState {
+                volume,
+                ..PlaybackState::default()
+            });
+            schedule_ui_state(&ui, &state, &scheduler, &autohide_task, &rt_handle);
+        }
+
+        // Only one callback should be queued.
+        let pending_list = std::mem::take(&mut *sink.0.lock().unwrap());
+        assert_eq!(pending_list.len(), 1);
+
+        // When the UI consumes it, it sees the latest snapshot (volume 35.0).
+        let delta = pending_list[0].take().expect("delta should be produced");
+        assert_eq!(delta.volume, Some(35.0));
+
+        // Now another update should queue a new callback with delta from 35.0 -> 50.0.
+        *state.write().unwrap() = Arc::new(PlaybackState {
+            volume: 50.0,
+            muted: true,
+            ..PlaybackState::default()
+        });
+        schedule_ui_state(&ui, &state, &scheduler, &autohide_task, &rt_handle);
+        let pending_list = std::mem::take(&mut *sink.0.lock().unwrap());
+        assert_eq!(pending_list.len(), 1);
+        let delta2 = pending_list[0].take().expect("delta2 should be produced");
+        assert_eq!(delta2.volume, Some(50.0));
+        assert_eq!(delta2.muted, Some(true));
+
+        // Dropping an unconsumed callback must reset pending so future updates are not stuck.
+        *state.write().unwrap() = Arc::new(PlaybackState {
+            volume: 60.0,
+            ..PlaybackState::default()
+        });
+        schedule_ui_state(&ui, &state, &scheduler, &autohide_task, &rt_handle);
+        {
+            let dropped = std::mem::take(&mut *sink.0.lock().unwrap());
+            assert_eq!(dropped.len(), 1);
+            drop(dropped);
+        }
+        *state.write().unwrap() = Arc::new(PlaybackState {
+            volume: 70.0,
+            ..PlaybackState::default()
+        });
+        schedule_ui_state(&ui, &state, &scheduler, &autohide_task, &rt_handle);
+        let pending_list = std::mem::take(&mut *sink.0.lock().unwrap());
+        assert_eq!(pending_list.len(), 1);
+        let delta3 = pending_list[0].take().expect("delta3 should be produced");
+        assert_eq!(delta3.volume, Some(70.0));
     }
 }

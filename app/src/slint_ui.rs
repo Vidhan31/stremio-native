@@ -564,7 +564,11 @@ fn apply_ui_event(
         }
 
         UiEvent::PlayerOpening(opening) => apply_player_opening(ui, opening),
-        UiEvent::PlayerStateChanged(delta) => apply_player_delta(ui, *delta),
+        UiEvent::PlayerStateChanged(pending) => {
+            if let Some(delta) = pending.take() {
+                apply_player_delta(ui, delta);
+            }
+        }
         UiEvent::PlayerTitle(title) => ui.set_player_title(title.into()),
         UiEvent::PlayerResetForLoad {
             clear_error,
@@ -785,10 +789,14 @@ fn apply_ui_event(
         }
 
         UiEvent::DownloadsUpdated {
+            profile_id,
             items,
             loading,
             error,
         } => {
+            if profile_id != core_env::active_profile_scope() {
+                return;
+            }
             let mapped: Vec<DownloadItem> = items.into_iter().map(to_download_item).collect();
             ui.set_download_items(ModelRc::new(VecModel::from(mapped)));
             ui.set_downloads_loading(loading);

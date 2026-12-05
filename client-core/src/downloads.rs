@@ -271,11 +271,13 @@ pub fn enqueue_player_source(
 }
 
 pub async fn project_active_profile(ui: UiHandle) {
+    let mut profile_id = core_env::active_profile_scope();
     let result = async {
-        let profile_id = crate::profiles::active_profile_id()
+        let active_id = crate::profiles::active_profile_id()
             .await
             .map_err(|_| DownloadError::Database)?;
-        list_jobs(profile_id.as_str()).await
+        profile_id = active_id.as_str().to_owned();
+        list_jobs(active_id.as_str()).await
     }
     .await;
     let (items, error) = match result {
@@ -347,6 +349,7 @@ pub async fn project_active_profile(ui: UiHandle) {
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
     ui.emit(UiEvent::DownloadsUpdated {
+        profile_id,
         items,
         error,
         loading: false,
