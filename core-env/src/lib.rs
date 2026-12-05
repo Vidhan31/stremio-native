@@ -742,9 +742,7 @@ pub async fn delete_profile_credential(profile_id: &str) -> Result<(), EnvError>
     let reference = vault_reference(profile_id)?;
     match credential_store().delete(&reference).await {
         Ok(()) | Err(credential_store::CredentialError::Missing) => {
-            let _ =
-                resolve_pending_credential_refs(profile_id, std::slice::from_ref(&reference)).await;
-            Ok(())
+            resolve_pending_credential_refs(profile_id, std::slice::from_ref(&reference)).await
         }
         Err(error) => Err(credential_error("delete profile credential", error)),
     }

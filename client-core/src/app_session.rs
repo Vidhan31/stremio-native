@@ -372,12 +372,18 @@ impl ProfileController {
                         "failed to remove secure settings credentials after deleting profile"
                     );
                     cleanup_incomplete = true;
-                } else {
-                    let _ = core_env::resolve_pending_credential_refs(
-                        profile_id.as_str(),
-                        std::slice::from_ref(&tidb_ref),
-                    )
-                    .await;
+                } else if let Err(error) = core_env::resolve_pending_credential_refs(
+                    profile_id.as_str(),
+                    std::slice::from_ref(&tidb_ref),
+                )
+                .await
+                {
+                    tracing::warn!(
+                        %error,
+                        profile_id = profile_id.as_str(),
+                        "failed to clear pending secure settings credential cleanup record after deleting profile"
+                    );
+                    cleanup_incomplete = true;
                 }
                 if let Err(error) = integrations::delete_credential_refs(&integration_refs).await {
                     tracing::warn!(
@@ -387,11 +393,19 @@ impl ProfileController {
                     );
                     cleanup_incomplete = true;
                 } else if !integration_refs.is_empty() {
-                    let _ = core_env::resolve_pending_credential_refs(
+                    if let Err(error) = core_env::resolve_pending_credential_refs(
                         profile_id.as_str(),
                         &integration_refs,
                     )
-                    .await;
+                    .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            profile_id = profile_id.as_str(),
+                            "failed to clear pending integration credential cleanup records after deleting profile"
+                        );
+                        cleanup_incomplete = true;
+                    }
                 }
                 if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await {
                     tracing::warn!(
