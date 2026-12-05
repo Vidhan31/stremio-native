@@ -36,8 +36,95 @@ use crate::{
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 static PENDING_ADDON_ORDER: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-static ADDON_REORDER_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static ADDON_REORDER_WRITER: OnceLock<tokio::sync::mpsc::UnboundedSender<AddonReorderPersistTask>> =
+    OnceLock::new();
 const ADDON_ORDER_STORAGE_KEY: &str = "stremio-native-addon-order";
+
+struct AddonReorderPersistTask {
+    profile_id: String,
+    profile: stremio_core::types::profile::Profile,
+    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: UiHandle,
+}
+
+fn reorder_writer() -> &'static tokio::sync::mpsc::UnboundedSender<AddonReorderPersistTask> {
+    ADDON_REORDER_WRITER.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AddonReorderPersistTask>();
+        tokio::spawn(async move {
+            while let Some(task) = rx.recv().await {
+                persist_addon_reorder(task).await;
+            }
+        });
+        tx
+    })
+}
+
+async fn persist_addon_reorder(task: AddonReorderPersistTask) {
+    let AddonReorderPersistTask {
+        profile_id,
+        profile,
+        runtime,
+        ui,
+    } = task;
+    let order = profile
+        .addons
+        .iter()
+        .map(|addon| addon.transport_url.to_string())
+        .collect::<Vec<_>>();
+    if let Err(error) =
+        core_env::set_profile_storage(&profile_id, ADDON_ORDER_STORAGE_KEY, Some(&order)).await
+    {
+        tracing::error!(%error, "failed to persist addon order");
+    }
+
+    let Some(auth_key) = profile.auth_key().cloned() else {
+        let stored_profile = core_env::get_profile_storage::<stremio_core::types::profile::Profile>(
+            &profile_id,
+            PROFILE_STORAGE_KEY,
+        )
+        .await;
+        let mut stored_profile = match stored_profile {
+            Ok(Some(stored_profile)) => stored_profile,
+            Ok(None) => profile,
+            Err(error) => {
+                tracing::error!(%error, "failed to read the local addon profile");
+                return;
+            }
+        };
+        apply_transport_order(&mut stored_profile.addons, &order);
+        if let Err(error) =
+            core_env::set_profile_storage(&profile_id, PROFILE_STORAGE_KEY, Some(&stored_profile))
+                .await
+        {
+            tracing::error!(%error, "failed to persist the local addon profile");
+        }
+        return;
+    };
+    let request = APIRequest::AddonCollectionSet {
+        auth_key,
+        addons: profile.addons,
+    };
+    match fetch_api::<DesktopEnv, _, _, SuccessResponse>(&request).await {
+        Ok(APIResult::Ok(_)) => {
+            runtime.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+            });
+        }
+        Ok(APIResult::Err(error)) => {
+            tracing::error!(?error, "addon order was rejected by the API");
+            ui.emit(UiEvent::ErrorMessage(
+                "Could not sync the new addon order to your account.".to_owned(),
+            ));
+        }
+        Err(error) => {
+            tracing::error!(%error, "failed to sync addon order");
+            ui.emit(UiEvent::ErrorMessage(
+                "Could not sync the new addon order to your account.".to_owned(),
+            ));
+        }
+    }
+}
 
 fn move_item<T>(items: &mut Vec<T>, from: i32, to: i32) -> bool {
     let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
@@ -316,6 +403,7 @@ impl AddonsController {
     pub fn uninstall_addon(&self, transport_url: String) {
         self.ui.emit(UiEvent::Loading(true));
         let rt = Arc::clone(&self.runtime);
+        let ui = self.ui.clone();
         tokio::spawn(async move {
             let model = rt.model().expect("model read failed");
             if let Ok(url) = Url::parse(&transport_url)
@@ -332,6 +420,8 @@ impl AddonsController {
                     field: None,
                     action: Action::Ctx(ActionCtx::UninstallAddon(descriptor)),
                 });
+            } else {
+                ui.emit(UiEvent::Loading(false));
             }
         });
     }
@@ -373,70 +463,12 @@ impl AddonsController {
             });
         }
 
-        let runtime = Arc::clone(&self.runtime);
-        let ui = self.ui.clone();
-        tokio::spawn(async move {
-            let _reorder_guard = ADDON_REORDER_LOCK
-                .get_or_init(|| tokio::sync::Mutex::new(()))
-                .lock()
-                .await;
-
-            let order = profile
-                .addons
-                .iter()
-                .map(|addon| addon.transport_url.to_string())
-                .collect::<Vec<_>>();
-            if let Err(error) = DesktopEnv::set_storage(ADDON_ORDER_STORAGE_KEY, Some(&order)).await
-            {
-                tracing::error!(%error, "failed to persist addon order");
-            }
-
-            let Some(auth_key) = profile.auth_key().cloned() else {
-                let stored_profile =
-                    DesktopEnv::get_storage::<stremio_core::types::profile::Profile>(
-                        PROFILE_STORAGE_KEY,
-                    )
-                    .await;
-                let mut stored_profile = match stored_profile {
-                    Ok(Some(stored_profile)) => stored_profile,
-                    Ok(None) => profile,
-                    Err(error) => {
-                        tracing::error!(%error, "failed to read the local addon profile");
-                        return;
-                    }
-                };
-                apply_transport_order(&mut stored_profile.addons, &order);
-                if let Err(error) =
-                    DesktopEnv::set_storage(PROFILE_STORAGE_KEY, Some(&stored_profile)).await
-                {
-                    tracing::error!(%error, "failed to persist the local addon profile");
-                }
-                return;
-            };
-            let request = APIRequest::AddonCollectionSet {
-                auth_key,
-                addons: profile.addons,
-            };
-            match fetch_api::<DesktopEnv, _, _, SuccessResponse>(&request).await {
-                Ok(APIResult::Ok(_)) => {
-                    runtime.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
-                    });
-                }
-                Ok(APIResult::Err(error)) => {
-                    tracing::error!(?error, "addon order was rejected by the API");
-                    ui.emit(UiEvent::ErrorMessage(
-                        "Could not sync the new addon order to your account.".to_owned(),
-                    ));
-                }
-                Err(error) => {
-                    tracing::error!(%error, "failed to sync addon order");
-                    ui.emit(UiEvent::ErrorMessage(
-                        "Could not sync the new addon order to your account.".to_owned(),
-                    ));
-                }
-            }
+        let profile_id = core_env::active_profile_scope();
+        let _ = reorder_writer().send(AddonReorderPersistTask {
+            profile_id,
+            profile,
+            runtime: Arc::clone(&self.runtime),
+            ui: self.ui.clone(),
         });
     }
 

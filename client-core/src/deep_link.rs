@@ -152,6 +152,9 @@ pub fn handle_command(
         }
         DeepLink::Library(request, continue_watching) => {
             ui_state.set_continue_watching_mode(continue_watching);
+            if continue_watching {
+                ui_state.mark_continue_watching_tab_entry();
+            }
             ui.emit(UiEvent::LibraryContinueWatchingMode(continue_watching));
             ui.emit(UiEvent::SelectTab(Tab::Library));
             let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Library));

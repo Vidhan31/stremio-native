@@ -35,6 +35,13 @@ pub struct MediaRatings {
     pub kitsu: Option<String>,
 }
 
+pub fn is_media_current(media_id: &str) -> bool {
+    CURRENT_MEDIA_ID
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .is_ok_and(|current| !current.is_empty() && current.as_str() == media_id)
+}
+
 pub fn clear_current_media() {
     if let Ok(mut id) = CURRENT_MEDIA_ID
         .get_or_init(|| Mutex::new(String::new()))

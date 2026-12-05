@@ -36,13 +36,12 @@ struct NotificationCredential {
     chat_id: Option<String>,
 }
 
-pub async fn configure_notification(
-    profile_id: &str,
+fn build_notification_credential(
     kind: NotificationKind,
     endpoint: &str,
     token: Option<&str>,
     chat_id: Option<&str>,
-) -> Result<(), IntegrationError> {
+) -> Result<NotificationCredential, IntegrationError> {
     let endpoint_url =
         url::Url::parse(endpoint).map_err(|_| IntegrationError::InvalidNotification)?;
     if endpoint_url.scheme() != "https" {
@@ -53,14 +52,80 @@ pub async fn configure_notification(
     {
         return Err(IntegrationError::InvalidNotification);
     }
-    let store = STORE.get().ok_or(CredentialError::Unavailable)?;
-    let reference = notification_reference(profile_id, kind)?;
-    let value = serde_json::to_vec(&NotificationCredential {
+    Ok(NotificationCredential {
         endpoint: endpoint.to_owned(),
         token: token.map(ToOwned::to_owned),
         chat_id: chat_id.map(ToOwned::to_owned),
     })
-    .map_err(|_| IntegrationError::InvalidNotification)?;
+}
+
+async fn deliver_notification(
+    kind: NotificationKind,
+    credential: &NotificationCredential,
+    message: &str,
+) -> Result<(), IntegrationError> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|_| IntegrationError::NotificationDelivery)?;
+    let request = match kind {
+        NotificationKind::Webhook => client
+            .post(&credential.endpoint)
+            .json(&serde_json::json!({ "message": message })),
+        NotificationKind::Telegram => {
+            let token = credential
+                .token
+                .as_deref()
+                .ok_or(IntegrationError::InvalidNotification)?;
+            let chat_id = credential
+                .chat_id
+                .as_deref()
+                .ok_or(IntegrationError::InvalidNotification)?;
+            let mut endpoint = url::Url::parse(&credential.endpoint)
+                .map_err(|_| IntegrationError::InvalidNotification)?;
+            endpoint.set_path(&format!(
+                "{}/bot{token}/sendMessage",
+                endpoint.path().trim_end_matches('/')
+            ));
+            client
+                .post(endpoint)
+                .json(&serde_json::json!({ "chat_id": chat_id, "text": message }))
+        }
+    };
+    let response = request
+        .send()
+        .await
+        .map_err(|_| IntegrationError::NotificationDelivery)?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(IntegrationError::NotificationDelivery)
+    }
+}
+
+pub async fn test_notification(
+    kind: NotificationKind,
+    endpoint: &str,
+    token: Option<&str>,
+    chat_id: Option<&str>,
+    message: &str,
+) -> Result<(), IntegrationError> {
+    let credential = build_notification_credential(kind, endpoint, token, chat_id)?;
+    deliver_notification(kind, &credential, message).await
+}
+
+pub async fn configure_notification(
+    profile_id: &str,
+    kind: NotificationKind,
+    endpoint: &str,
+    token: Option<&str>,
+    chat_id: Option<&str>,
+) -> Result<(), IntegrationError> {
+    let credential = build_notification_credential(kind, endpoint, token, chat_id)?;
+    let store = STORE.get().ok_or(CredentialError::Unavailable)?;
+    let reference = notification_reference(profile_id, kind)?;
+    let value =
+        serde_json::to_vec(&credential).map_err(|_| IntegrationError::InvalidNotification)?;
     store
         .put(
             &reference,
@@ -98,41 +163,7 @@ pub async fn send_notification(
     let secret = store.get(&reference).await?;
     let credential: NotificationCredential = serde_json::from_slice(secret.expose())
         .map_err(|_| IntegrationError::InvalidNotification)?;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|_| IntegrationError::NotificationDelivery)?;
-    let request = match kind {
-        NotificationKind::Webhook => client
-            .post(credential.endpoint)
-            .json(&serde_json::json!({ "message": message })),
-        NotificationKind::Telegram => {
-            let token = credential
-                .token
-                .ok_or(IntegrationError::InvalidNotification)?;
-            let chat_id = credential
-                .chat_id
-                .ok_or(IntegrationError::InvalidNotification)?;
-            let mut endpoint = url::Url::parse(&credential.endpoint)
-                .map_err(|_| IntegrationError::InvalidNotification)?;
-            endpoint.set_path(&format!(
-                "{}/bot{token}/sendMessage",
-                endpoint.path().trim_end_matches('/')
-            ));
-            client
-                .post(endpoint)
-                .json(&serde_json::json!({ "chat_id": chat_id, "text": message }))
-        }
-    };
-    let response = request
-        .send()
-        .await
-        .map_err(|_| IntegrationError::NotificationDelivery)?;
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(IntegrationError::NotificationDelivery)
-    }
+    deliver_notification(kind, &credential, message).await
 }
 
 pub async fn disconnect_notification(

@@ -56,11 +56,32 @@ impl Drop for BusyGuard {
     }
 }
 
+struct ScheduledCheckGuard(Mutex<Option<JoinHandle<()>>>);
+
+impl ScheduledCheckGuard {
+    fn abort(&self) {
+        if let Some(handle) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for ScheduledCheckGuard {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 #[derive(Clone)]
 pub struct UpdaterHandle {
     updater: Arc<Updater>,
     ui: UiHandle,
-    scheduled_check: Arc<Mutex<Option<JoinHandle<()>>>>,
+    scheduled_check: Arc<ScheduledCheckGuard>,
 }
 
 impl InstallerRequest {
@@ -115,20 +136,7 @@ impl UpdaterHandle {
     }
 
     pub fn shutdown(&self) {
-        if let Some(handle) = self
-            .scheduled_check
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            handle.abort();
-        }
-    }
-}
-
-impl Drop for UpdaterHandle {
-    fn drop(&mut self) {
-        self.shutdown();
+        self.scheduled_check.abort();
     }
 }
 
@@ -165,7 +173,7 @@ pub fn setup(ui: UiHandle, installer_request: InstallerRequest) -> UpdaterHandle
     UpdaterHandle {
         updater,
         ui,
-        scheduled_check: Arc::new(Mutex::new(Some(scheduled_check))),
+        scheduled_check: Arc::new(ScheduledCheckGuard(Mutex::new(Some(scheduled_check)))),
     }
 }
 

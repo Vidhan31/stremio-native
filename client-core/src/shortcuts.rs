@@ -217,13 +217,18 @@ impl HotkeyConfig {
         action: HotkeyAction,
         chord: KeyChord,
     ) -> Result<(), HotkeyValidationError> {
-        let binding = self
+        let idx = self
             .bindings
-            .iter_mut()
-            .find(|binding| binding.action == action)
+            .iter()
+            .position(|binding| binding.action == action)
             .ok_or(HotkeyValidationError::EmptyKey(action))?;
-        binding.chord = chord;
-        self.validate()
+        let previous = self.bindings[idx].chord.clone();
+        self.bindings[idx].chord = chord;
+        if let Err(error) = self.validate() {
+            self.bindings[idx].chord = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -290,8 +295,16 @@ pub fn load_config() -> HotkeyConfig {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<HotkeyConfig>(&bytes).ok());
     match config {
-        Some(config) if config.version == HotkeyConfig::VERSION && config.validate().is_ok() => {
-            config
+        Some(mut config) if config.version == HotkeyConfig::VERSION => {
+            for binding in &mut config.bindings {
+                binding.chord.key = normalize_config_key(&binding.chord.key);
+            }
+            if config.validate().is_ok() {
+                config
+            } else {
+                tracing::warn!(path = %path.display(), "invalid hotkey configuration; using defaults");
+                HotkeyConfig::defaults()
+            }
         }
         Some(_) => {
             tracing::warn!(path = %path.display(), "invalid hotkey configuration; using defaults");

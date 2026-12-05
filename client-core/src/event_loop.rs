@@ -650,7 +650,6 @@ pub fn start_event_loop(
                             external_url,
                         )) = event
                         {
-                            ui_state.set_event_modal_addon_manifest_url(addon_manifest_url.clone());
                             let artwork = image_cache::get_poster_image(Some(&image_url));
                             ui.emit(UiEvent::EventModalUpdated(Some(EventModalView {
                                 id,
@@ -662,7 +661,6 @@ pub fn start_event_loop(
                                 external_url,
                             })));
                         } else {
-                            ui_state.set_event_modal_addon_manifest_url(String::new());
                             ui.emit(UiEvent::EventModalUpdated(None));
                         }
                     }

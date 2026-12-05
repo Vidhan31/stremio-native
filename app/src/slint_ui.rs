@@ -6,7 +6,8 @@
 
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     sync::{Arc, Mutex},
 };
 
@@ -60,7 +61,6 @@ struct SlintUiSinkInner {
     navigation: NavigationController,
     ui_state: Arc<AppUiState>,
     playback_bridge: Mutex<Option<NativePlaybackBridge>>,
-    current_ratings_media_id: Mutex<String>,
 }
 
 impl SlintUiSink {
@@ -75,7 +75,6 @@ impl SlintUiSink {
             navigation,
             ui_state,
             playback_bridge: Mutex::new(None),
-            current_ratings_media_id: Mutex::new(String::new()),
         }))
     }
 
@@ -110,14 +109,6 @@ impl SlintUiSink {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
-
-    fn set_current_ratings_media(&self, media_id: String) {
-        *self
-            .0
-            .current_ratings_media_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = media_id;
-    }
 }
 
 impl UiSink for SlintUiSink {
@@ -140,35 +131,17 @@ impl UiSink for SlintUiSink {
                 }
                 return;
             }
-            UiEvent::RatingsCleared => {
-                self.set_current_ratings_media(String::new());
-            }
-            UiEvent::RatingsUpdated { media_id, .. } => {
-                self.set_current_ratings_media(media_id.clone());
-            }
             _ => {}
         }
 
         let ui_weak = self.0.ui.clone();
         let tray_view = self.tray_view_clone();
         let ui_state = Arc::clone(&self.0.ui_state);
-        let expected_ratings_id = self
-            .0
-            .current_ratings_media_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            apply_ui_event(
-                &ui,
-                &ui_state,
-                &expected_ratings_id,
-                tray_view.as_ref(),
-                event,
-            );
+            apply_ui_event(&ui, &ui_state, tray_view.as_ref(), event);
         });
     }
 
@@ -185,6 +158,14 @@ pub fn toggle_pip(ui: &MainWindow) {
     });
     ui.set_player_pip_active(active);
     ui.set_is_fullscreen(ui.window().is_fullscreen());
+}
+
+pub fn restore_player_window_mode(ui: &MainWindow) {
+    exit_pip(ui);
+    if ui.window().is_fullscreen() {
+        ui.window().set_fullscreen(false);
+        ui.set_is_fullscreen(false);
+    }
 }
 
 pub fn exit_pip(ui: &MainWindow) {
@@ -311,7 +292,6 @@ fn map_taskbar_state(state: TaskbarButtonState) -> taskbar_media::ButtonState {
 fn apply_ui_event(
     ui: &MainWindow,
     ui_state: &AppUiState,
-    expected_ratings_id: &str,
     tray_view: Option<&tray::TrayView>,
     event: UiEvent,
 ) {
@@ -424,9 +404,10 @@ fn apply_ui_event(
         }
 
         UiEvent::BoardSynced(view) => apply_board_sync(ui, view),
-        UiEvent::DiscoverSynced(view) => apply_discover_sync(ui, ui_state, view),
+        UiEvent::DiscoverSynced(view) => apply_discover_sync(ui, view),
         UiEvent::DiscoverHasNextPage(has_next) => ui.set_discover_has_next_page(has_next),
         UiEvent::DiscoverResetScroll => ui.set_discover_scroll_y(0.0),
+        UiEvent::LibraryResetScroll => ui.set_library_scroll_y(0.0),
         UiEvent::LibrarySynced(view) => apply_library_sync(ui, ui_state, view),
         UiEvent::LibraryMeta {
             has_next_page,
@@ -445,7 +426,12 @@ fn apply_ui_event(
                 suggestions.into_iter().map(to_search_suggestion).collect();
             ui.set_search_suggestions(ModelRc::new(VecModel::from(items)));
         }
-        UiEvent::SearchSubmitted { query } => ui.set_search_query(query.into()),
+        UiEvent::SearchSubmitted { query } => {
+            ui.set_search_query(query.into());
+            ui.set_search_suggestions(ModelRc::new(VecModel::default()));
+            ui.set_search_sections(ModelRc::new(VecModel::default()));
+            ui.set_search_catalog_count(0);
+        }
         UiEvent::SearchResultsSynced(view) => apply_search_results_sync(ui, view),
 
         UiEvent::AddonsSynced {
@@ -466,7 +452,11 @@ fn apply_ui_event(
             items,
             has_next_page,
             append,
+            revision,
         } => {
+            if !client_core::community_addons::is_revision_current(revision) {
+                return;
+            }
             let mapped: Vec<AddonItem> = items.into_iter().map(to_addon_item).collect();
             if append {
                 let mut existing: Vec<AddonItem> = ui.get_addons_community_list().iter().collect();
@@ -479,7 +469,10 @@ fn apply_ui_event(
             ui.set_addons_community_available(true);
             ui.set_addons_community_loading(false);
         }
-        UiEvent::CommunityAddonsUnavailable(message) => {
+        UiEvent::CommunityAddonsUnavailable { message, revision } => {
+            if !client_core::community_addons::is_revision_current(revision) {
+                return;
+            }
             ui.set_addons_community_loading(false);
             ui.set_addons_community_available(false);
             ui.set_error_message(message.into());
@@ -541,7 +534,7 @@ fn apply_ui_event(
             ui.set_detail_kitsu_rating("".into());
         }
         UiEvent::RatingsUpdated { media_id, ratings } => {
-            if expected_ratings_id == media_id {
+            if client_core::ratings::is_media_current(&media_id) {
                 ui.set_detail_rt_rating(ratings.rotten_tomatoes.unwrap_or_default().into());
                 ui.set_detail_metacritic_rating(ratings.metacritic.unwrap_or_default().into());
                 ui.set_detail_letterboxd_rating(ratings.letterboxd.unwrap_or_default().into());
@@ -549,17 +542,22 @@ fn apply_ui_event(
                 ui.set_detail_kitsu_rating(ratings.kitsu.unwrap_or_default().into());
             }
         }
-        UiEvent::EnrichmentStarted { external_id } => {
-            ui.set_detail_enrichment_id(external_id.into());
-            ui.set_detail_enrichment_summary("".into());
-            ui.set_detail_enrichment_attribution_url("".into());
+        UiEvent::EnrichmentStarted { external_id, token } => {
+            if client_core::metadata_enrichment::is_token_current(token) {
+                ui.set_detail_enrichment_id(external_id.into());
+                ui.set_detail_enrichment_summary("".into());
+                ui.set_detail_enrichment_attribution_url("".into());
+            }
         }
         UiEvent::EnrichmentUpdated {
             external_id,
             summary,
             attribution_url,
+            token,
         } => {
-            if ui.get_detail_enrichment_id().as_str() == external_id {
+            if client_core::metadata_enrichment::is_token_current(token)
+                && ui.get_detail_enrichment_id().as_str() == external_id
+            {
                 ui.set_detail_enrichment_summary(summary.into());
                 ui.set_detail_enrichment_attribution_url(attribution_url.into());
             }
@@ -579,10 +577,10 @@ fn apply_ui_event(
             ui.set_player_loading(loading);
             if let Some(label) = local_stream_label {
                 ui.set_player_stream_name(label.into());
+                ui.set_player_is_series(false);
             }
             ui.set_player_ab_loop_a(-1.0);
             ui.set_player_ab_loop_b(-1.0);
-            ui.set_player_sleep_timer_label("".into());
             ui.set_player_show_skip_button(false);
         }
         UiEvent::PlayerError(error) => {
@@ -640,6 +638,7 @@ fn apply_ui_event(
             episode_idx,
             clear_episode_selector,
         } => {
+            restore_player_window_mode(ui);
             ui.set_detail_active_episode_idx(episode_idx);
             ui.set_detail_in_stream_view(true);
             if clear_episode_selector {
@@ -763,13 +762,11 @@ fn apply_ui_event(
         UiEvent::UpdateDialogAvailable(view) => apply_update_available(ui, tray_view, view),
         UiEvent::UpdateDialogInstalling { version } => {
             ui.set_update_dialog_version(version.into());
-            ui.set_update_dialog_can_install(false);
             ui.set_update_dialog_status_state(UpdateDialogStatus::Downloading as i32);
             ui.set_update_installing(true);
             ui.set_update_dialog_open(true);
             if let Some(tray) = tray_view {
                 tray.set_update_installing(true);
-                tray.set_update_can_install(false);
             }
         }
         UiEvent::UpdateDialogError(status) => {
@@ -835,6 +832,9 @@ fn apply_ui_event(
             frame,
             clear_frame,
         } => {
+            if !client_core::preview_player::is_generation_current(projection.generation) {
+                return;
+            }
             ui.set_hover_preview_loading(projection.loading);
             ui.set_hover_preview_muted(projection.muted);
             ui.set_hover_preview_status(projection.status.into());
@@ -856,6 +856,9 @@ fn apply_ui_event(
             ui.set_hover_preview_in_library(in_library);
         }
         UiEvent::ThumbnailPreviewUpdated { projection, frame } => {
+            if !client_core::thumbnail_preview::is_token_current(projection.token) {
+                return;
+            }
             ui.set_player_thumbnail_visible(projection.visible);
             ui.set_player_thumbnail_hover_x(projection.hover_x);
             ui.set_player_thumbnail_loading(projection.loading);
@@ -969,26 +972,81 @@ fn apply_settings_bootstrap(ui: &MainWindow, view: SettingsBootstrapView) {
     ui.set_settings_omniphony_audio(to_omniphony_settings(view.omniphony_audio));
 }
 
+fn board_section_fingerprint(section: &BoardSectionView) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    section.title.hash(&mut hasher);
+    section.is_continue_watching.hash(&mut hasher);
+    section.items.len().hash(&mut hasher);
+    for item in &section.items {
+        item.id.hash(&mut hasher);
+        item.media_type.hash(&mut hasher);
+        item.video_id.hash(&mut hasher);
+        item.title.hash(&mut hasher);
+        item.poster_url.hash(&mut hasher);
+        item.description.hash(&mut hasher);
+        item.show_checkmark.hash(&mut hasher);
+        item.show_progress.hash(&mut hasher);
+        item.progress_value.to_bits().hash(&mut hasher);
+        if let Some(poster) = &item.poster {
+            poster.width.hash(&mut hasher);
+            poster.height.hash(&mut hasher);
+            poster.pixels.len().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 fn apply_board_sync(ui: &MainWindow, view: BoardSyncView) {
+    thread_local! {
+        static SECTION_FINGERPRINTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
     let cw: Vec<MediaCardItem> = view
         .continue_watching
         .into_iter()
         .map(to_media_card_item)
         .collect();
     ui.set_board_continue_watching(ModelRc::new(VecModel::from(cw)));
-    let sections: Vec<BoardSection> = view.sections.into_iter().map(to_board_section).collect();
-    ui.set_board_sections(ModelRc::new(VecModel::from(sections)));
+
+    let new_fingerprints: Vec<u64> = view.sections.iter().map(board_section_fingerprint).collect();
+    let existing = ui.get_board_sections();
+    let reused = existing
+        .as_any()
+        .downcast_ref::<VecModel<BoardSection>>()
+        .filter(|model| model.row_count() == view.sections.len());
+
+    if let Some(model) = reused {
+        SECTION_FINGERPRINTS.with(|prev| {
+            let mut prev = prev.borrow_mut();
+            for (idx, (section, &fp)) in view
+                .sections
+                .into_iter()
+                .zip(new_fingerprints.iter())
+                .enumerate()
+            {
+                if prev.get(idx).copied() != Some(fp) {
+                    model.set_row_data(idx, to_board_section(section));
+                }
+            }
+            *prev = new_fingerprints;
+        });
+    } else {
+        let sections: Vec<BoardSection> = view.sections.into_iter().map(to_board_section).collect();
+        ui.set_board_sections(ModelRc::new(VecModel::from(sections)));
+        SECTION_FINGERPRINTS.with(|prev| {
+            *prev.borrow_mut() = new_fingerprints;
+        });
+    }
     ui.set_board_show_server_warning(view.show_server_warning);
 }
 
-fn apply_discover_sync(ui: &MainWindow, ui_state: &AppUiState, view: DiscoverSyncView) {
-    let metrics = media_grid_metrics_for_width(ui_state.logical_width());
-    let col_count = metrics.columns.max(1) as i32;
-    ui.set_discover_column_count(col_count);
+fn apply_discover_sync(ui: &MainWindow, view: DiscoverSyncView) {
+    let col_count = view.column_count.max(1);
+    ui.set_discover_column_count(col_count as i32);
 
     let cards: Vec<MediaCardItem> = view.items.into_iter().map(to_media_card_item).collect();
     let rows: Vec<DiscoverRow> = cards
-        .chunks(col_count as usize)
+        .chunks(col_count)
         .map(|chunk| DiscoverRow {
             cols: ModelRc::new(VecModel::from(chunk.to_vec())),
         })
@@ -1084,6 +1142,9 @@ fn apply_addon_details_sync(ui: &MainWindow, view: AddonDetailsSyncView) {
 }
 
 fn apply_details_sync(ui: &MainWindow, view: DetailsSyncView) {
+    if view.filter_revision != client_core::models::details::current_filter_revision() {
+        return;
+    }
     let poster_img = view
         .poster
         .map(rgba_image_to_slint)
@@ -1297,6 +1358,12 @@ fn apply_player_delta(ui: &MainWindow, d: PlayerStateDelta) {
     if let Some(v) = d.active_secondary_subtitle_idx {
         ui.set_player_active_secondary_subtitle_idx(v);
     }
+    if let Some(v) = d.ab_loop_a {
+        ui.set_player_ab_loop_a(v);
+    }
+    if let Some(v) = d.ab_loop_b {
+        ui.set_player_ab_loop_b(v);
+    }
     if let Some(v) = d.video_format {
         ui.set_player_video_format(v.into());
     }
@@ -1416,7 +1483,9 @@ fn apply_data_export_sync(ui: &MainWindow, view: DataExportSyncView) {
     if let Some(state) = view.state {
         ui.set_settings_export_state(state);
     }
-    ui.set_settings_export_detail(view.detail.into());
+    if let Some(detail) = view.detail {
+        ui.set_settings_export_detail(detail.into());
+    }
 }
 
 fn apply_update_settings(
@@ -1461,9 +1530,35 @@ fn to_styled_text(text: &str) -> slint::StyledText {
 }
 
 fn rgba_image_to_slint(img: RgbaImage) -> slint::Image {
-    let buffer =
-        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&img.pixels, img.width, img.height);
-    slint::Image::from_rgba8(buffer)
+    const MAX_CACHED_IMAGES: usize = 256;
+    thread_local! {
+        static SLINT_IMAGE_CACHE: RefCell<(HashMap<u64, slint::Image>, VecDeque<u64>)> =
+            RefCell::new((HashMap::new(), VecDeque::new()));
+    }
+
+    let mut hasher = DefaultHasher::new();
+    img.width.hash(&mut hasher);
+    img.height.hash(&mut hasher);
+    img.pixels.hash(&mut hasher);
+    let key = hasher.finish();
+
+    SLINT_IMAGE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(existing) = cache.0.get(&key) {
+            return existing.clone();
+        }
+        let buffer =
+            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&img.pixels, img.width, img.height);
+        let image = slint::Image::from_rgba8(buffer);
+        if cache.0.len() >= MAX_CACHED_IMAGES
+            && let Some(evicted) = cache.1.pop_front()
+        {
+            cache.0.remove(&evicted);
+        }
+        cache.0.insert(key, image.clone());
+        cache.1.push_back(key);
+        image
+    })
 }
 
 fn cached_slint_image(url: &str) -> slint::Image {

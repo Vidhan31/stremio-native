@@ -114,6 +114,7 @@ pub struct ProfileController {
     ui_state: Arc<AppUiState>,
     limiter: Arc<profiles::PinAttemptLimiter>,
     pending_confirmation: Arc<Mutex<Option<String>>>,
+    switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ProfileController {
@@ -146,9 +147,11 @@ impl ProfileController {
         let limiter = Arc::clone(&self.limiter);
         let ui = self.ui.clone();
         let ui_state = Arc::clone(&self.ui_state);
+        let switch_lock = Arc::clone(&self.switch_lock);
         let pin = pin.to_owned();
 
         tokio::spawn(async move {
+            let _switch_guard = switch_lock.lock().await;
             let result = async {
                 let previous_id = profiles::active_profile_id().await?;
                 if previous_id == target_id {
@@ -285,16 +288,21 @@ impl ProfileController {
                 {
                     return Err(profiles::ProfileError::LastOwner);
                 }
-                core_env::delete_profile_credential(profile_id.as_str())
-                    .await
-                    .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
                 secure_settings::delete_profile_credentials(profile_id.as_str())
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
                 integrations::delete_profile_credentials(profile_id.as_str())
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                profiles::delete_profile(&profile_id).await
+                profiles::delete_profile(&profile_id).await?;
+                if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await {
+                    tracing::warn!(
+                        %error,
+                        profile_id = profile_id.as_str(),
+                        "failed to remove account credential after deleting profile"
+                    );
+                }
+                Ok(())
             }
             .await;
             match result {
@@ -382,18 +390,20 @@ impl IntegrationController {
                         } else {
                             endpoint.as_str()
                         };
+                        integrations::test_notification(
+                            kind,
+                            endpoint,
+                            (!secret.is_empty()).then_some(secret.as_str()),
+                            (!chat_id.is_empty()).then_some(chat_id.as_str()),
+                            "Stremio Native notification test succeeded.",
+                        )
+                        .await?;
                         integrations::configure_notification(
                             profile.as_str(),
                             kind,
                             endpoint,
                             (!secret.is_empty()).then_some(secret.as_str()),
                             (!chat_id.is_empty()).then_some(chat_id.as_str()),
-                        )
-                        .await?;
-                        integrations::send_notification(
-                            profile.as_str(),
-                            kind,
-                            "Stremio Native notification test succeeded.",
                         )
                         .await?;
                         format!("{provider} connected and tested")
@@ -619,8 +629,13 @@ impl OperationsController {
                 ));
                 backup::create_backup(&safety, None).await?;
                 let restored = backup::restore(&path, &expected_checksum).await?;
-                if let Some(secrets) = secrets {
-                    integrations::restore_secrets(secrets).await?;
+                if let Some(secrets) = secrets
+                    && let Err(error) = integrations::restore_secrets(secrets).await
+                {
+                    return Err(anyhow::anyhow!(
+                        "Database restore applied for {} profiles, but restoring encrypted credentials failed: {error}. Restart the app to rebuild runtime state.",
+                        restored.profile_count
+                    ));
                 }
                 Ok::<_, anyhow::Error>(restored)
             }
@@ -866,6 +881,7 @@ pub struct StreamActionController {
     ui_state: Arc<AppUiState>,
     discover: DiscoverController,
     clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
+    play_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl StreamActionController {
@@ -907,21 +923,44 @@ impl StreamActionController {
             bridge.prepare_stream_switch();
         }
 
+        let request_gen = self
+            .play_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let expected_nav_revision = self.navigation.snapshot().revision;
+        let expected_meta_id = self.runtime.model().ok().and_then(|model| {
+            model
+                .meta_details
+                .selected
+                .as_ref()
+                .map(|sel| sel.meta_path.id.clone())
+        });
+
         let ui = self.ui.clone();
         let runtime = Arc::clone(&self.runtime);
         let navigation = self.navigation.clone();
+        let play_generation = Arc::clone(&self.play_generation);
         tokio::spawn(async move {
             let selected = integrations::resolve_explicit_selection(selected).await;
 
-            let (title, is_series, active_video_id, poster) = runtime
+            if play_generation.load(std::sync::atomic::Ordering::SeqCst) != request_gen
+                || navigation.snapshot().revision != expected_nav_revision
+            {
+                return;
+            }
+
+            let Some((title, is_series, active_video_id, poster)) = runtime
                 .model()
                 .ok()
-                .map(|model| {
+                .and_then(|model| {
                     let selected_id = model
                         .meta_details
                         .selected
                         .as_ref()
                         .map(|sel| sel.meta_path.id.as_str());
+                    if selected_id != expected_meta_id.as_deref() {
+                        return None;
+                    }
                     let is_series = model
                         .meta_details
                         .selected
@@ -979,20 +1018,11 @@ impl StreamActionController {
                     } else {
                         detail_title.to_owned()
                     };
-                    (title, is_series, video_id, poster)
+                    Some((title, is_series, video_id, poster))
                 })
-                .unwrap_or_else(|| {
-                    (
-                        String::new(),
-                        false,
-                        selected
-                            .stream_request
-                            .as_ref()
-                            .map(|req| req.path.id.clone())
-                            .unwrap_or_default(),
-                        None,
-                    )
-                });
+            else {
+                return;
+            };
 
             ui.emit(UiEvent::PlayerOpening(PlayerOpeningView {
                 title,
@@ -1222,9 +1252,14 @@ impl StreamActionController {
             tracing::warn!(tab, "ignoring invalid tab navigation");
             return;
         };
+        if selected_tab != Tab::Library || !self.ui_state.take_continue_watching_tab_entry() {
+            self.ui_state.set_continue_watching_mode(false);
+            self.ui.emit(UiEvent::LibraryContinueWatchingMode(false));
+        }
         let transition = self
             .navigation
             .dispatch(NavigationIntent::SelectTab(selected_tab));
+        let expected_revision = transition.after.revision;
         self.ui.emit(UiEvent::NavigationChanged(transition.after));
         self.ui.emit(UiEvent::Loading(false));
         sync_tab_from_model(
@@ -1241,9 +1276,13 @@ impl StreamActionController {
             Tab::Kids => {
                 self.discover.type_changed("movie");
                 let discover = self.discover.clone();
+                let navigation = self.navigation.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(150)).await;
-                    discover.genre_changed("Family");
+                    let snapshot = navigation.snapshot();
+                    if snapshot.revision == expected_revision && snapshot.root_tab() == Tab::Kids {
+                        discover.genre_changed("Family");
+                    }
                 });
             }
             _ => {}
@@ -1651,7 +1690,12 @@ impl AppSession {
         );
 
         let auth = AuthController::new(Arc::clone(&runtime), ui.clone(), Arc::clone(&ui_state));
-        let board = BoardController::new(Arc::clone(&runtime), navigation.clone(), ui.clone());
+        let board = BoardController::new(
+            Arc::clone(&runtime),
+            navigation.clone(),
+            ui.clone(),
+            Arc::clone(&ui_state),
+        );
         let calendar =
             CalendarController::new(Arc::clone(&runtime), navigation.clone(), ui.clone());
         let discover = DiscoverController::new(
@@ -1666,7 +1710,12 @@ impl AppSession {
             ui.clone(),
             Arc::clone(&ui_state),
         );
-        let search = SearchController::new(Arc::clone(&runtime), navigation.clone(), ui.clone());
+        let search = SearchController::new(
+            Arc::clone(&runtime),
+            navigation.clone(),
+            ui.clone(),
+            Arc::clone(&ui_state),
+        );
         let addons = AddonsController::new(
             Arc::clone(&runtime),
             navigation.clone(),
@@ -1685,7 +1734,6 @@ impl AppSession {
             ui.clone(),
             playback_port,
         );
-        ui.emit(UiEvent::SettingsBootstrapped(settings_bootstrap.clone()));
 
         let updater = updater::setup(ui.clone(), updater_installer_request);
         let local_library = LocalLibraryController::start(ui.clone());
@@ -1700,6 +1748,7 @@ impl AppSession {
             ui_state: Arc::clone(&ui_state),
             limiter: Arc::new(profiles::PinAttemptLimiter::default()),
             pending_confirmation: Arc::new(Mutex::new(None)),
+            switch_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         let integrations_controller = IntegrationController { ui: ui.clone() };
         {
@@ -1725,6 +1774,7 @@ impl AppSession {
             ui_state: Arc::clone(&ui_state),
             discover: discover.clone(),
             clipboard: Arc::new(Mutex::new(arboard::Clipboard::new().ok())),
+            play_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         let window_controller = WindowController {
             runtime: Arc::clone(&runtime),
@@ -1858,16 +1908,26 @@ impl AppSession {
         }
         let server_result = self.server_handle.join();
 
-        playback_result?;
-        match server_result? {
-            Some(source) => tracing::info!(?source, "stream-server stopped"),
-            None => tracing::info!("stream-server stopped"),
+        let mut first_error = playback_result.err();
+        match server_result {
+            Ok(Some(source)) => tracing::info!(?source, "stream-server stopped"),
+            Ok(None) => tracing::info!("stream-server stopped"),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                } else {
+                    tracing::error!(%error, "stream-server shutdown failed");
+                }
+            }
         }
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 db::close_and_checkpoint_db().await;
             });
         });
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         Ok(())
     }
 }

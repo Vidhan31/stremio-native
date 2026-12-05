@@ -13,6 +13,7 @@ use std::sync::{
 pub struct AppUiState {
     logical_width_bits: AtomicU32,
     continue_watching_mode: AtomicBool,
+    pending_continue_watching_entry: AtomicBool,
     addon_details_open: AtomicBool,
     guest_mode: AtomicBool,
     addons_search_query: Mutex<String>,
@@ -31,6 +32,7 @@ impl AppUiState {
         Self {
             logical_width_bits: AtomicU32::new(1280.0_f32.to_bits()),
             continue_watching_mode: AtomicBool::new(false),
+            pending_continue_watching_entry: AtomicBool::new(false),
             addon_details_open: AtomicBool::new(false),
             guest_mode: AtomicBool::new(false),
             addons_search_query: Mutex::new(String::new()),
@@ -58,6 +60,17 @@ impl AppUiState {
     #[must_use]
     pub fn continue_watching_mode(&self) -> bool {
         self.continue_watching_mode.load(Ordering::Acquire)
+    }
+
+    pub fn mark_continue_watching_tab_entry(&self) {
+        self.pending_continue_watching_entry
+            .store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn take_continue_watching_tab_entry(&self) -> bool {
+        self.pending_continue_watching_entry
+            .swap(false, Ordering::AcqRel)
     }
 
     pub fn set_addon_details_open(&self, open: bool) {

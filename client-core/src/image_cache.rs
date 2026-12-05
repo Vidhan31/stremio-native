@@ -679,12 +679,12 @@ fn dispatch_ui_refresh() {
         finish_ui_refresh();
         return;
     }
-    if let Some(ui) = UI_HANDLE
+    let ui = UI_HANDLE
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-    {
+        .clone();
+    if let Some(ui) = ui {
         ui.emit(UiEvent::ImagesRefreshed(urls));
         finish_ui_refresh();
         return;

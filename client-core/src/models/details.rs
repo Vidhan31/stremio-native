@@ -1,7 +1,10 @@
 use std::{
     borrow::Cow,
     cell::Cell,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use core_env::DesktopEnv;
@@ -28,6 +31,16 @@ use crate::{
 };
 
 static ACTIVE_SEASON: OnceLock<Mutex<i32>> = OnceLock::new();
+static FILTER_REVISION: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn current_filter_revision() -> u64 {
+    FILTER_REVISION.load(Ordering::Acquire)
+}
+
+fn bump_filter_revision() -> u64 {
+    FILTER_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+}
 static ACTIVE_EPISODE_IDX: OnceLock<Mutex<usize>> = OnceLock::new();
 static EPISODE_SEARCH_QUERY: OnceLock<Mutex<String>> = OnceLock::new();
 static LAST_LOADED_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -184,6 +197,7 @@ impl DetailsController {
         *get_active_episode_idx()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+        bump_filter_revision();
 
         self.sync_from_runtime();
     }
@@ -226,6 +240,7 @@ impl DetailsController {
             *get_active_episode_idx()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = idx;
+            bump_filter_revision();
         }
         let rt = Arc::clone(&self.runtime);
         tokio::spawn(async move {
@@ -270,6 +285,7 @@ impl DetailsController {
         *get_search_query()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = query.to_owned();
+        bump_filter_revision();
         self.sync_from_runtime();
     }
 
@@ -753,6 +769,11 @@ pub fn sync(
     ui: &UiHandle,
 ) {
     if let Some(view) = build_sync(meta_details, is_in_library, navigation, ui) {
+        if view.filter_revision != current_filter_revision()
+            || view.route_revision != navigation.snapshot().revision
+        {
+            return;
+        }
         ui.emit(UiEvent::DetailsLoading(false));
         ui.emit(UiEvent::DetailsSynced(view));
     }
@@ -766,6 +787,8 @@ pub fn build_sync(
     navigation: &NavigationController,
     ui: &UiHandle,
 ) -> Option<DetailsSyncView> {
+    let filter_revision = current_filter_revision();
+    let route_revision = navigation.snapshot().revision;
     let selected = meta_details.selected.as_ref()?;
     let selected_id = selected.meta_path.id.as_str();
     let encoded_type: String =
@@ -882,6 +905,8 @@ pub fn build_sync(
             episode_names: Vec::new(),
             active_episode_idx: 0,
             episodes: None,
+            filter_revision,
+            route_revision,
         });
     }
 
@@ -1123,6 +1148,8 @@ pub fn build_sync(
         episode_names,
         active_episode_idx,
         episodes: episodes_changed.then_some(episode_views),
+        filter_revision,
+        route_revision,
     })
 }
 

@@ -124,10 +124,11 @@ impl CalendarController {
             .model()
             .ok()
             .map(|model| model.calendar.selectable.prev.clone());
-        if let Some(selected) = selected
-            && dispatch_calendar(&self.runtime, Some(selected))
-        {
+        if let Some(selected) = selected {
             self.ui.emit(UiEvent::CalendarLoading(true));
+            if !dispatch_calendar(&self.runtime, Some(selected)) {
+                self.ui.emit(UiEvent::CalendarLoading(false));
+            }
         }
     }
 
@@ -137,10 +138,11 @@ impl CalendarController {
             .model()
             .ok()
             .map(|model| model.calendar.selectable.next.clone());
-        if let Some(selected) = selected
-            && dispatch_calendar(&self.runtime, Some(selected))
-        {
+        if let Some(selected) = selected {
             self.ui.emit(UiEvent::CalendarLoading(true));
+            if !dispatch_calendar(&self.runtime, Some(selected)) {
+                self.ui.emit(UiEvent::CalendarLoading(false));
+            }
         }
     }
 

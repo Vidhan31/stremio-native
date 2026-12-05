@@ -6,7 +6,17 @@
 //! trailer the pointer already left are dropped instead of flashing into the
 //! popup of the next card.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicU64, Ordering},
+};
+
+static LATEST_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn is_generation_current(generation: u64) -> bool {
+    LATEST_GENERATION.load(Ordering::Acquire) == generation
+}
 
 use playback_mpv::{
     PreviewController, PreviewEvent, PreviewFrame, PreviewSource, PreviewUnavailableReason,
@@ -67,6 +77,7 @@ impl PreviewPlayer {
         let (source, projection) = {
             let mut state = lock_state(&self.state);
             state.generation = state.generation.wrapping_add(1);
+            LATEST_GENERATION.store(state.generation, Ordering::Release);
             state.active_id = Some(trailer.meta_id.clone());
             state.has_frame = false;
             let playable = state.enabled && state.worker_ready && trailer.stream_url.is_some();
@@ -111,6 +122,7 @@ impl PreviewPlayer {
         let projection = {
             let mut state = lock_state(&self.state);
             state.generation = state.generation.wrapping_add(1);
+            LATEST_GENERATION.store(state.generation, Ordering::Release);
             state.active_id = None;
             state.loading = false;
             state.has_frame = false;

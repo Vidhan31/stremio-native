@@ -165,6 +165,7 @@ impl LibraryController {
     }
 
     pub fn type_changed(&self, label: &str) {
+        self.ui.emit(crate::ui::UiEvent::LibraryResetScroll);
         *active_type_slot()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = label.to_owned();
@@ -201,6 +202,7 @@ impl LibraryController {
     }
 
     pub fn sort_changed(&self, label: &str) {
+        self.ui.emit(crate::ui::UiEvent::LibraryResetScroll);
         *active_sort_slot()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = label.to_owned();
@@ -232,6 +234,7 @@ impl LibraryController {
     }
 
     pub fn search_changed(&self, query: &str) {
+        self.ui.emit(crate::ui::UiEvent::LibraryResetScroll);
         clear_sync_state();
         *get_search_query()
             .lock()

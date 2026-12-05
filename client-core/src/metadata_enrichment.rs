@@ -1,4 +1,7 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 use futures::{StreamExt, stream::FuturesUnordered};
 use media_integrations::ProviderKind;
@@ -7,17 +10,30 @@ use crate::ui::{UiEvent, UiHandle};
 
 static LAST_REQUEST: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 static CURRENT_ENRICHMENT_ID: OnceLock<Mutex<String>> = OnceLock::new();
+static REQUEST_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn is_token_current(token: u64) -> bool {
+    REQUEST_TOKEN.load(Ordering::Acquire) == token
+}
 
 pub fn request(ui: UiHandle, external_id: String) {
+    let token = REQUEST_TOKEN.fetch_add(1, Ordering::AcqRel) + 1;
     *CURRENT_ENRICHMENT_ID
         .get_or_init(|| Mutex::new(String::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = external_id.clone();
 
     tokio::spawn(async move {
+        if !is_token_current(token) {
+            return;
+        }
         let Ok(profile_id) = crate::profiles::active_profile_id().await else {
             return;
         };
+        if !is_token_current(token) {
+            return;
+        }
         let request_key = (profile_id.as_str().to_owned(), external_id.clone());
         {
             let mut last = LAST_REQUEST
@@ -31,6 +47,7 @@ pub fn request(ui: UiHandle, external_id: String) {
         }
         ui.emit(UiEvent::EnrichmentStarted {
             external_id: external_id.clone(),
+            token,
         });
         let Ok(providers) =
             crate::integrations::enabled_metadata_providers(profile_id.as_str()).await
@@ -103,12 +120,13 @@ pub fn request(ui: UiHandle, external_id: String) {
                     watch_names.join(", ")
                 ));
             }
-            project_if_current(&ui, &external_id, summary, attribution_url.clone());
+            project_if_current(&ui, &external_id, token, summary, attribution_url.clone());
         }
     });
 }
 
 pub fn clear() {
+    REQUEST_TOKEN.fetch_add(1, Ordering::AcqRel);
     *LAST_REQUEST
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -119,17 +137,25 @@ pub fn clear() {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = String::new();
 }
 
-fn project_if_current(ui: &UiHandle, external_id: &str, summary: String, attribution_url: String) {
-    let is_current = CURRENT_ENRICHMENT_ID
-        .get_or_init(|| Mutex::new(String::new()))
-        .lock()
-        .map(|current| current.as_str() == external_id)
-        .unwrap_or(false);
+fn project_if_current(
+    ui: &UiHandle,
+    external_id: &str,
+    token: u64,
+    summary: String,
+    attribution_url: String,
+) {
+    let is_current = is_token_current(token)
+        && CURRENT_ENRICHMENT_ID
+            .get_or_init(|| Mutex::new(String::new()))
+            .lock()
+            .map(|current| current.as_str() == external_id)
+            .unwrap_or(false);
     if is_current {
         ui.emit(UiEvent::EnrichmentUpdated {
             external_id: external_id.to_owned(),
             summary,
             attribution_url,
+            token,
         });
     }
 }

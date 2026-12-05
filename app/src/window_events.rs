@@ -27,10 +27,10 @@ pub fn install(ui: &MainWindow, window_controller: WindowController, ui_state: A
                 last_focus_sync.set(Instant::now());
                 window_controller.dispatch_focus_sync();
             }
-            winit::event::WindowEvent::Resized(_) => {
+            winit::event::WindowEvent::Resized(size) => {
                 if let Some(ui) = ui_weak.upgrade() {
                     let window = ui.window();
-                    let logical_width = window.size().width as f32 / window.scale_factor().max(1.0);
+                    let logical_width = size.width as f32 / window.scale_factor().max(1.0);
                     ui_state.set_logical_width(logical_width);
                 }
             }

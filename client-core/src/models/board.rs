@@ -22,6 +22,7 @@ use crate::{
     },
     navigation::NavigationController,
     ui::{BoardSectionView, BoardSyncView, MediaCardView, UiEvent, UiHandle},
+    ui_state::AppUiState,
 };
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
@@ -31,6 +32,7 @@ pub struct BoardController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     navigation: NavigationController,
     ui: UiHandle,
+    ui_state: Arc<AppUiState>,
     catalog_loader: tokio::sync::mpsc::Sender<usize>,
 }
 
@@ -40,12 +42,14 @@ impl BoardController {
         runtime: Arc<Runtime<DesktopEnv, AppModel>>,
         navigation: NavigationController,
         ui: UiHandle,
+        ui_state: Arc<AppUiState>,
     ) -> Self {
         let catalog_loader = spawn_catalog_visibility_loader(&runtime, CatalogScope::Board);
         Self {
             runtime,
             navigation,
             ui,
+            ui_state,
             catalog_loader,
         }
     }
@@ -80,6 +84,9 @@ impl BoardController {
     }
 
     pub fn see_all_continue_watching(&self) {
+        self.ui_state.set_continue_watching_mode(true);
+        self.ui_state.mark_continue_watching_tab_entry();
+        self.ui.emit(UiEvent::LibraryContinueWatchingMode(true));
         self.ui
             .emit(UiEvent::SelectTab(crate::navigation::Tab::Library));
     }
@@ -167,6 +174,14 @@ impl BoardController {
         if let Err(error) = open::that("https://www.stremio.com/download-service") {
             tracing::warn!(%error, "could not open the streaming-service download page");
         }
+    }
+
+    pub fn dismiss_server_warning_on_reload(&self) {
+        self.dismiss_server_warning_for_months(1);
+    }
+
+    pub fn dismiss_server_warning_on_open_settings(&self) {
+        self.dismiss_server_warning_for_months(600);
     }
 
     pub fn dismiss_server_warning_for_months(&self, months: u32) {

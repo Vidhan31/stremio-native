@@ -5,7 +5,7 @@
 //! sampling the pixel under the cursor for the eyedropper, and owning the saved
 //! palettes so they survive a restart.
 
-use client_core::config::{self, SavedGradientConfig, ThemeConfig};
+use client_core::config::{self, SavedGradientConfig};
 use slint::{Color, ComponentHandle, Model as _, ModelRc, VecModel};
 
 use crate::{ColorUtils, CursorSample, MainWindow, ParsedColor, SavedGradient, slint_ui};
@@ -65,7 +65,7 @@ pub fn install(ui: &MainWindow) {
         while colors.len() > MAX_SAVED {
             colors.remove(0);
         }
-        persist(|theme| theme.saved_colors = colors.iter().map(|color| hex(*color)).collect());
+        config::save_theme_colors(colors.iter().map(|color| hex(*color)).collect());
         utils.set_saved_colors(ModelRc::new(VecModel::from(colors)));
     });
 
@@ -78,24 +78,18 @@ pub fn install(ui: &MainWindow) {
         while gradients.len() > MAX_SAVED {
             gradients.remove(0);
         }
-        persist(|theme| {
-            theme.saved_gradients = gradients
+        config::save_theme_gradients(
+            gradients
                 .iter()
                 .map(|gradient| SavedGradientConfig {
                     angle: gradient.angle,
                     start: hex(gradient.start),
                     end: hex(gradient.end),
                 })
-                .collect()
-        });
+                .collect(),
+        );
         utils.set_saved_gradients(ModelRc::new(VecModel::from(gradients)));
     });
-}
-
-fn persist(update: impl FnOnce(&mut ThemeConfig)) {
-    let mut current = config::load_config();
-    update(&mut current.theme);
-    config::save_config(&current);
 }
 
 fn saved_gradient(stored: &SavedGradientConfig) -> Option<SavedGradient> {

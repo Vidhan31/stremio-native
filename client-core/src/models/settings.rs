@@ -822,6 +822,9 @@ impl SettingsController {
             omniphony_settings,
             omniphony_decoder_available,
         };
+        controller
+            .ui
+            .emit(UiEvent::SettingsBootstrapped(bootstrap.clone()));
         controller.spawn_initial_sync(initial_spatial_audio_mode);
 
         (controller, bootstrap)
@@ -1166,14 +1169,14 @@ impl SettingsController {
             self.ui.emit(UiEvent::DataExportSynced(DataExportSyncView {
                 loading: false,
                 state: Some(1),
-                detail: String::new(),
+                detail: Some(String::new()),
             }));
             return;
         }
         self.ui.emit(UiEvent::DataExportSynced(DataExportSyncView {
             loading: true,
             state: Some(2),
-            detail: String::new(),
+            detail: Some(String::new()),
         }));
         self.runtime.dispatch(RuntimeAction {
             field: Some(AppModelField::DataExport),
@@ -1667,26 +1670,26 @@ pub fn build_data_export_sync(
         None => DataExportSyncView {
             loading: false,
             state: None,
-            detail: String::new(),
+            detail: None,
         },
         Some(Loadable::Loading) => DataExportSyncView {
             loading: true,
             state: Some(2),
-            detail: String::new(),
+            detail: Some(String::new()),
         },
         Some(Loadable::Ready(url)) => {
             let view = match open::that(url.as_str()) {
                 Ok(()) => DataExportSyncView {
                     loading: false,
                     state: Some(3),
-                    detail: String::new(),
+                    detail: Some(String::new()),
                 },
                 Err(error) => {
                     tracing::error!(%error, %url, "failed to open data export");
                     DataExportSyncView {
                         loading: false,
                         state: Some(4),
-                        detail: url.as_str().to_owned(),
+                        detail: Some(url.as_str().to_owned()),
                     }
                 }
             };
@@ -1699,7 +1702,7 @@ pub fn build_data_export_sync(
         Some(Loadable::Err(error)) => DataExportSyncView {
             loading: false,
             state: Some(5),
-            detail: format!("{error:?}"),
+            detail: Some(format!("{error:?}")),
         },
     }
 }

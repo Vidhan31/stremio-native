@@ -56,7 +56,7 @@ fn apply_event(ui: &MainWindow, event: MediaControlEvent) {
                 ui.invoke_player_seek(fraction);
             }
         }
-        _ => {}
+        _ => return,
     }
     ui.invoke_player_activity();
 }

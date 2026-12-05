@@ -90,6 +90,7 @@ impl AuthController {
     }
 
     pub fn submit_login(&self, email: &str, password: &str) {
+        let email = email.trim();
         if !is_valid_email(email) {
             self.ui.emit(UiEvent::ErrorMessage(
                 "Please enter a valid email address".to_owned(),
@@ -121,6 +122,7 @@ impl AuthController {
         privacy: bool,
         marketing: bool,
     ) {
+        let email = email.trim();
         if !is_valid_email(email) {
             self.ui.emit(UiEvent::ErrorMessage(
                 "Please enter a valid email address".to_owned(),
@@ -186,6 +188,12 @@ impl AuthController {
                     Err(_) => continue,
                 };
 
+                if social_login_generation
+                    .compare_exchange(attempt, attempt + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
                 runtime.dispatch(RuntimeAction {
                     field: None,
                     action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Login {
@@ -241,6 +249,12 @@ impl AuthController {
                     Err(_) => continue,
                 };
 
+                if social_login_generation
+                    .compare_exchange(attempt, attempt + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
                 runtime.dispatch(RuntimeAction {
                     field: None,
                     action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Apple {
@@ -267,6 +281,7 @@ impl AuthController {
     }
 
     pub fn request_password_reset(email: &str) {
+        let email = email.trim();
         if !is_valid_email(email) {
             tracing::warn!(%email, "ignored password reset for an invalid email address");
             return;
@@ -300,6 +315,7 @@ impl AuthController {
     }
 
     pub fn guest_login(&self) {
+        self.social_login_generation.fetch_add(1, Ordering::SeqCst);
         self.ui_state.set_guest_mode(true);
         self.ui.emit(UiEvent::GuestLogin);
     }

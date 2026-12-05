@@ -26,6 +26,7 @@ use crate::{
     },
     navigation::{NavigationController, NavigationIntent},
     ui::{SearchResultsSyncView, SearchSuggestionView, UiEvent, UiHandle},
+    ui_state::AppUiState,
 };
 
 static LAST_LOCAL_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
@@ -37,6 +38,7 @@ pub struct SearchController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     navigation: NavigationController,
     ui: UiHandle,
+    ui_state: Arc<AppUiState>,
     catalog_loader: tokio::sync::mpsc::Sender<usize>,
     pending_local_search: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
@@ -47,12 +49,14 @@ impl SearchController {
         runtime: Arc<Runtime<DesktopEnv, AppModel>>,
         navigation: NavigationController,
         ui: UiHandle,
+        ui_state: Arc<AppUiState>,
     ) -> Self {
         let catalog_loader = spawn_catalog_visibility_loader(&runtime, CatalogScope::Search);
         Self {
             runtime,
             navigation,
             ui,
+            ui_state,
             catalog_loader,
             pending_local_search: Arc::new(Mutex::new(None)),
         }
@@ -104,11 +108,21 @@ impl SearchController {
                 &self.ui,
                 &self.runtime,
                 &self.navigation,
-                &crate::ui_state::AppUiState::default(),
+                &self.ui_state,
             );
             return;
         }
 
+        if let Some(state) = LAST_LOCAL_SYNC_STATE.get() {
+            *state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        if let Some(state) = LAST_RESULTS_SYNC_STATE.get() {
+            *state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
         self.ui.emit(UiEvent::SearchSubmitted {
             query: query.clone(),
         });

@@ -1,9 +1,19 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
+
+static LATEST_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn is_token_current(token: u64) -> bool {
+    LATEST_TOKEN.load(Ordering::Acquire) == token
+}
 
 use playback_mpv::{
     ThumbnailController, ThumbnailEvent, ThumbnailFrame, ThumbnailQuality, ThumbnailRequest,
@@ -451,6 +461,7 @@ impl ThumbnailCoordinator {
 
     fn next_projection(&mut self, clear_image: bool) -> ThumbnailProjection {
         self.ui_token = self.ui_token.wrapping_add(1);
+        LATEST_TOKEN.store(self.ui_token, Ordering::Release);
         ThumbnailProjection {
             token: self.ui_token,
             visible: self.enabled && self.hover.is_some(),

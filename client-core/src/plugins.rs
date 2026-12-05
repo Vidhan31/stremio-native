@@ -76,12 +76,27 @@ fn lua_thread_main(
     };
 
     let registered_actions: Arc<Mutex<Vec<PluginActionView>>> = Arc::new(Mutex::new(Vec::new()));
-    if let Err(error) = init_lua_api(&lua, ui.clone(), Arc::clone(&registered_actions)) {
+    let loading_plugins = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Err(error) = init_lua_api(
+        &lua,
+        ui.clone(),
+        Arc::clone(&registered_actions),
+        Arc::clone(&loading_plugins),
+    ) {
         tracing::error!(%error, "failed to initialize Lua API bindings");
         return;
     }
 
+    loading_plugins.store(true, std::sync::atomic::Ordering::Release);
     load_plugins(&lua, &plugin_dir);
+    loading_plugins.store(false, std::sync::atomic::Ordering::Release);
+    let initial_snapshot = registered_actions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if !initial_snapshot.is_empty() {
+        ui.emit(UiEvent::PluginActions(initial_snapshot));
+    }
 
     while let Some(event) = rx.blocking_recv() {
         match event {
@@ -100,8 +115,14 @@ fn lua_thread_main(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     actions.clear();
                 }
-                ui.emit(UiEvent::PluginActions(Vec::new()));
+                loading_plugins.store(true, std::sync::atomic::Ordering::Release);
                 load_plugins(&lua, &plugin_dir);
+                loading_plugins.store(false, std::sync::atomic::Ordering::Release);
+                let snapshot = registered_actions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                ui.emit(UiEvent::PluginActions(snapshot));
             }
             LuaEvent::Shutdown => {
                 tracing::info!("plugin runtime shutting down");
@@ -141,6 +162,7 @@ fn init_lua_api(
     lua: &mlua::Lua,
     ui: UiHandle,
     registered_actions: Arc<Mutex<Vec<PluginActionView>>>,
+    loading_plugins: Arc<std::sync::atomic::AtomicBool>,
 ) -> mlua::Result<()> {
     let stremio_table = lua.create_table()?;
 
@@ -195,7 +217,9 @@ fn init_lua_api(
                 });
                 actions.clone()
             };
-            ui_actions.emit(UiEvent::PluginActions(snapshot));
+            if !loading_plugins.load(std::sync::atomic::Ordering::Acquire) {
+                ui_actions.emit(UiEvent::PluginActions(snapshot));
+            }
 
             tracing::info!(id = %id, label = %label, "plugin registered action");
             Ok(())

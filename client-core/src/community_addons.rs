@@ -413,12 +413,19 @@ pub fn default_client() -> &'static CommunityAddonClient {
     })
 }
 
+static LATEST_REQUEST_REVISION: AtomicU64 = AtomicU64::new(0);
+
+#[must_use]
+pub fn is_revision_current(revision: u64) -> bool {
+    LATEST_REQUEST_REVISION.load(Ordering::Acquire) == revision
+}
+
 /// Controller managing community addon directory queries and adult-content unlock state.
 #[derive(Clone)]
 pub struct CommunityAddonsController {
-    request_revision: Arc<AtomicU64>,
     adult_unlocked: Arc<AtomicBool>,
     limiter: Arc<crate::profiles::PinAttemptLimiter>,
+    latest_filters: Arc<std::sync::Mutex<(String, String, String, String)>>,
 }
 
 impl Default for CommunityAddonsController {
@@ -431,9 +438,14 @@ impl CommunityAddonsController {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            request_revision: Arc::new(AtomicU64::new(0)),
             adult_unlocked: Arc::new(AtomicBool::new(false)),
             limiter: Arc::new(crate::profiles::PinAttemptLimiter::default()),
+            latest_filters: Arc::new(std::sync::Mutex::new((
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ))),
         }
     }
 
@@ -445,17 +457,20 @@ impl CommunityAddonsController {
         category: &str,
         query: &str,
     ) {
+        *self
+            .latest_filters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (
+            media_type.to_owned(),
+            sort.to_owned(),
+            category.to_owned(),
+            query.to_owned(),
+        );
         let unlocked = self.adult_unlocked.load(Ordering::Acquire);
         let filters = filters_from_inputs(media_type, sort, category, query, unlocked);
         ui.emit(UiEvent::CommunityAddonsLoading);
-        let revision = self.request_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        tokio::spawn(fetch_and_project(
-            ui.clone(),
-            filters,
-            false,
-            Arc::clone(&self.request_revision),
-            revision,
-        ));
+        let revision = LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1;
+        tokio::spawn(fetch_and_project(ui.clone(), filters, false, revision));
     }
 
     pub fn load_next(
@@ -467,15 +482,23 @@ impl CommunityAddonsController {
         query: &str,
         page: i32,
     ) {
+        *self
+            .latest_filters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (
+            media_type.to_owned(),
+            sort.to_owned(),
+            category.to_owned(),
+            query.to_owned(),
+        );
         let unlocked = self.adult_unlocked.load(Ordering::Acquire);
         let mut filters = filters_from_inputs(media_type, sort, category, query, unlocked);
         filters.page = u32::try_from(page).unwrap_or(1).max(1);
-        let expected_revision = self.request_revision.load(Ordering::Acquire);
+        let expected_revision = LATEST_REQUEST_REVISION.load(Ordering::Acquire);
         tokio::spawn(fetch_and_project(
             ui.clone(),
             filters,
             true,
-            Arc::clone(&self.request_revision),
             expected_revision,
         ));
     }
@@ -489,19 +512,42 @@ impl CommunityAddonsController {
         category: &str,
         query: &str,
     ) {
+        {
+            let mut latest = self
+                .latest_filters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if latest.0.is_empty()
+                && latest.1.is_empty()
+                && latest.2.is_empty()
+                && latest.3.is_empty()
+            {
+                *latest = (
+                    media_type.to_owned(),
+                    sort.to_owned(),
+                    category.to_owned(),
+                    query.to_owned(),
+                );
+            }
+        }
         let limiter = Arc::clone(&self.limiter);
         let ui = ui.clone();
-        let request_revision = Arc::clone(&self.request_revision);
         let adult_unlocked = Arc::clone(&self.adult_unlocked);
+        let latest_filters = Arc::clone(&self.latest_filters);
         let pin = pin.to_owned();
-        let filters = filters_from_inputs(media_type, sort, category, query, true);
         tokio::spawn(async move {
             match crate::profiles::authorize_owner_pin(&pin, &limiter).await {
                 Ok(_) => {
                     adult_unlocked.store(true, Ordering::Release);
                     ui.emit(UiEvent::CommunityAdultUnlocked);
-                    let revision = request_revision.fetch_add(1, Ordering::AcqRel) + 1;
-                    fetch_and_project(ui, filters, false, request_revision, revision).await;
+                    let (media_type, sort, category, query) = latest_filters
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let filters =
+                        filters_from_inputs(&media_type, &sort, &category, &query, true);
+                    let revision = LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1;
+                    fetch_and_project(ui, filters, false, revision).await;
                 }
                 Err(error) => {
                     ui.emit(UiEvent::ErrorMessage(error.to_string()));
@@ -563,15 +609,32 @@ pub fn filters_from_inputs(
     }
 }
 
+async fn active_profile_role() -> crate::profiles::ProfileRole {
+    let Ok(active_id) = crate::profiles::active_profile_id().await else {
+        return crate::profiles::ProfileRole::Standard;
+    };
+    let Ok(profiles) = crate::profiles::list_profiles().await else {
+        return crate::profiles::ProfileRole::Standard;
+    };
+    profiles
+        .into_iter()
+        .find(|profile| profile.id == active_id)
+        .map(|profile| profile.role)
+        .unwrap_or(crate::profiles::ProfileRole::Standard)
+}
+
 async fn fetch_and_project(
     ui: UiHandle,
-    filters: CommunityAddonFilters,
+    mut filters: CommunityAddonFilters,
     append: bool,
-    request_revision: Arc<AtomicU64>,
     expected_revision: u64,
 ) {
+    let role = active_profile_role().await;
+    if role != crate::profiles::ProfileRole::Owner {
+        filters.include_nsfw = false;
+    }
     let result = default_client().fetch(&filters).await;
-    if request_revision.load(Ordering::Acquire) != expected_revision {
+    if !is_revision_current(expected_revision) {
         return;
     }
     match result {
@@ -579,6 +642,7 @@ async fn fetch_and_project(
             let items = page
                 .addons
                 .iter()
+                .filter(|addon| visible_for_profile(addon, role))
                 .cloned()
                 .map(project_community_addon)
                 .collect();
@@ -586,12 +650,14 @@ async fn fetch_and_project(
                 items,
                 has_next_page: page.has_next_page,
                 append,
+                revision: expected_revision,
             });
         }
         Err(error) => {
-            ui.emit(UiEvent::CommunityAddonsUnavailable(format!(
-                "The Stremio Addons directory is unavailable: {error}"
-            )));
+            ui.emit(UiEvent::CommunityAddonsUnavailable {
+                message: format!("The Stremio Addons directory is unavailable: {error}"),
+                revision: expected_revision,
+            });
         }
     }
 }

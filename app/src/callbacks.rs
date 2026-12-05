@@ -175,7 +175,7 @@ fn install_board(ui: &MainWindow, session: &AppSession) {
     ui.on_board_reload_server({
         let ui_weak = ui_weak.clone();
         move || {
-            board.dismiss_server_warning_for_months(1);
+            board.dismiss_server_warning_on_reload();
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_board_show_server_warning(false);
             }
@@ -185,7 +185,7 @@ fn install_board(ui: &MainWindow, session: &AppSession) {
     let board = session.board.clone();
     ui.on_board_open_server_settings({
         move || {
-            board.dismiss_server_warning_for_months(600);
+            board.dismiss_server_warning_on_open_settings();
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_board_show_server_warning(false);
             }
@@ -775,9 +775,14 @@ fn install_player(ui: &MainWindow, session: &AppSession) {
     let b = bridge.clone();
     ui.on_player_retry_playback(move || b.retry_playback());
 
-    let b = bridge.clone();
-    let nav = session.navigation.clone();
-    ui.on_player_choose_another_stream(move || b.choose_another_stream(&nav));
+    ui.on_player_choose_another_stream({
+        let ui_weak = ui_weak.clone();
+        move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.invoke_player_close();
+            }
+        }
+    });
 
     let b = bridge.clone();
     let nav = session.navigation.clone();
@@ -844,11 +849,7 @@ fn install_player(ui: &MainWindow, session: &AppSession) {
     let nav = session.navigation.clone();
     ui.on_player_close(move || {
         if let Some(ui) = ui_weak.upgrade() {
-            slint_ui::exit_pip(&ui);
-            if ui.window().is_fullscreen() {
-                ui.window().set_fullscreen(false);
-                ui.set_is_fullscreen(false);
-            }
+            slint_ui::restore_player_window_mode(&ui);
         }
         b.close(&nav);
     });

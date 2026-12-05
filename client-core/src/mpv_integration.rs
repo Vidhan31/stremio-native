@@ -1179,10 +1179,14 @@ impl NativePlaybackBridge {
     pub fn stop_for_profile_switch(&self) {
         self.cancel_statistics_poll();
         self.cancel_background_tasks();
-        {
+        let canceled_sleep_timer = {
             let mut session = lock_session(&self.session);
-            cancel_sleep_timer(&mut session);
+            let canceled = cancel_sleep_timer(&mut session);
             *session = SessionState::default();
+            canceled
+        };
+        if canceled_sleep_timer {
+            self.ui.emit(UiEvent::PlayerSleepTimerLabel(String::new()));
         }
         log_command(self.controller.send(PlaybackCommand::Stop));
         self.thumbnails.leave();
@@ -1215,7 +1219,7 @@ impl NativePlaybackBridge {
             ));
             return;
         }
-        {
+        let canceled_sleep_timer = {
             let mut session = lock_session(&self.session);
             if let Some(task) = session.recovery_task.take() {
                 task.abort();
@@ -1223,7 +1227,7 @@ impl NativePlaybackBridge {
             if let Some(task) = session.tidb_task.take() {
                 task.abort();
             }
-            cancel_sleep_timer(&mut session);
+            let canceled = cancel_sleep_timer(&mut session);
             session.playback_generation = session.playback_generation.wrapping_add(1);
             session.url = Some(url.clone());
             session.begin_subtitle_source();
@@ -1234,6 +1238,10 @@ impl NativePlaybackBridge {
             session.episode_selector_meta_id = None;
             session.episode_selector_video_id = None;
             session.episode_selector_fingerprint = None;
+            canceled
+        };
+        if canceled_sleep_timer {
+            self.ui.emit(UiEvent::PlayerSleepTimerLabel(String::new()));
         }
         let transition = navigation.dispatch(NavigationIntent::OpenPlayer);
         self.ui.emit(UiEvent::NavigationChanged(transition.after));
@@ -1396,12 +1404,13 @@ impl NativePlaybackBridge {
                 session.recovery.reset_for_source();
                 let preserve_end_timer = session.preserve_end_timer_for_next_load;
                 session.preserve_end_timer_for_next_load = false;
+                let mut canceled_sleep_timer = false;
                 if !preserve_end_timer
                     && session.sleep_timer.as_ref().is_some_and(|timer| {
                         matches!(timer.mode, SleepMode::EndOfCurrent | SleepMode::EndOfNext)
                     })
                 {
-                    cancel_sleep_timer(&mut session);
+                    canceled_sleep_timer = cancel_sleep_timer(&mut session);
                 }
                 session.playback_generation = session.playback_generation.wrapping_add(1);
                 session.url = Some(url.clone());
@@ -1419,10 +1428,18 @@ impl NativePlaybackBridge {
                 session.last_discord_paused = None;
                 session.tidb_fetched_id = None;
                 session.tidb_segments.clear();
-                Some((session.playback_generation, url, start_at))
+                Some((
+                    session.playback_generation,
+                    url,
+                    start_at,
+                    canceled_sleep_timer,
+                ))
             }
         };
-        if let Some((generation, url, start_at)) = pending_load {
+        if let Some((generation, url, start_at, canceled_sleep_timer)) = pending_load {
+            if canceled_sleep_timer {
+                self.ui.emit(UiEvent::PlayerSleepTimerLabel(String::new()));
+            }
             log_command(
                 self.controller
                     .send(PlaybackCommand::SetAbLoop { a: None, b: None }),
@@ -3901,7 +3918,8 @@ fn lock_session(session: &Mutex<SessionState>) -> std::sync::MutexGuard<'_, Sess
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn cancel_sleep_timer(session: &mut SessionState) {
+fn cancel_sleep_timer(session: &mut SessionState) -> bool {
+    let had_timer = session.sleep_timer.is_some();
     if let Some(timer) = session.sleep_timer.take() {
         timer.cancellation.cancel();
     }
@@ -3909,6 +3927,7 @@ fn cancel_sleep_timer(session: &mut SessionState) {
         task.abort();
     }
     session.preserve_end_timer_for_next_load = false;
+    had_timer
 }
 
 fn read_state(

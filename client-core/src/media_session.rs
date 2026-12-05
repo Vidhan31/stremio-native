@@ -46,7 +46,7 @@ enum Command {
         duration: Duration,
     },
     CoverDownloaded {
-        url: String,
+        request_id: u64,
         file_url: String,
     },
     Playback {
@@ -54,6 +54,7 @@ enum Command {
         position: Duration,
     },
     Clear,
+    Shutdown,
 }
 
 /// Cheap, clonable handle to the media-session worker. Every method is a
@@ -79,6 +80,10 @@ impl MediaSession {
             .spawn(move || {
                 let mut worker = Worker::new(on_event, commands_clone, runtime);
                 while let Ok(command) = receiver.recv() {
+                    if matches!(command, Command::Shutdown) {
+                        worker.clear();
+                        break;
+                    }
                     worker.handle(command);
                 }
                 // Channel closed: drop controls and wake lock on this thread,
@@ -130,6 +135,20 @@ impl MediaSession {
     }
 }
 
+impl Drop for MediaSession {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+    }
+}
+
+struct PendingMetadata {
+    title: String,
+    cover_url: Option<String>,
+    fallback_cover_url: Option<String>,
+    duration: Duration,
+    resolved_cover_url: Option<String>,
+}
+
 struct Worker {
     controls: Option<MediaControls>,
     commands: Sender<Command>,
@@ -139,8 +158,10 @@ struct Worker {
     /// was created outside a Tokio runtime, in which case remote covers are skipped.
     runtime: Option<tokio::runtime::Handle>,
     wake: Option<keepawake::KeepAwake>,
-    last_metadata: Option<(String, Option<String>, Duration)>,
-    last_playback: Option<(bool, Duration)>,
+    pending_metadata: Option<PendingMetadata>,
+    pending_playback: Option<(bool, Duration)>,
+    next_cover_request_id: u64,
+    current_cover_request_id: u64,
 }
 
 impl Worker {
@@ -155,8 +176,10 @@ impl Worker {
             pending_handler: Some(on_event),
             runtime,
             wake: None,
-            last_metadata: None,
-            last_playback: None,
+            pending_metadata: None,
+            pending_playback: None,
+            next_cover_request_id: 0,
+            current_cover_request_id: 0,
         }
     }
 
@@ -169,11 +192,14 @@ impl Worker {
                 fallback_cover_url,
                 duration,
             } => self.set_metadata(title, cover_url, fallback_cover_url, duration),
-            Command::CoverDownloaded { url, file_url } => {
-                self.handle_cover_downloaded(url, file_url);
+            Command::CoverDownloaded {
+                request_id,
+                file_url,
+            } => {
+                self.handle_cover_downloaded(request_id, file_url);
             }
             Command::Playback { playing, position } => self.set_playback(playing, position),
-            Command::Clear => self.clear(),
+            Command::Clear | Command::Shutdown => self.clear(),
         }
     }
 
@@ -205,6 +231,15 @@ impl Worker {
                 }
                 self.controls = Some(controls);
                 tracing::info!("OS media controls attached");
+                if let Some(meta) = self.pending_metadata.as_ref() {
+                    let title = meta.title.clone();
+                    let resolved = meta.resolved_cover_url.clone();
+                    let duration = meta.duration;
+                    self.apply_metadata(&title, resolved.as_deref(), duration);
+                }
+                if let Some((playing, position)) = self.pending_playback {
+                    self.apply_playback(playing, position);
+                }
             }
             Err(error) => {
                 tracing::warn!(%error, "OS media controls are unavailable");
@@ -221,14 +256,35 @@ impl Worker {
         fallback_cover_url: Option<String>,
         duration: Duration,
     ) {
-        let key = (title.clone(), cover_url.clone(), duration);
-        if self.last_metadata.as_ref() == Some(&key) {
+        if let Some(pending) = self.pending_metadata.as_ref()
+            && pending.title == title
+            && pending.cover_url == cover_url
+            && pending.fallback_cover_url == fallback_cover_url
+            && pending.duration == duration
+        {
             return;
         }
 
-        let resolved_cover_url = self.resolve_cover(&cover_url, fallback_cover_url);
+        let cover_changed = self.pending_metadata.as_ref().is_none_or(|pending| {
+            pending.cover_url != cover_url || pending.fallback_cover_url != fallback_cover_url
+        });
+
+        let resolved_cover_url = if cover_changed {
+            self.resolve_cover(&cover_url, fallback_cover_url.clone())
+        } else {
+            self.pending_metadata
+                .as_ref()
+                .and_then(|pending| pending.resolved_cover_url.clone())
+        };
+
         self.apply_metadata(&title, resolved_cover_url.as_deref(), duration);
-        self.last_metadata = Some(key);
+        self.pending_metadata = Some(PendingMetadata {
+            title,
+            cover_url,
+            fallback_cover_url,
+            duration,
+            resolved_cover_url,
+        });
     }
 
     /// Turns the requested cover into a local `file://` path the OS controls can
@@ -239,12 +295,16 @@ impl Worker {
     /// as — so `cover_art_*` re-encodes to a PNG the shell can always show. When
     /// nothing is prepared yet, each candidate (primary then fallback) is tried in
     /// order in the background, and the first that succeeds is applied via
-    /// `CoverDownloaded`, keyed on the primary URL so it matches the current item.
+    /// `CoverDownloaded`, keyed on the request identity so it matches the current item.
     fn resolve_cover(
-        &self,
+        &mut self,
         cover_url: &Option<String>,
         fallback_cover_url: Option<String>,
     ) -> Option<String> {
+        self.next_cover_request_id += 1;
+        let request_id = self.next_cover_request_id;
+        self.current_cover_request_id = request_id;
+
         let Some(url) = cover_url else {
             return None;
         };
@@ -272,8 +332,8 @@ impl Worker {
             for candidate in candidates {
                 if let Some(path) = crate::image_cache::cover_art_file(candidate).await {
                     let _ = sender.send(Command::CoverDownloaded {
+                        request_id,
                         file_url: path_to_file_url(&path),
-                        url: primary,
                     });
                     return;
                 }
@@ -283,17 +343,18 @@ impl Worker {
         None
     }
 
-    fn handle_cover_downloaded(&mut self, url: String, file_url: String) {
+    fn handle_cover_downloaded(&mut self, request_id: u64, file_url: String) {
         // Apply the freshly cached cover only if the current item still wants it.
-        let matched = match &self.last_metadata {
-            Some((title, Some(last_url), duration)) if *last_url == url => {
-                Some((title.clone(), *duration))
-            }
-            _ => None,
-        };
-        if let Some((title, duration)) = matched {
-            self.apply_metadata(&title, Some(&file_url), duration);
+        if request_id != self.current_cover_request_id {
+            return;
         }
+        let Some(pending) = self.pending_metadata.as_mut() else {
+            return;
+        };
+        pending.resolved_cover_url = Some(file_url.clone());
+        let title = pending.title.clone();
+        let duration = pending.duration;
+        self.apply_metadata(&title, Some(&file_url), duration);
     }
 
     fn apply_metadata(&mut self, title: &str, cover_url: Option<&str>, duration: Duration) {
@@ -331,9 +392,14 @@ impl Worker {
     fn set_playback(&mut self, playing: bool, position: Duration) {
         self.set_wake(playing);
 
-        if self.last_playback == Some((playing, position)) {
+        if self.pending_playback == Some((playing, position)) {
             return;
         }
+        self.apply_playback(playing, position);
+        self.pending_playback = Some((playing, position));
+    }
+
+    fn apply_playback(&mut self, playing: bool, position: Duration) {
         if let Some(controls) = self.controls.as_mut() {
             let progress = Some(MediaPosition(position));
             let playback = if playing {
@@ -345,13 +411,14 @@ impl Worker {
                 tracing::warn!(%error, "OS media playback update failed");
             }
         }
-        self.last_playback = Some((playing, position));
     }
 
     fn clear(&mut self) {
         self.set_wake(false);
-        self.last_metadata = None;
-        self.last_playback = None;
+        self.pending_metadata = None;
+        self.pending_playback = None;
+        self.next_cover_request_id += 1;
+        self.current_cover_request_id = self.next_cover_request_id;
         if let Some(controls) = self.controls.as_mut()
             && let Err(error) = controls.set_playback(MediaPlayback::Stopped)
         {
@@ -387,6 +454,20 @@ fn secs_to_duration(secs: i64) -> Duration {
     Duration::from_secs(secs.max(0) as u64)
 }
 
+fn encode_windows_path_to_file_url(path_str: &str) -> String {
+    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(path_str);
+    let forward = clean_path.replace('\\', "/");
+    let mut url = url::Url::parse("file:///").expect("file:/// is a valid base URL");
+    let segments = forward
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty());
+    if let Ok(mut path_segments) = url.path_segments_mut() {
+        path_segments.extend(segments);
+    }
+    url.into()
+}
+
 fn path_to_file_url(path: &std::path::Path) -> String {
     let abs_path = if path.is_absolute() {
         path.to_path_buf()
@@ -396,13 +477,24 @@ fn path_to_file_url(path: &std::path::Path) -> String {
         path.to_path_buf()
     };
 
+    if let Ok(url) = url::Url::from_file_path(&abs_path) {
+        return url.into();
+    }
+
     let path_str = abs_path.to_string_lossy();
     if cfg!(target_os = "windows") {
-        let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
-        let win_path = clean_path.replace('/', r"\");
-        format!("file://{}", win_path)
+        encode_windows_path_to_file_url(&path_str)
     } else {
-        format!("file://{}", path_str)
+        let mut url = url::Url::parse("file:///").expect("file:/// is a valid base URL");
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.extend(
+                path_str
+                    .trim_start_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty()),
+            );
+        }
+        url.into()
     }
 }
 
@@ -435,5 +527,24 @@ mod tests {
         let url = path_to_file_url(relative);
         assert!(url.starts_with("file://"));
         assert!(!url.contains("file://storage"));
+    }
+
+    #[test]
+    fn path_to_file_url_round_trips_hash_directory() {
+        let dir_with_hash = std::env::temp_dir().join("stremio#cover");
+        let file_path = dir_with_hash.join("poster.png");
+        let uri = path_to_file_url(&file_path);
+        assert!(uri.contains("%23"));
+        let parsed = url::Url::parse(&uri).expect("valid file URI");
+        let recovered = parsed.to_file_path().expect("round-trip file path");
+        assert_eq!(recovered, file_path);
+    }
+
+    #[test]
+    fn windows_drive_path_encodes_as_file_uri() {
+        let uri = encode_windows_path_to_file_url(r"C:\Users\dev#1\cover.png");
+        assert_eq!(uri, "file:///C:/Users/dev%231/cover.png");
+        let parsed = url::Url::parse(&uri).expect("valid Windows file URI");
+        assert_eq!(parsed.path(), "/C:/Users/dev%231/cover.png");
     }
 }

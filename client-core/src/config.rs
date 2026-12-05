@@ -282,6 +282,18 @@ pub fn with_config<R>(read: impl FnOnce(&AppConfig) -> R) -> R {
     read(&AppConfig::default())
 }
 
+pub fn save_theme_colors(colors: Vec<String>) {
+    let mut current = load_config();
+    current.theme.saved_colors = colors;
+    save_config(&current);
+}
+
+pub fn save_theme_gradients(gradients: Vec<SavedGradientConfig>) {
+    let mut current = load_config();
+    current.theme.saved_gradients = gradients;
+    save_config(&current);
+}
+
 pub fn save_config(config: &AppConfig) {
     if let Some(lock) = APP_CONFIG.get()
         && let Ok(mut guard) = lock.write()

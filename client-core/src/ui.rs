@@ -256,6 +256,8 @@ pub struct DetailsSyncView {
     pub episode_names: Vec<String>,
     pub active_episode_idx: i32,
     pub episodes: Option<Vec<EpisodeItemView>>,
+    pub filter_revision: u64,
+    pub route_revision: u64,
 }
 
 /// UI-agnostic stream link view model.
@@ -363,7 +365,7 @@ pub struct SettingsSyncView {
 pub struct DataExportSyncView {
     pub loading: bool,
     pub state: Option<i32>,
-    pub detail: String,
+    pub detail: Option<String>,
 }
 
 /// UI-agnostic system event modal snapshot.
@@ -688,6 +690,7 @@ pub enum UiEvent {
     DiscoverHasNextPage(bool),
     /// Discover filters reset before catalog reload.
     DiscoverResetScroll,
+    LibraryResetScroll,
     /// Library projection updated.
     LibrarySynced(LibrarySyncView),
     /// Library pagination/auth flags changed without full grid reprojection.
@@ -852,12 +855,13 @@ pub enum UiEvent {
     },
 
     /// Resets enrichment summary when starting enrichment for a new ID.
-    EnrichmentStarted { external_id: String },
+    EnrichmentStarted { external_id: String, token: u64 },
     /// Updates enrichment summary and attribution link if still current.
     EnrichmentUpdated {
         external_id: String,
         summary: String,
         attribution_url: String,
+        token: u64,
     },
 
     /// Community addons request started.
@@ -867,9 +871,13 @@ pub enum UiEvent {
         items: Vec<AddonItemView>,
         has_next_page: bool,
         append: bool,
+        revision: u64,
     },
     /// Community addons directory failed.
-    CommunityAddonsUnavailable(String),
+    CommunityAddonsUnavailable {
+        message: String,
+        revision: u64,
+    },
     /// Owner unlocked NSFW addons in community directory.
     CommunityAdultUnlocked,
 

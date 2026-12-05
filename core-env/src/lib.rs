@@ -294,11 +294,99 @@ pub async fn load_profile_scope(
         .map_err(|error| EnvError::Serde(error.to_string()))
 }
 
-fn active_profile_scope() -> String {
+pub fn active_profile_scope() -> String {
     ACTIVE_PROFILE_ID
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+pub async fn get_profile_storage<T: for<'de> Deserialize<'de> + Send + 'static>(
+    profile_id: &str,
+    key: &str,
+) -> Result<Option<T>, EnvError> {
+    let mut conn = get_db_conn().await?;
+    let mut rows = conn
+        .query(
+            "SELECT value FROM profile_core_storage WHERE profile_id = ? AND key = ?",
+            (profile_id, key),
+        )
+        .await
+        .map_err(|e| EnvError::StorageReadError(e.to_string()))?;
+
+    let value_str = if let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| EnvError::StorageReadError(e.to_string()))?
+    {
+        Some(
+            row.get::<String>(0)
+                .map_err(|e| EnvError::StorageReadError(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    drop(rows);
+    let Some(value_str) = value_str else {
+        return Ok(None);
+    };
+    let mut json: serde_json::Value =
+        serde_json::from_str(&value_str).map_err(|error| EnvError::Serde(error.to_string()))?;
+    if key == PROFILE_STORAGE_KEY {
+        rehydrate_profile_from_vault(&mut conn, profile_id, &mut json).await?;
+    }
+    serde_json::from_value(json)
+        .map(Some)
+        .map_err(|error| EnvError::Serde(error.to_string()))
+}
+
+pub async fn set_profile_storage<T: Serialize>(
+    profile_id: &str,
+    key: &str,
+    value: Option<&T>,
+) -> Result<(), EnvError> {
+    let value_json = match value {
+        Some(v) => Some(serde_json::to_value(v).map_err(|e| EnvError::Serde(e.to_string()))?),
+        None => None,
+    };
+    set_profile_storage_json(profile_id, key, value_json).await
+}
+
+async fn set_profile_storage_json(
+    profile_id: &str,
+    key: &str,
+    value_json: Option<serde_json::Value>,
+) -> Result<(), EnvError> {
+    let conn = get_db_conn().await?;
+    if key == PROFILE_STORAGE_KEY && value_json.is_none() {
+        let reference = vault_reference(profile_id)?;
+        credential_store()
+            .delete(&reference)
+            .await
+            .map_err(|error| credential_error("delete profile credential", error))?;
+    }
+    if let Some(mut value) = value_json {
+        if key == PROFILE_STORAGE_KEY {
+            prepare_profile_for_storage(profile_id, &mut value).await?;
+        }
+        let val =
+            serde_json::to_string(&value).map_err(|error| EnvError::Serde(error.to_string()))?;
+        conn.execute(
+            "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, ?, ?)
+             ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value",
+            (profile_id, key, val),
+        )
+        .await
+        .map_err(|e| EnvError::StorageWriteError(e.to_string()))?;
+    } else {
+        conn.execute(
+            "DELETE FROM profile_core_storage WHERE profile_id = ? AND key = ?",
+            (profile_id, key),
+        )
+        .await
+        .map_err(|e| EnvError::StorageWriteError(e.to_string()))?;
+    }
+    Ok(())
 }
 
 fn credential_store() -> &'static Arc<dyn credential_store::CredentialStore> {
@@ -549,40 +637,8 @@ impl Env for DesktopEnv {
     ) -> TryEnvFuture<Option<T>> {
         let key = key.to_owned();
         async move {
-            let mut conn = get_db_conn().await?;
             let profile_id = active_profile_scope();
-            let mut rows = conn
-                .query(
-                    "SELECT value FROM profile_core_storage WHERE profile_id = ? AND key = ?",
-                    (profile_id.as_str(), key.as_str()),
-                )
-                .await
-                .map_err(|e| EnvError::StorageReadError(e.to_string()))?;
-
-            let value_str = if let Some(row) = rows
-                .next()
-                .await
-                .map_err(|e| EnvError::StorageReadError(e.to_string()))?
-            {
-                Some(
-                    row.get::<String>(0)
-                        .map_err(|e| EnvError::StorageReadError(e.to_string()))?,
-                )
-            } else {
-                None
-            };
-            drop(rows);
-            let Some(value_str) = value_str else {
-                return Ok(None);
-            };
-            let mut json: serde_json::Value = serde_json::from_str(&value_str)
-                .map_err(|error| EnvError::Serde(error.to_string()))?;
-            if key == PROFILE_STORAGE_KEY {
-                rehydrate_profile_from_vault(&mut conn, &profile_id, &mut json).await?;
-            }
-            serde_json::from_value(json)
-                .map(Some)
-                .map_err(|error| EnvError::Serde(error.to_string()))
+            get_profile_storage(&profile_id, &key).await
         }
         .boxed()
     }
@@ -597,37 +653,8 @@ impl Env for DesktopEnv {
             None => None,
         };
         async move {
-            let conn = get_db_conn().await?;
             let profile_id = active_profile_scope();
-            if key == PROFILE_STORAGE_KEY && value_json.is_none() {
-                let reference = vault_reference(&profile_id)?;
-                credential_store()
-                    .delete(&reference)
-                    .await
-                    .map_err(|error| credential_error("delete profile credential", error))?;
-            }
-            if let Some(mut value) = value_json {
-                if key == PROFILE_STORAGE_KEY {
-                    prepare_profile_for_storage(&profile_id, &mut value).await?;
-                }
-                let val = serde_json::to_string(&value)
-                    .map_err(|error| EnvError::Serde(error.to_string()))?;
-                conn.execute(
-                    "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, ?, ?)
-                     ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value",
-                    (profile_id, key, val),
-                )
-                .await
-                .map_err(|e| EnvError::StorageWriteError(e.to_string()))?;
-            } else {
-                conn.execute(
-                    "DELETE FROM profile_core_storage WHERE profile_id = ? AND key = ?",
-                    (profile_id, key),
-                )
-                .await
-                .map_err(|e| EnvError::StorageWriteError(e.to_string()))?;
-            }
-            Ok(())
+            set_profile_storage_json(&profile_id, &key, value_json).await
         }
         .boxed()
     }
