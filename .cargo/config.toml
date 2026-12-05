@@ -44,6 +44,12 @@ rustflags = [
     # crash path substantially more headroom than the PE default.
     "-C",
     "link-arg=/STACK:8388608",
+    "-C",
+    "control-flow-guard=yes",
+    "-C",
+    "link-arg=/GUARD:CF",
+    "-C",
+    "link-arg=/CETCOMPAT",
 ]
 
 [target.'cfg(all(target_arch = "aarch64", windows, target_env = "msvc"))']
@@ -54,12 +60,33 @@ rustflags = [
     "linker=rust-lld",
     "-C",
     "link-arg=/STACK:8388608",
+    "-C",
+    "control-flow-guard=yes",
+    "-C",
+    "link-arg=/GUARD:CF",
+    "-C",
+    "link-arg=/CETCOMPAT",
 ]
 
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux"))']
 # Keep official x64 artifacts reproducible across CI runners; `native` would
 # silently make the release depend on whichever CPU happened to build it.
-rustflags = ["-C", "target-cpu=x86-64-v3"]
+rustflags = [
+    "-C",
+    "target-cpu=x86-64-v3",
+    "-C",
+    "link-arg=-Wl,-z,relro,-z,now",
+    "-C",
+    "link-arg=-Wl,-z,noexecstack",
+]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = [
+    "-C",
+    "link-arg=-Wl,-z,relro,-z,now",
+    "-C",
+    "link-arg=-Wl,-z,noexecstack",
+]
 
 # Keep debug builds responsive without optimizing the entire dependency graph.
 # These crates own the application's image decode, hashing/compression, and

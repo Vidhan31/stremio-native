@@ -37,3 +37,6 @@ chardetng = { workspace = true }
 [features]
 default = ["libtorrent"]
 libtorrent = ["dep:libtorrent-sys", "dep:tokio-util"]
+
+[lints]
+workspace = true

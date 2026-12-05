@@ -88,3 +88,6 @@ default = [
 in-process = ["core-env/in-process", "server-connector/in-process"]
 plugins = ["dep:mlua"]
 profiling = ["hotpath/hotpath", "hotpath/hotpath-alloc", "hotpath/tokio", "hotpath/reqwest-0-12"]
+
+[lints]
+workspace = true

@@ -17,3 +17,6 @@ cc = "1.2"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 
+
+[lints]
+workspace = true

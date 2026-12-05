@@ -58,3 +58,6 @@ profiling = [
     "hotpath/tokio",
     "hotpath/reqwest-0-12",
 ]
+
+[lints]
+workspace = true

@@ -19,3 +19,6 @@ url.workspace = true
 [dev-dependencies]
 credential-store = { path = "../credential-store" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

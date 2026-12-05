@@ -1,0 +1,88 @@
+# Task runner for stremio-native.
+# Automatically runs inside the `stremio-dev` Distrobox container when invoked
+# from a Linux host, or directly when already inside the container (or non-Linux).
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+container := "stremio-dev"
+
+default:
+    @just --list
+
+# Run a command inside `stremio-dev` (with vcpkg env) if on a Linux host, or directly otherwise.
+_in-env cmd:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "$(uname -s)" != "Linux" || -f /run/.containerenv ]]; then
+        if [[ "$(uname -s)" == "Linux" ]]; then
+            export VCPKG_ROOT="${VCPKG_ROOT:-/opt/vcpkg}"
+            export VCPKG_INSTALLED_DIR="${VCPKG_INSTALLED_DIR:-/opt/vcpkg/installed}"
+            export VCPKGRS_TRIPLET="${VCPKGRS_TRIPLET:-x64-linux-release}"
+        fi
+        exec bash -euo pipefail -c '{{cmd}}'
+    fi
+    if ! command -v distrobox >/dev/null 2>&1; then
+        echo "error: not inside '{{container}}' container and 'distrobox' was not found on host" >&2
+        exit 1
+    fi
+    exec distrobox enter "{{container}}" -- bash -euo pipefail -c '
+        export VCPKG_ROOT="${VCPKG_ROOT:-/opt/vcpkg}"
+        export VCPKG_INSTALLED_DIR="${VCPKG_INSTALLED_DIR:-/opt/vcpkg/installed}"
+        export VCPKGRS_TRIPLET="${VCPKGRS_TRIPLET:-x64-linux-release}"
+        eval "$1"
+    ' _ '{{cmd}}'
+
+# Format Rust code and TOML files (if taplo is installed)
+fmt:
+    @just _in-env "cargo fmt --all && if command -v taplo >/dev/null 2>&1; then taplo fmt; fi"
+
+# Check formatting without modifying files
+fmt-check:
+    @just _in-env "cargo fmt --all -- --check && if command -v taplo >/dev/null 2>&1; then taplo fmt --check; fi"
+
+# Lint Rust code with Clippy (defaults to entire workspace)
+lint *args="":
+    @just _in-env "cargo clippy --locked {{ if args == "" { "--workspace --all-targets" } else { args } }} -- -D warnings"
+
+# Type-check Rust crates (defaults to entire workspace)
+check *args="":
+    @just _in-env "cargo check --locked {{ if args == "" { "--workspace --all-targets" } else { args } }}"
+
+# Run tests (uses cargo-nextest if installed, falling back to cargo test)
+test *args="":
+    @just _in-env "if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run --locked {{ if args == "" { "--workspace" } else { args } }}; else cargo test --locked {{ if args == "" { "--workspace" } else { args } }}; fi"
+
+# Build the desktop app (or pass custom cargo build args, e.g. `just build --release`)
+build *args="":
+    @just _in-env "cargo build {{ if args == "" { "--package stremio-native" } else { args } }}"
+
+# Install vcpkg dependencies and build stream-server
+build-server:
+    @just _in-env "mkdir -p \"\$VCPKG_INSTALLED_DIR/vcpkg\" && \"\$VCPKG_ROOT/vcpkg\" install --x-install-root=\"\$VCPKG_INSTALLED_DIR\" --x-buildtrees-root=\"\$VCPKG_ROOT/downloads/buildtrees\" --triplet=\"\$VCPKGRS_TRIPLET\" --overlay-triplets=\"\$PWD/triplets\" --overlay-ports=\"\$PWD/vcpkg-overlays\" && cargo build --package server"
+
+# Run the stremio-native GUI application
+run *args="":
+    @just _in-env "cargo run --package stremio-native {{ if args == "" { "" } else { "-- " + args } }}"
+
+# Run dependency security, license, and unused-crate checks
+audit:
+    @just _in-env "cargo deny check && cargo machete"
+
+# Check spelling with typos
+typos:
+    @just _in-env "typos"
+
+# Run full local validation checks
+ci: fmt-check lint check test typos
+
+# Clean Cargo build outputs
+clean:
+    @just _in-env "cargo clean"
+
+# Create or update the stremio-dev Distrobox container (host only)
+devbox-create:
+    ./scripts/devbox.sh create
+
+# Open an interactive shell inside stremio-dev (host only)
+devbox-enter:
+    ./scripts/devbox.sh enter

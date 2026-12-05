@@ -26,3 +26,6 @@ credential-store = { path = "../credential-store" }
 [features]
 default = ["stremio-core/env-future-send"]
 in-process = []
+
+[lints]
+workspace = true
