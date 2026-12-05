@@ -24,11 +24,10 @@ use client_core::{
         CalendarMediaItemView, CalendarRowView, CalendarSyncView, CastDeviceView,
         DataExportSyncView, DetailsSyncView, DiscoverFilterOptionView, DiscoverSyncView,
         DownloadItemView, EpisodeItemView, LibrarySyncView, MediaCardView,
-        OmniphonyAudioSettingsView, PlayerEpisodeSelectorView, PlayerOpeningView, PlayerStateDelta,
-        PluginActionView, ProfileItemView, RgbaImage, SearchResultsSyncView, SearchSuggestionView,
-        SettingsSyncView, StartupConfigView, StreamLinkView, TaskbarButtonState,
-        ThemeAppearanceUpdate, UiEvent, UiSink, UpdateAvailableView, UpdateDialogStatus,
-        UpdateSettingsState, UpdateSettingsView,
+        PlayerEpisodeSelectorView, PlayerOpeningView, PlayerStateDelta, PluginActionView,
+        ProfileItemView, RgbaImage, SearchResultsSyncView, SearchSuggestionView, SettingsSyncView,
+        StartupConfigView, StreamLinkView, TaskbarButtonState, ThemeAppearanceUpdate, UiEvent,
+        UiSink, UpdateAvailableView, UpdateDialogStatus, UpdateSettingsState, UpdateSettingsView,
     },
     ui_state::AppUiState,
 };
@@ -40,8 +39,7 @@ use slint::{
 use crate::{
     AddonItem, BoardSection, CalendarCell, CalendarMediaItem, CalendarRow, CastDevice,
     DiscoverFilterOption, DiscoverRow, DownloadItem, EpisodeItem, LibraryRow, MainWindow,
-    MediaCardItem, OmniphonyAudioSettings, PluginAction, ProfileItem, SearchSuggestion, StreamLink,
-    Theme,
+    MediaCardItem, PluginAction, ProfileItem, SearchSuggestion, StreamLink, Theme,
     player_renderer::{PipController, set_player_cursor_hidden},
     taskbar_media, tray,
 };
@@ -749,14 +747,10 @@ fn apply_ui_event(
 
         UiEvent::SettingsSynced(view) => apply_settings_sync(ui, view),
         UiEvent::DataExportSynced(view) => apply_data_export_sync(ui, view),
-        UiEvent::SpatialAudioSettingsUpdated {
-            mode_label,
-            omniphony,
-        } => {
+        UiEvent::SpatialAudioSettingsUpdated { mode_label } => {
             if !mode_label.is_empty() {
                 ui.set_settings_spatial_audio_mode(mode_label.into());
             }
-            ui.set_settings_omniphony_audio(to_omniphony_settings(omniphony));
         }
         UiEvent::SpatialAudioStatus(status) => ui.set_settings_spatial_audio_status(status.into()),
         UiEvent::StreamingServerConfigUpdated {
@@ -995,10 +989,8 @@ fn apply_settings_bootstrap(ui: &MainWindow, view: SettingsBootstrapView) {
             .collect::<Vec<_>>(),
     )));
     ui.set_settings_thumbnail_previews(view.thumbnail_previews_enabled);
-    ui.set_settings_omniphony_audio_available(view.omniphony_audio_available);
     ui.set_settings_spatial_audio_mode(view.spatial_audio_mode_label.into());
     ui.set_settings_spatial_audio_status(view.spatial_audio_status.into());
-    ui.set_settings_omniphony_audio(to_omniphony_settings(view.omniphony_audio));
 }
 
 fn board_section_fingerprint(section: &BoardSectionView) -> u64 {
@@ -1046,7 +1038,11 @@ fn apply_board_sync(ui: &MainWindow, view: BoardSyncView) {
         .collect();
     ui.set_board_continue_watching(ModelRc::new(VecModel::from(cw)));
 
-    let new_fingerprints: Vec<u64> = view.sections.iter().map(board_section_fingerprint).collect();
+    let new_fingerprints: Vec<u64> = view
+        .sections
+        .iter()
+        .map(board_section_fingerprint)
+        .collect();
     let existing = ui.get_board_sections();
     let reused = existing
         .as_any()
@@ -1818,36 +1814,6 @@ fn to_discover_filter_option(view: DiscoverFilterOptionView) -> DiscoverFilterOp
         value: view.value.into(),
         label: view.label.into(),
         selected: view.selected,
-    }
-}
-
-fn to_omniphony_settings(view: OmniphonyAudioSettingsView) -> OmniphonyAudioSettings {
-    OmniphonyAudioSettings {
-        headphones: view.headphones,
-        hrir_source: view.hrir_source.into(),
-        sofa_path: view.sofa_path.into(),
-        pinna_preset: view.pinna_preset.into(),
-        pinna_d_scale_pct: view.pinna_d_scale_pct as f32,
-        pinna_depth_pct: view.pinna_depth_pct as f32,
-        prtf_frequency_scale_pct: view.prtf_frequency_scale_pct as f32,
-        prtf_depth_pct: view.prtf_depth_pct as f32,
-        unit_scale_m: view.unit_scale_m,
-        head_radius_cm: view.head_radius_m * 100.0,
-        reflections_enabled: view.reflections_enabled,
-        reflection_level: view.reflection_level,
-        room_width_m: view.room_width_m,
-        room_depth_m: view.room_depth_m,
-        room_height_m: view.room_height_m,
-        reverb_enabled: view.reverb_enabled,
-        reverb_level: view.reverb_level,
-        reverb_rt60_s: view.reverb_rt60_s,
-        reverb_predelay_ms: view.reverb_predelay_ms,
-        air_absorption: view.air_absorption,
-        tracking_address: view.tracking_address.into(),
-        tracking_format: view.tracking_format.into(),
-        tracking_smoothing: view.tracking_smoothing,
-        tracking_invert: view.tracking_invert,
-        osc_rx_port: view.osc_rx_port,
     }
 }
 

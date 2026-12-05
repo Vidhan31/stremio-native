@@ -18,6 +18,8 @@ _in-env cmd:
             export VCPKG_ROOT="${VCPKG_ROOT:-/opt/vcpkg}"
             export VCPKG_INSTALLED_DIR="${VCPKG_INSTALLED_DIR:-/opt/vcpkg/installed}"
             export VCPKGRS_TRIPLET="${VCPKGRS_TRIPLET:-x64-linux-release}"
+            export STREMIO_MPV_DIR="${STREMIO_MPV_DIR:-/opt/stremio-mpv}"
+            export PKG_CONFIG_PATH="${STREMIO_MPV_DIR}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
         fi
         exec bash -euo pipefail -c '{{cmd}}'
     fi
@@ -29,6 +31,8 @@ _in-env cmd:
         export VCPKG_ROOT="${VCPKG_ROOT:-/opt/vcpkg}"
         export VCPKG_INSTALLED_DIR="${VCPKG_INSTALLED_DIR:-/opt/vcpkg/installed}"
         export VCPKGRS_TRIPLET="${VCPKGRS_TRIPLET:-x64-linux-release}"
+        export STREMIO_MPV_DIR="${STREMIO_MPV_DIR:-/opt/stremio-mpv}"
+        export PKG_CONFIG_PATH="${STREMIO_MPV_DIR}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
         eval "$1"
     ' _ '{{cmd}}'
 

@@ -372,30 +372,13 @@ pub struct MpvApi {
 
 impl MpvApi {
     /// Selects the runtime that drives playback: an explicitly configured
-    /// module, the adjacent Omniphony bundle, or the pinned linked build.
+    /// module or the pinned linked build.
     pub fn playback_runtime() -> Result<Arc<Self>, MpvError> {
         if let Some(path) = env::var_os("STREMIO_MPV_RUNTIME").filter(|path| !path.is_empty()) {
             let path = PathBuf::from(path);
             let api = Self::dynamic(&path)?;
             tracing::info!(path = %path.display(), "using explicitly configured MPV runtime");
             return Ok(Arc::new(api));
-        }
-
-        for path in adjacent_omniphony_runtime_candidates() {
-            if !path.is_file() {
-                continue;
-            }
-            match Self::dynamic(&path) {
-                Ok(api) => {
-                    tracing::info!(path = %path.display(), "using adjacent Omniphony MPV runtime");
-                    return Ok(Arc::new(api));
-                }
-                Err(error) => tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "could not use adjacent Omniphony MPV runtime; falling back to linked libmpv"
-                ),
-            }
         }
 
         Self::pinned_runtime()
@@ -456,8 +439,7 @@ impl MpvApi {
         }
 
         // SAFETY: Loading a user-selected native module executes its process
-        // initialization. Only an explicit path or the app-owned adjacent
-        // Omniphony bundle is considered here.
+        // initialization. Only an explicit path is considered here.
         let library = unsafe { Library::new(path) }.map_err(|error| MpvError::RuntimeLoad {
             path: path.to_owned(),
             message: error.to_string(),
@@ -639,24 +621,6 @@ fn load_runtime_symbol<T: Copy>(
             symbol: label,
             message: error.to_string(),
         })
-}
-
-fn adjacent_omniphony_runtime_candidates() -> Vec<PathBuf> {
-    let Ok(executable) = env::current_exe() else {
-        return Vec::new();
-    };
-    let Some(directory) = executable.parent() else {
-        return Vec::new();
-    };
-
-    #[cfg(target_os = "windows")]
-    {
-        vec![directory.join("mpv-omniphony").join("libmpv-2.dll")]
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        vec![directory.join("mpv-omniphony").join("libmpv.so")]
-    }
 }
 
 pub struct MpvClient {
@@ -1010,7 +974,7 @@ mod tests {
 
     #[test]
     fn api_version_should_round_trip_packed_value() {
-        let version = ApiVersion::new(2, 5);
+        let version = ApiVersion::new(2, 7);
         assert_eq!(ApiVersion::decode(version.encode()), version);
     }
 
@@ -1022,7 +986,7 @@ mod tests {
     #[test]
     fn older_runtime_should_be_rejected() {
         assert!(matches!(
-            ApiVersion::new(2, 4).ensure_compatible(),
+            ApiVersion::new(2, 6).ensure_compatible(),
             Err(MpvError::RuntimeTooOld {
                 required: HEADER_CLIENT_API_VERSION,
                 ..

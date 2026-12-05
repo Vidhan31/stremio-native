@@ -11,9 +11,9 @@ use std::{
 use anyhow::{Context, anyhow};
 use core_env::DesktopEnv;
 use playback_mpv::{
-    EndReason, HdrMode, OmniphonyAudioSettings, PlaybackCommand, PlaybackController, PlaybackEvent,
-    PlaybackRuntime, PlaybackState, PlayerConfig, PreviewConfig, PreviewRuntime, RenderSource,
-    SpatialAudioMode, ThumbnailConfig, ThumbnailRuntime, ThumbnailSource,
+    EndReason, HdrMode, PlaybackCommand, PlaybackController, PlaybackEvent, PlaybackRuntime,
+    PlaybackState, PlayerConfig, PreviewConfig, PreviewRuntime, RenderSource, SpatialAudioMode,
+    ThumbnailConfig, ThumbnailRuntime, ThumbnailSource,
 };
 use stremio_core::{
     models::{
@@ -799,7 +799,6 @@ pub async fn prepare_playback_files() -> anyhow::Result<PreparedPlaybackFiles> {
 #[derive(Clone)]
 pub struct NativePlaybackBridge {
     controller: PlaybackController,
-    omniphony_decoder_available: bool,
     core: Arc<Runtime<DesktopEnv, AppModel>>,
     ui: UiHandle,
     state: SharedPlaybackState,
@@ -908,7 +907,6 @@ impl NativePlayback {
         );
         let download_config_dir = config_dir.clone();
         let spatial_audio_sofa_path = resolve_spatial_audio_sofa_path(&config_dir);
-        let omniphony_config_path = config_dir.join("omniphony").join("config.yaml");
         let event_inbox = Arc::new(PlaybackEventInbox::default());
         let runtime_event_inbox = Arc::clone(&event_inbox);
         let runtime = PlaybackRuntime::start(
@@ -916,7 +914,6 @@ impl NativePlayback {
                 config_dir: Some(config_dir),
                 hardware_decoding,
                 spatial_audio_sofa_path,
-                omniphony_config_path: Some(omniphony_config_path),
                 ytdl_path: resolve_ytdl_path(),
             },
             move |event| {
@@ -924,7 +921,6 @@ impl NativePlayback {
             },
         )
         .context("could not initialize the MPV playback engine")?;
-        let omniphony_decoder_available = runtime.omniphony_decoder_available();
         let controller = runtime.controller();
         controller_slot
             .set(controller.clone())
@@ -1018,7 +1014,6 @@ impl NativePlayback {
 
         let bridge = NativePlaybackBridge {
             controller,
-            omniphony_decoder_available,
             core: Arc::clone(core),
             ui,
             state,
@@ -1076,20 +1071,8 @@ impl NativePlayback {
 }
 
 impl PlaybackSettingsPort for NativePlaybackBridge {
-    fn omniphony_decoder_available(&self) -> bool {
-        self.omniphony_decoder_available
-    }
-
-    fn configure_omniphony_audio(&self, settings: OmniphonyAudioSettings) {
-        NativePlaybackBridge::configure_omniphony_audio(self, settings);
-    }
-
     fn set_spatial_audio_mode(&self, mode: SpatialAudioMode) {
         NativePlaybackBridge::set_spatial_audio_mode(self, mode);
-    }
-
-    fn recenter_omniphony_head(&self) {
-        NativePlaybackBridge::recenter_omniphony_head(self);
     }
 
     fn set_thumbnail_previews_enabled(&self, enabled: bool) {
@@ -1098,11 +1081,6 @@ impl PlaybackSettingsPort for NativePlaybackBridge {
 }
 
 impl NativePlaybackBridge {
-    #[must_use]
-    pub fn omniphony_decoder_available(&self) -> bool {
-        self.omniphony_decoder_available
-    }
-
     #[must_use]
     pub fn controller(&self) -> &PlaybackController {
         &self.controller
@@ -1163,17 +1141,6 @@ impl NativePlaybackBridge {
             self.controller
                 .send(PlaybackCommand::SetSpatialAudioMode(mode)),
         );
-    }
-
-    pub fn configure_omniphony_audio(&self, settings: OmniphonyAudioSettings) {
-        log_command(
-            self.controller
-                .send(PlaybackCommand::ConfigureOmniphonyAudio(settings)),
-        );
-    }
-
-    pub fn recenter_omniphony_head(&self) {
-        log_command(self.controller.send(PlaybackCommand::RecenterOmniphonyHead));
     }
 
     pub fn stop_for_profile_switch(&self) {

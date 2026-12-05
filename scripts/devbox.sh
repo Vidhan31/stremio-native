@@ -62,6 +62,8 @@ EOF
             export VCPKG_ROOT=/opt/vcpkg
             export VCPKG_INSTALLED_DIR=/opt/vcpkg/installed
             export VCPKGRS_TRIPLET=x64-linux-release
+            export STREMIO_MPV_DIR=/opt/stremio-mpv
+            export PKG_CONFIG_PATH=/opt/stremio-mpv/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
             cd "'"$PROJECT_DIR"'"
             cargo build --package stremio-native
         '
@@ -72,6 +74,8 @@ EOF
             export VCPKG_ROOT=/opt/vcpkg
             export VCPKG_INSTALLED_DIR=/opt/vcpkg/installed
             export VCPKGRS_TRIPLET=x64-linux-release
+            export STREMIO_MPV_DIR=/opt/stremio-mpv
+            export PKG_CONFIG_PATH=/opt/stremio-mpv/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
             cd "'"$PROJECT_DIR"'"
             cargo run --package stremio-native
         '

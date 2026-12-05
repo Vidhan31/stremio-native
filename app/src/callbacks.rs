@@ -560,22 +560,6 @@ fn install_settings(ui: &MainWindow, session: &AppSession) {
     });
 
     let settings = session.settings.clone();
-    ui.on_settings_change_omniphony_string(move |k, v| {
-        settings.change_omniphony_string(k.as_str(), v.as_str());
-    });
-
-    let settings = session.settings.clone();
-    ui.on_settings_change_omniphony_number(move |k, v| {
-        settings.change_omniphony_number(k.as_str(), v)
-    });
-
-    let settings = session.settings.clone();
-    ui.on_settings_change_omniphony_bool(move |k, v| settings.change_omniphony_bool(k.as_str(), v));
-
-    let settings = session.settings.clone();
-    ui.on_settings_recenter_omniphony_head(move || settings.recenter_omniphony_head());
-
-    let settings = session.settings.clone();
     ui.on_settings_change_ass_subtitles_styling(move |v| settings.change_ass_subtitles_styling(v));
 
     let settings = session.settings.clone();

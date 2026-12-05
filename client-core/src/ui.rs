@@ -293,36 +293,6 @@ pub struct StreamingStatsView {
     pub stream_progress: f32,
 }
 
-/// UI-agnostic Omniphony spatial audio settings view model.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OmniphonyAudioSettingsView {
-    pub headphones: bool,
-    pub hrir_source: String,
-    pub sofa_path: String,
-    pub pinna_preset: String,
-    pub pinna_d_scale_pct: i32,
-    pub pinna_depth_pct: i32,
-    pub prtf_frequency_scale_pct: i32,
-    pub prtf_depth_pct: i32,
-    pub unit_scale_m: f32,
-    pub head_radius_m: f32,
-    pub reflections_enabled: bool,
-    pub reflection_level: f32,
-    pub room_width_m: f32,
-    pub room_depth_m: f32,
-    pub room_height_m: f32,
-    pub reverb_enabled: bool,
-    pub reverb_level: f32,
-    pub reverb_rt60_s: f32,
-    pub reverb_predelay_ms: f32,
-    pub air_absorption: bool,
-    pub tracking_address: String,
-    pub tracking_format: String,
-    pub tracking_smoothing: f32,
-    pub tracking_invert: bool,
-    pub osc_rx_port: i32,
-}
-
 /// UI-agnostic profile + streaming server settings snapshot.
 #[derive(Clone, Debug)]
 pub struct SettingsSyncView {
@@ -742,7 +712,9 @@ pub enum UiEvent {
     /// Search autocomplete suggestions updated.
     SearchLocalSynced(Vec<SearchSuggestionView>),
     /// Search submitted from deep link or query box.
-    SearchSubmitted { query: String },
+    SearchSubmitted {
+        query: String,
+    },
     /// Search catalog results updated.
     SearchResultsSynced(SearchResultsSyncView),
 
@@ -804,7 +776,10 @@ pub enum UiEvent {
     /// Player sleep timer badge text changed.
     PlayerSleepTimerLabel(String),
     /// Skip intro/recap/credits/preview button visibility & label changed.
-    PlayerSkipSegment { visible: bool, label: String },
+    PlayerSkipSegment {
+        visible: bool,
+        label: String,
+    },
     /// Last captured frame file path updated.
     PlayerLastCapturePath(String),
     /// Player subtitle / seek preference values synchronized.
@@ -844,7 +819,9 @@ pub enum UiEvent {
     /// Requests closing any open player menus and resetting fullscreen/PiP/cursor on exit.
     PlayerExitedCleanup,
     /// Requests closing the player screen (e.g., to stream list or details).
-    PlayerCloseRequested { clear_details_stream_view: bool },
+    PlayerCloseRequested {
+        clear_details_stream_view: bool,
+    },
     /// Updates the OS taskbar thumbnail button state.
     TaskbarMediaState(TaskbarButtonState),
     /// Updates the OS taskbar progress indicator.
@@ -857,10 +834,9 @@ pub enum UiEvent {
     SettingsSynced(SettingsSyncView),
     /// Data export progress updated.
     DataExportSynced(DataExportSyncView),
-    /// Spatial audio mode & Omniphony settings updated.
+    /// Spatial audio mode updated.
     SpatialAudioSettingsUpdated {
         mode_label: String,
-        omniphony: OmniphonyAudioSettingsView,
     },
     /// Spatial audio status banner text updated.
     SpatialAudioStatus(String),
@@ -888,7 +864,10 @@ pub enum UiEvent {
     },
 
     /// Resets enrichment summary when starting enrichment for a new ID.
-    EnrichmentStarted { external_id: String, token: u64 },
+    EnrichmentStarted {
+        external_id: String,
+        token: u64,
+    },
     /// Updates enrichment summary and attribution link if still current.
     EnrichmentUpdated {
         external_id: String,
@@ -924,7 +903,10 @@ pub enum UiEvent {
     /// Downloads-specific error banner message.
     DownloadsError(String),
     /// Requests the frontend/playback host to play a completed local file.
-    PlayLocalFile { path: PathBuf, title: String },
+    PlayLocalFile {
+        path: PathBuf,
+        title: String,
+    },
 
     /// Local library items and scan status updated.
     LocalLibraryUpdated {
@@ -939,7 +921,9 @@ pub enum UiEvent {
     /// Update release details are ready for display.
     UpdateDialogAvailable(UpdateAvailableView),
     /// Update installer download/launch started.
-    UpdateDialogInstalling { version: String },
+    UpdateDialogInstalling {
+        version: String,
+    },
     /// Update installation/open-release failed.
     UpdateDialogError(UpdateDialogStatus),
     /// Update dialog should close.
@@ -974,11 +958,20 @@ pub enum UiEvent {
     /// Home layout preset label changed.
     HomeLayoutPreset(String),
     /// Embedded streaming server URL and online status changed.
-    ServerStatus { url: String, status: String },
+    ServerStatus {
+        url: String,
+        status: String,
+    },
     /// Stream ranking mode / filtered visibility settings updated.
-    RankingSettings { mode: String, show_filtered: bool },
+    RankingSettings {
+        mode: String,
+        show_filtered: bool,
+    },
     /// Hover preview enablement and delay changed.
-    HoverPreviewConfig { enabled: bool, delay_ms: i32 },
+    HoverPreviewConfig {
+        enabled: bool,
+        delay_ms: i32,
+    },
     /// Initial profile-scoped settings snapshot ready after startup.
     SettingsBootstrapped(crate::models::settings::SettingsBootstrapView),
 
@@ -988,14 +981,20 @@ pub enum UiEvent {
         selected_id: Option<String>,
     },
     /// Profile picker visibility and error message changed.
-    ProfilePickerState { open: bool, error: String },
+    ProfilePickerState {
+        open: bool,
+        error: String,
+    },
     /// Profile manager error or status text changed.
     ProfileManagerError(String),
     /// Clears transient UI dialogs and caches immediately on profile switch.
     ProfileSwitchedCleanup,
 
     /// Configured third-party integrations list and status changed.
-    ConfiguredIntegrationsUpdated { names: Vec<String>, status: String },
+    ConfiguredIntegrationsUpdated {
+        names: Vec<String>,
+        status: String,
+    },
     /// Integration status message changed.
     IntegrationsStatus(String),
     /// Operations status banner and restore confirmation availability changed.

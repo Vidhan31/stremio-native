@@ -30,7 +30,7 @@ import { DiscoverPage, DiscoverRow, DiscoverFilterOption } from "pages/discover.
 import { LibraryPage, LibraryRow } from "pages/library.slint";
 import { AddonsPage, AddonItem } from "pages/addons.slint";
 import { DetailsPage, StreamLink, EpisodeItem } from "pages/details.slint";
-import { SettingsPage, OmniphonyAudioSettings } from "pages/settings.slint";
+import { SettingsPage } from "pages/settings.slint";
 import { ThemePage } from "pages/theme.slint";
 import { PlayerPage, CastDevice } from "pages/player.slint";
 import { ProfilePicker, ProfileItem } from "components/profile_picker.slint";
@@ -791,8 +791,6 @@ export component MainWindow inherits Window {
     in-out property <string> settings-audio-language: "English";
     in-out property <string> settings-spatial-audio-mode: "Disabled";
     in-out property <string> settings-spatial-audio-status: "Spatial audio disabled";
-    in-out property <bool> settings-omniphony-audio-available: false;
-    in-out property <OmniphonyAudioSettings> settings-omniphony-audio;
     in-out property <bool> settings-ass-subtitles-styling: false;
     in-out property <color> settings-subtitles-text-color: #ffffffff;
     in-out property <color> settings-subtitles-background-color: #00000000;
@@ -863,10 +861,6 @@ export component MainWindow inherits Window {
     callback settings-change-external-player(string);
     callback settings-change-audio-language(string);
     callback settings-change-spatial-audio-mode(string);
-    callback settings-change-omniphony-string(string, string);
-    callback settings-change-omniphony-number(string, float);
-    callback settings-change-omniphony-bool(string, bool);
-    callback settings-recenter-omniphony-head();
     callback settings-change-ass-subtitles-styling(bool);
     callback settings-change-subtitles-text-color(color);
     callback settings-change-subtitles-background-color(color);
@@ -1965,8 +1959,6 @@ export component MainWindow inherits Window {
                         audio-language: settings-audio-language;
                         spatial-audio-mode: settings-spatial-audio-mode;
                         spatial-audio-status: settings-spatial-audio-status;
-                        omniphony-audio-available: settings-omniphony-audio-available;
-                        omniphony-audio: settings-omniphony-audio;
                         ass-subtitles-styling: settings-ass-subtitles-styling;
                         subtitles-text-color: settings-subtitles-text-color;
                         subtitles-background-color: settings-subtitles-background-color;
@@ -2080,10 +2072,6 @@ export component MainWindow inherits Window {
                         change-external-player(val) => { settings-change-external-player(val); }
                         change-audio-language(val) => { settings-change-audio-language(val); }
                         change-spatial-audio-mode(val) => { settings-change-spatial-audio-mode(val); }
-                        change-omniphony-string(key, val) => { settings-change-omniphony-string(key, val); }
-                        change-omniphony-number(key, val) => { settings-change-omniphony-number(key, val); }
-                        change-omniphony-bool(key, val) => { settings-change-omniphony-bool(key, val); }
-                        recenter-omniphony-head => { settings-recenter-omniphony-head(); }
                         change-ass-subtitles-styling(val) => { settings-change-ass-subtitles-styling(val); }
                         change-subtitles-text-color(val) => { settings-change-subtitles-text-color(val); }
                         change-subtitles-background-color(val) => { settings-change-subtitles-background-color(val); }

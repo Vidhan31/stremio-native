@@ -8,21 +8,33 @@ RUN mkdir -p /etc/dnf/libdnf5.conf.d \
         > /etc/dnf/libdnf5.conf.d/90-parallel-downloads.conf \
     && dnf install -y \
         autoconf automake clang clang-devel cmake curl gcc gcc-c++ git \
-        libxkbcommon-devel mpv-devel \
-        mesa-libEGL-devel mesa-libGL-devel ninja-build openssl-devel \
-        pkgconf-pkg-config python3 shadow-utils tar unzip zip \
-        fontconfig-devel freetype-devel wayland-devel \
+        libxkbcommon-devel \
+        libavcodec-free-devel libavdevice-free-devel libavfilter-free-devel \
+        libavformat-free-devel libavutil-free-devel libswresample-free-devel libswscale-free-devel \
+        vulkan-headers vulkan-loader-devel libshaderc-devel glslang-devel \
+        lcms2-devel xxhash-devel libass-devel zimg-devel libarchive-devel libdrm-devel \
+        mesa-libEGL-devel mesa-libGL-devel mesa-libgbm-devel ninja-build openssl-devel \
+        pkgconf-pkg-config python3 python3-jinja2 shadow-utils tar unzip zip \
+        fontconfig-devel freetype-devel wayland-devel wayland-protocols-devel \
+        libX11-devel libXext-devel libXrandr-devel libXScrnSaver-devel libXv-devel libXpresent-devel \
+        pipewire-devel pulseaudio-libs-devel alsa-lib-devel uchardet-devel mujs-devel luajit-devel meson \
     && dnf clean all \
     && groupadd --gid "${DEV_GID}" dev \
     && useradd --uid "${DEV_UID}" --gid "${DEV_GID}" --create-home dev \
     && mkdir -p /home/dev/.cargo/registry /home/dev/.cargo/git /home/dev/vcpkg \
     && chown -R dev:dev /home/dev
 
+COPY scripts/build-mpv-linux.sh /tmp/build-mpv-linux.sh
+RUN bash /tmp/build-mpv-linux.sh --prefix /opt/stremio-mpv \
+    && rm -f /tmp/build-mpv-linux.sh
+
 USER dev
 ENV HOME=/home/dev
 ENV CARGO_HOME=/home/dev/.cargo
 ENV RUSTUP_HOME=/home/dev/.rustup
 ENV VCPKG_ROOT=/home/dev/vcpkg
+ENV STREMIO_MPV_DIR=/opt/stremio-mpv
+ENV PKG_CONFIG_PATH=/opt/stremio-mpv/lib/pkgconfig
 ENV PATH=/home/dev/.cargo/bin:/home/dev/vcpkg:$PATH
 
 RUN git clone https://github.com/microsoft/vcpkg.git "${VCPKG_ROOT}" \

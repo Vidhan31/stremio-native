@@ -1,8 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use core_env::DesktopEnv;
-use playback_mpv::{OmniphonyAudioSettings as PlaybackOmniphonyAudioSettings, SpatialAudioMode};
-use serde::{Deserialize, Serialize};
+use playback_mpv::SpatialAudioMode;
 use server_connector::{AppServerConnector, ServerConnector};
 use stremio_core::{
     models::{common::Loadable, data_export::DataExport},
@@ -19,19 +18,15 @@ use stremio_core::{
 use crate::{
     app_model::{AppModel, AppModelField},
     config::{AppConfig, RgbaColor, parse_rgba_hex},
-    ui::{DataExportSyncView, OmniphonyAudioSettingsView, SettingsSyncView, UiEvent, UiHandle},
+    ui::{DataExportSyncView, SettingsSyncView, UiEvent, UiHandle},
 };
 
 const SPATIAL_AUDIO_MODE_SETTING: &str = "spatial_audio_mode";
-const OMNIPHONY_AUDIO_SETTING: &str = "omniphony_audio_settings";
 
 /// Port through which `SettingsController` controls spatial audio and preview
 /// settings on the active playback engine without depending on a UI toolkit.
 pub trait PlaybackSettingsPort: Send + Sync + 'static {
-    fn omniphony_decoder_available(&self) -> bool;
-    fn configure_omniphony_audio(&self, settings: PlaybackOmniphonyAudioSettings);
     fn set_spatial_audio_mode(&self, mode: SpatialAudioMode);
-    fn recenter_omniphony_head(&self);
     fn set_thumbnail_previews_enabled(&self, enabled: bool);
 }
 
@@ -40,184 +35,13 @@ pub trait PlaybackSettingsPort: Send + Sync + 'static {
 pub struct SettingsBootstrapView {
     pub interface_language_options: Vec<String>,
     pub thumbnail_previews_enabled: bool,
-    pub omniphony_audio_available: bool,
     pub spatial_audio_mode_label: String,
     pub spatial_audio_status: String,
-    pub omniphony_audio: OmniphonyAudioSettingsView,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-struct StoredOmniphonyAudioSettings {
-    headphones: bool,
-    hrir_source: String,
-    sofa_path: String,
-    pinna_preset: String,
-    pinna_d_scale_pct: u16,
-    pinna_depth_pct: u16,
-    prtf_frequency_scale_pct: u16,
-    prtf_depth_pct: u16,
-    unit_scale_m: f32,
-    head_radius_m: f32,
-    reflections_enabled: bool,
-    reflection_level: f32,
-    room_width_m: f32,
-    room_depth_m: f32,
-    room_height_m: f32,
-    reverb_enabled: bool,
-    reverb_level: f32,
-    reverb_rt60_s: f32,
-    reverb_predelay_ms: f32,
-    air_absorption: bool,
-    tracking_address: String,
-    tracking_format: String,
-    tracking_smoothing: f32,
-    tracking_invert: bool,
-    osc_rx_port: u16,
-}
-
-impl Default for StoredOmniphonyAudioSettings {
-    fn default() -> Self {
-        let defaults = PlaybackOmniphonyAudioSettings::default();
-        Self {
-            headphones: defaults.headphones,
-            hrir_source: defaults.hrir_source,
-            sofa_path: defaults.sofa_path,
-            pinna_preset: defaults.pinna_preset,
-            pinna_d_scale_pct: defaults.pinna_d_scale_pct,
-            pinna_depth_pct: defaults.pinna_depth_pct,
-            prtf_frequency_scale_pct: defaults.prtf_frequency_scale_pct,
-            prtf_depth_pct: defaults.prtf_depth_pct,
-            unit_scale_m: defaults.unit_scale_m,
-            head_radius_m: defaults.head_radius_m,
-            reflections_enabled: defaults.reflections_enabled,
-            reflection_level: defaults.reflection_level,
-            room_width_m: defaults.room_width_m,
-            room_depth_m: defaults.room_depth_m,
-            room_height_m: defaults.room_height_m,
-            reverb_enabled: defaults.reverb_enabled,
-            reverb_level: defaults.reverb_level,
-            reverb_rt60_s: defaults.reverb_rt60_s,
-            reverb_predelay_ms: defaults.reverb_predelay_ms,
-            air_absorption: defaults.air_absorption,
-            tracking_address: defaults.tracking_address,
-            tracking_format: defaults.tracking_format,
-            tracking_smoothing: defaults.tracking_smoothing,
-            tracking_invert: defaults.tracking_invert,
-            osc_rx_port: defaults.osc_rx_port,
-        }
-    }
-}
-
-impl StoredOmniphonyAudioSettings {
-    fn sanitize(self) -> Self {
-        let playback: PlaybackOmniphonyAudioSettings = self.into();
-        playback.sanitized().into()
-    }
-}
-
-impl From<StoredOmniphonyAudioSettings> for PlaybackOmniphonyAudioSettings {
-    fn from(value: StoredOmniphonyAudioSettings) -> Self {
-        Self {
-            headphones: value.headphones,
-            hrir_source: value.hrir_source,
-            sofa_path: value.sofa_path,
-            pinna_preset: value.pinna_preset,
-            pinna_d_scale_pct: value.pinna_d_scale_pct,
-            pinna_depth_pct: value.pinna_depth_pct,
-            prtf_frequency_scale_pct: value.prtf_frequency_scale_pct,
-            prtf_depth_pct: value.prtf_depth_pct,
-            unit_scale_m: value.unit_scale_m,
-            head_radius_m: value.head_radius_m,
-            reflections_enabled: value.reflections_enabled,
-            reflection_level: value.reflection_level,
-            room_width_m: value.room_width_m,
-            room_depth_m: value.room_depth_m,
-            room_height_m: value.room_height_m,
-            reverb_enabled: value.reverb_enabled,
-            reverb_level: value.reverb_level,
-            reverb_rt60_s: value.reverb_rt60_s,
-            reverb_predelay_ms: value.reverb_predelay_ms,
-            air_absorption: value.air_absorption,
-            tracking_address: value.tracking_address,
-            tracking_format: value.tracking_format,
-            tracking_smoothing: value.tracking_smoothing,
-            tracking_invert: value.tracking_invert,
-            osc_rx_port: value.osc_rx_port,
-        }
-    }
-}
-
-impl From<PlaybackOmniphonyAudioSettings> for StoredOmniphonyAudioSettings {
-    fn from(value: PlaybackOmniphonyAudioSettings) -> Self {
-        Self {
-            headphones: value.headphones,
-            hrir_source: value.hrir_source,
-            sofa_path: value.sofa_path,
-            pinna_preset: value.pinna_preset,
-            pinna_d_scale_pct: value.pinna_d_scale_pct,
-            pinna_depth_pct: value.pinna_depth_pct,
-            prtf_frequency_scale_pct: value.prtf_frequency_scale_pct,
-            prtf_depth_pct: value.prtf_depth_pct,
-            unit_scale_m: value.unit_scale_m,
-            head_radius_m: value.head_radius_m,
-            reflections_enabled: value.reflections_enabled,
-            reflection_level: value.reflection_level,
-            room_width_m: value.room_width_m,
-            room_depth_m: value.room_depth_m,
-            room_height_m: value.room_height_m,
-            reverb_enabled: value.reverb_enabled,
-            reverb_level: value.reverb_level,
-            reverb_rt60_s: value.reverb_rt60_s,
-            reverb_predelay_ms: value.reverb_predelay_ms,
-            air_absorption: value.air_absorption,
-            tracking_address: value.tracking_address,
-            tracking_format: value.tracking_format,
-            tracking_smoothing: value.tracking_smoothing,
-            tracking_invert: value.tracking_invert,
-            osc_rx_port: value.osc_rx_port,
-        }
-    }
-}
-
-impl From<&StoredOmniphonyAudioSettings> for OmniphonyAudioSettingsView {
-    fn from(value: &StoredOmniphonyAudioSettings) -> Self {
-        Self {
-            headphones: value.headphones,
-            hrir_source: value.hrir_source.clone(),
-            sofa_path: value.sofa_path.clone(),
-            pinna_preset: value.pinna_preset.clone(),
-            pinna_d_scale_pct: i32::from(value.pinna_d_scale_pct),
-            pinna_depth_pct: i32::from(value.pinna_depth_pct),
-            prtf_frequency_scale_pct: i32::from(value.prtf_frequency_scale_pct),
-            prtf_depth_pct: i32::from(value.prtf_depth_pct),
-            unit_scale_m: value.unit_scale_m,
-            head_radius_m: value.head_radius_m,
-            reflections_enabled: value.reflections_enabled,
-            reflection_level: value.reflection_level,
-            room_width_m: value.room_width_m,
-            room_depth_m: value.room_depth_m,
-            room_height_m: value.room_height_m,
-            reverb_enabled: value.reverb_enabled,
-            reverb_level: value.reverb_level,
-            reverb_rt60_s: value.reverb_rt60_s,
-            reverb_predelay_ms: value.reverb_predelay_ms,
-            air_absorption: value.air_absorption,
-            tracking_address: value.tracking_address.clone(),
-            tracking_format: value.tracking_format.clone(),
-            tracking_smoothing: value.tracking_smoothing,
-            tracking_invert: value.tracking_invert,
-            osc_rx_port: i32::from(value.osc_rx_port),
-        }
-    }
 }
 
 fn spatial_audio_mode_from_value(value: &str) -> Option<SpatialAudioMode> {
     match value.trim().to_ascii_lowercase().as_str() {
         "disabled" => Some(SpatialAudioMode::Disabled),
-        "omniphony" | "omniphony 3d" | "omniphony-spatial" => {
-            Some(SpatialAudioMode::OmniphonySpatial)
-        }
         "binaural-hrtf" | "binaural hrtf" => Some(SpatialAudioMode::BinauralHrtf),
         "surround-matrix" | "7.1 virtual surround" => Some(SpatialAudioMode::SurroundMatrix),
         _ => None,
@@ -227,7 +51,6 @@ fn spatial_audio_mode_from_value(value: &str) -> Option<SpatialAudioMode> {
 fn spatial_audio_mode_id(mode: SpatialAudioMode) -> &'static str {
     match mode {
         SpatialAudioMode::Disabled => "disabled",
-        SpatialAudioMode::OmniphonySpatial => "omniphony",
         SpatialAudioMode::BinauralHrtf => "binaural-hrtf",
         SpatialAudioMode::SurroundMatrix => "surround-matrix",
     }
@@ -236,65 +59,8 @@ fn spatial_audio_mode_id(mode: SpatialAudioMode) -> &'static str {
 fn spatial_audio_mode_label(mode: SpatialAudioMode) -> &'static str {
     match mode {
         SpatialAudioMode::Disabled => "Disabled",
-        SpatialAudioMode::OmniphonySpatial => "Omniphony 3D",
         SpatialAudioMode::BinauralHrtf => "Binaural HRTF",
         SpatialAudioMode::SurroundMatrix => "7.1 Virtual Surround",
-    }
-}
-
-fn mutate_omniphony_settings(
-    state: &Arc<Mutex<StoredOmniphonyAudioSettings>>,
-    update: impl FnOnce(&mut StoredOmniphonyAudioSettings),
-) -> StoredOmniphonyAudioSettings {
-    let mut settings = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    update(&mut settings);
-    *settings = settings.clone().sanitize();
-    settings.clone()
-}
-
-fn change_omniphony_string(settings: &mut StoredOmniphonyAudioSettings, key: &str, value: &str) {
-    match key {
-        "hrir_source" => settings.hrir_source = value.to_owned(),
-        "sofa_path" => settings.sofa_path = value.trim().to_owned(),
-        "pinna_preset" => settings.pinna_preset = value.to_owned(),
-        "tracking_address" => settings.tracking_address = value.trim().to_owned(),
-        "tracking_format" => settings.tracking_format = value.to_owned(),
-        _ => tracing::warn!(key, "ignored unknown Omniphony string setting"),
-    }
-}
-
-fn change_omniphony_number(settings: &mut StoredOmniphonyAudioSettings, key: &str, value: f32) {
-    match key {
-        "pinna_d_scale_pct" => settings.pinna_d_scale_pct = value.round() as u16,
-        "pinna_depth_pct" => settings.pinna_depth_pct = value.round() as u16,
-        "prtf_frequency_scale_pct" => settings.prtf_frequency_scale_pct = value.round() as u16,
-        "prtf_depth_pct" => settings.prtf_depth_pct = value.round() as u16,
-        "unit_scale_m" => settings.unit_scale_m = value,
-        "head_radius_cm" => settings.head_radius_m = value / 100.0,
-        "head_radius_m" => settings.head_radius_m = value,
-        "reflection_level" => settings.reflection_level = value,
-        "room_width_m" => settings.room_width_m = value,
-        "room_depth_m" => settings.room_depth_m = value,
-        "room_height_m" => settings.room_height_m = value,
-        "reverb_level" => settings.reverb_level = value,
-        "reverb_rt60_s" => settings.reverb_rt60_s = value,
-        "reverb_predelay_ms" => settings.reverb_predelay_ms = value,
-        "tracking_smoothing" => settings.tracking_smoothing = value,
-        "osc_rx_port" => settings.osc_rx_port = value.round().clamp(1.0, 65_535.0) as u16,
-        _ => tracing::warn!(key, "ignored unknown Omniphony numeric setting"),
-    }
-}
-
-fn change_omniphony_bool(settings: &mut StoredOmniphonyAudioSettings, key: &str, value: bool) {
-    match key {
-        "headphones" => settings.headphones = value,
-        "reflections_enabled" => settings.reflections_enabled = value,
-        "reverb_enabled" => settings.reverb_enabled = value,
-        "air_absorption" => settings.air_absorption = value,
-        "tracking_invert" => settings.tracking_invert = value,
-        _ => tracing::warn!(key, "ignored unknown Omniphony boolean setting"),
     }
 }
 
@@ -755,7 +521,7 @@ fn update_streaming_server_settings(
     });
 }
 
-/// Controller managing user profile settings, streaming server settings, and Omniphony configuration.
+/// Controller managing user profile settings, streaming server settings, and spatial audio configuration.
 #[derive(Clone)]
 pub struct SettingsController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
@@ -763,8 +529,6 @@ pub struct SettingsController {
     config: AppConfig,
     connector: Arc<AppServerConnector>,
     playback: Option<Arc<dyn PlaybackSettingsPort>>,
-    omniphony_settings: Arc<Mutex<StoredOmniphonyAudioSettings>>,
-    omniphony_decoder_available: bool,
 }
 
 impl SettingsController {
@@ -776,15 +540,6 @@ impl SettingsController {
         ui: UiHandle,
         playback: Option<Arc<dyn PlaybackSettingsPort>>,
     ) -> (Self, SettingsBootstrapView) {
-        let omniphony_decoder_available = playback
-            .as_ref()
-            .is_some_and(|bridge| bridge.omniphony_decoder_available());
-        let default_omniphony_settings = StoredOmniphonyAudioSettings::default();
-        let omniphony_settings = Arc::new(Mutex::new(default_omniphony_settings.clone()));
-        if let Some(bridge) = playback.as_ref() {
-            bridge.configure_omniphony_audio(default_omniphony_settings.clone().into());
-        }
-
         let initial_spatial_audio_mode = runtime
             .model()
             .ok()
@@ -806,11 +561,9 @@ impl SettingsController {
         let bootstrap = SettingsBootstrapView {
             interface_language_options: interface_language_options(),
             thumbnail_previews_enabled: config.thumbnail_previews_enabled,
-            omniphony_audio_available: omniphony_decoder_available,
             spatial_audio_mode_label: spatial_audio_mode_label(initial_spatial_audio_mode)
                 .to_owned(),
             spatial_audio_status: "Checking spatial audio support…".to_owned(),
-            omniphony_audio: (&default_omniphony_settings).into(),
         };
 
         let controller = Self {
@@ -819,8 +572,6 @@ impl SettingsController {
             config,
             connector,
             playback,
-            omniphony_settings,
-            omniphony_decoder_available,
         };
         controller
             .ui
@@ -834,7 +585,6 @@ impl SettingsController {
         {
             let ui = self.ui.clone();
             let playback = self.playback.clone();
-            let omniphony_settings = Arc::clone(&self.omniphony_settings);
             tokio::spawn(async move {
                 let stored = match crate::db::get_setting(SPATIAL_AUDIO_MODE_SETTING).await {
                     Ok(value) => value,
@@ -856,32 +606,11 @@ impl SettingsController {
                 {
                     tracing::warn!(%error, "could not initialize spatial audio preference");
                 }
-                let stored_omniphony = match crate::db::get_setting(OMNIPHONY_AUDIO_SETTING).await {
-                    Ok(Some(value)) => {
-                        match serde_json::from_str::<StoredOmniphonyAudioSettings>(&value) {
-                            Ok(settings) => settings.sanitize(),
-                            Err(error) => {
-                                tracing::warn!(%error, "could not parse Omniphony audio settings");
-                                StoredOmniphonyAudioSettings::default()
-                            }
-                        }
-                    }
-                    Ok(None) => StoredOmniphonyAudioSettings::default(),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not load Omniphony audio settings");
-                        StoredOmniphonyAudioSettings::default()
-                    }
-                };
-                *omniphony_settings
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = stored_omniphony.clone();
                 if let Some(bridge) = playback.as_ref() {
-                    bridge.configure_omniphony_audio(stored_omniphony.clone().into());
                     bridge.set_spatial_audio_mode(mode);
                 }
                 ui.emit(UiEvent::SpatialAudioSettingsUpdated {
                     mode_label: spatial_audio_mode_label(mode).to_owned(),
-                    omniphony: (&stored_omniphony).into(),
                 });
             });
         }
@@ -989,31 +718,6 @@ impl SettingsController {
                 }
             });
         }
-    }
-
-    fn apply_omniphony_settings(&self, settings: StoredOmniphonyAudioSettings) {
-        self.ui.emit(UiEvent::SpatialAudioSettingsUpdated {
-            mode_label: String::new(),
-            omniphony: (&settings).into(),
-        });
-        self.ui.emit(UiEvent::SpatialAudioStatus(
-            "Applying Omniphony settings…".to_owned(),
-        ));
-        if let Some(bridge) = self.playback.as_ref() {
-            bridge.configure_omniphony_audio(settings.clone().into());
-        }
-        tokio::spawn(async move {
-            let serialized = match serde_json::to_string(&settings) {
-                Ok(serialized) => serialized,
-                Err(error) => {
-                    tracing::warn!(%error, "could not serialize Omniphony audio settings");
-                    return;
-                }
-            };
-            if let Err(error) = crate::db::set_setting(OMNIPHONY_AUDIO_SETTING, &serialized).await {
-                tracing::warn!(%error, "could not persist Omniphony audio settings");
-            }
-        });
     }
 
     pub fn apply_cache_settings(&self, val_gb: f32) {
@@ -1323,12 +1027,6 @@ impl SettingsController {
         let Some(mode) = spatial_audio_mode_from_value(value) else {
             return;
         };
-        if mode == SpatialAudioMode::OmniphonySpatial && !self.omniphony_decoder_available {
-            self.ui.emit(UiEvent::SpatialAudioStatus(
-                "Omniphony 3D requires the patched libmpv runtime".to_owned(),
-            ));
-            return;
-        }
         update_profile_settings(&self.runtime, |settings| {
             settings.surround_sound = mode == SpatialAudioMode::SurroundMatrix;
         });
@@ -1346,33 +1044,6 @@ impl SettingsController {
                 tracing::warn!(%error, "could not persist spatial audio preference");
             }
         });
-    }
-
-    pub fn change_omniphony_string(&self, key: &str, value: &str) {
-        let settings = mutate_omniphony_settings(&self.omniphony_settings, |settings| {
-            change_omniphony_string(settings, key, value);
-        });
-        self.apply_omniphony_settings(settings);
-    }
-
-    pub fn change_omniphony_number(&self, key: &str, value: f32) {
-        let settings = mutate_omniphony_settings(&self.omniphony_settings, |settings| {
-            change_omniphony_number(settings, key, value);
-        });
-        self.apply_omniphony_settings(settings);
-    }
-
-    pub fn change_omniphony_bool(&self, key: &str, value: bool) {
-        let settings = mutate_omniphony_settings(&self.omniphony_settings, |settings| {
-            change_omniphony_bool(settings, key, value);
-        });
-        self.apply_omniphony_settings(settings);
-    }
-
-    pub fn recenter_omniphony_head(&self) {
-        if let Some(bridge) = self.playback.as_ref() {
-            bridge.recenter_omniphony_head();
-        }
     }
 
     pub fn change_ass_subtitles_styling(&self, value: bool) {
@@ -1753,8 +1424,8 @@ mod tests {
     #[test]
     fn spatial_audio_mode_parses_known_values() {
         assert_eq!(
-            spatial_audio_mode_from_value("Omniphony 3D"),
-            Some(SpatialAudioMode::OmniphonySpatial)
+            spatial_audio_mode_from_value("7.1 Virtual Surround"),
+            Some(SpatialAudioMode::SurroundMatrix)
         );
         assert_eq!(
             spatial_audio_mode_from_value("binaural-hrtf"),

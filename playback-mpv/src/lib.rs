@@ -11,13 +11,11 @@ mod actor;
 mod ffi;
 mod preview;
 mod render;
-mod spatial_audio;
 mod thumbnail;
 
 pub use actor::{
-    AudioTrack, Chapter, EndReason, HdrMode, OmniphonyAudioSettings, PlaybackCommand,
-    PlaybackController, PlaybackEvent, PlaybackRuntime, PlaybackState, PlayerConfig,
-    SpatialAudioMode, SubtitleTrack,
+    AudioTrack, Chapter, EndReason, HdrMode, PlaybackCommand, PlaybackController, PlaybackEvent,
+    PlaybackRuntime, PlaybackState, PlayerConfig, SpatialAudioMode, SubtitleTrack,
 };
 pub use ffi::{ApiVersion, HEADER_CLIENT_API_VERSION, MpvError};
 pub use preview::{

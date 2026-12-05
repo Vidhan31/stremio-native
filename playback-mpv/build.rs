@@ -13,7 +13,7 @@ const WINDOWS_ARTIFACT: &str = "windows-x86_64-v3-dynamic";
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 const WINDOWS_CPU_BASELINE: &str = "x86-64-v3";
 const CLIENT_API_MAJOR: u32 = 2;
-const CLIENT_API_MINOR: u32 = 5;
+const CLIENT_API_MINOR: u32 = 7;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +124,7 @@ fn configure_windows_runtime() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn configure_system_runtime() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     if let Some(directory) = env::var_os("STREMIO_MPV_DIR") {
         let directory = PathBuf::from(directory);
         let library_dir = if directory.join("lib").is_dir() {
