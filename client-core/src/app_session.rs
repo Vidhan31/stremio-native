@@ -297,9 +297,14 @@ impl ProfileController {
                 let integration_refs = integrations::profile_credential_refs(profile_id.as_str())
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                let newly_queued = core_env::queue_profile_credential_delete(profile_id.as_str())
-                    .await
+                let tidb_ref = secure_settings::tidb_reference(profile_id.as_str())
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
+                let mut extra_refs = integration_refs.clone();
+                extra_refs.push(tidb_ref.clone());
+                let newly_queued =
+                    core_env::queue_profile_credential_delete(profile_id.as_str(), &extra_refs)
+                        .await
+                        .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
                 if let Err(error) = profiles::delete_profile(&profile_id).await {
                     if newly_queued {
                         let _ =
@@ -317,6 +322,12 @@ impl ProfileController {
                         "failed to remove secure settings credentials after deleting profile"
                     );
                     cleanup_incomplete = true;
+                } else {
+                    let _ = core_env::resolve_pending_credential_refs(
+                        profile_id.as_str(),
+                        std::slice::from_ref(&tidb_ref),
+                    )
+                    .await;
                 }
                 if let Err(error) = integrations::delete_credential_refs(&integration_refs).await {
                     tracing::warn!(
@@ -325,6 +336,12 @@ impl ProfileController {
                         "failed to remove integration credentials after deleting profile"
                     );
                     cleanup_incomplete = true;
+                } else if !integration_refs.is_empty() {
+                    let _ = core_env::resolve_pending_credential_refs(
+                        profile_id.as_str(),
+                        &integration_refs,
+                    )
+                    .await;
                 }
                 if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await {
                     tracing::warn!(
@@ -343,7 +360,7 @@ impl ProfileController {
                     refresh_profile_projection(
                         &ui,
                         Some(
-                            "Profile deleted, but account credential cleanup is pending until the credential vault is available."
+                            "Profile deleted, but account and integration credential cleanup is pending until the credential vault is available."
                                 .to_owned(),
                         ),
                     )
@@ -1008,10 +1025,8 @@ impl StreamActionController {
                 return;
             }
 
-            let Some((title, is_series, active_video_id, poster)) = runtime
-                .model()
-                .ok()
-                .and_then(|model| {
+            let Some((title, is_series, active_video_id, poster)) =
+                runtime.model().ok().and_then(|model| {
                     let selected_id = model
                         .meta_details
                         .selected

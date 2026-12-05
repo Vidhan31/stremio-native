@@ -127,7 +127,7 @@ fn replace_cached_secret(value: Vec<u8>) {
     *cached = value;
 }
 
-fn tidb_reference(profile_id: &str) -> Result<CredentialRef, CredentialError> {
+pub fn tidb_reference(profile_id: &str) -> Result<CredentialRef, CredentialError> {
     CredentialRef::new(format!("provider/{profile_id}/theintrodb"))
 }
 
