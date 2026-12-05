@@ -418,7 +418,7 @@ fn vault_reference(profile_id: &str) -> Result<credential_store::CredentialRef, 
         .map_err(|error| credential_error("credential reference", error))
 }
 
-const PENDING_CREDENTIAL_DELETES_KEY: &str = "pending_credential_deletes";
+pub const PENDING_CREDENTIAL_DELETES_KEY: &str = "pending_credential_deletes";
 static PENDING_CREDENTIAL_DELETE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static PROFILE_DELETE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
@@ -636,17 +636,17 @@ pub async fn dequeue_profile_credential_delete(profile_id: &str) -> Result<(), E
 async fn flush_pending_credential_deletes_with(
     conn: &turso::Connection,
     store: &dyn credential_store::CredentialStore,
-) {
+) -> bool {
     let _delete_guard = profile_delete_lock().lock().await;
     let pending = {
         let _guard = pending_credential_delete_lock().lock().await;
         let Ok(pending) = read_pending_credential_deletes(conn).await else {
-            return;
+            return true;
         };
         pending
     };
     if pending.is_empty() {
-        return;
+        return false;
     }
     let mut drop_profiles = Vec::new();
     let mut resolved_by_profile: Vec<(String, Vec<credential_store::CredentialRef>)> = Vec::new();
@@ -680,7 +680,7 @@ async fn flush_pending_credential_deletes_with(
         }
     }
     if drop_profiles.is_empty() && resolved_by_profile.is_empty() {
-        return;
+        return true;
     }
     let _guard = pending_credential_delete_lock().lock().await;
     if let Ok(mut current) = read_pending_credential_deletes(conn).await {
@@ -712,14 +712,18 @@ async fn flush_pending_credential_deletes_with(
         if changed {
             let _ = write_pending_credential_deletes(conn, &current).await;
         }
+        !current.is_empty()
+    } else {
+        true
     }
 }
 
-pub async fn flush_pending_credential_deletes() {
+/// Attempts to delete any queued profile credentials and returns whether pending entries remain.
+pub async fn flush_pending_credential_deletes() -> bool {
     let Ok(conn) = get_db_conn().await else {
-        return;
+        return true;
     };
-    flush_pending_credential_deletes_with(&conn, credential_store().as_ref()).await;
+    flush_pending_credential_deletes_with(&conn, credential_store().as_ref()).await
 }
 
 pub async fn delete_profile_credential(profile_id: &str) -> Result<(), EnvError> {

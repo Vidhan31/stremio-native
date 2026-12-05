@@ -148,18 +148,37 @@ pub async fn restore(path: &Path, expected_checksum: &str) -> Result<RestorePrev
     .await
     .map_err(|_| BackupError::WorkerStopped)??;
     let result_preview = preview(manifest, &payload);
+    let _delete_guard = core_env::profile_delete_lock().lock().await;
     let mut conn = crate::db::get_conn()
         .await
         .map_err(|_| BackupError::Database)?;
+    restore_payload_into_conn(&mut conn, &mut payload).await?;
+    Ok(result_preview)
+}
+
+async fn restore_payload_into_conn(
+    conn: &mut turso::Connection,
+    payload: &mut DatabasePayload,
+) -> Result<(), BackupError> {
     let transaction = conn
         .transaction()
         .await
         .map_err(|_| BackupError::Database)?;
     for table in EXPORT_TABLES.iter().rev() {
-        transaction
-            .execute(&format!("DELETE FROM {table}"), ())
-            .await
-            .map_err(|_| BackupError::Database)?;
+        if *table == "app_state" {
+            transaction
+                .execute(
+                    "DELETE FROM app_state WHERE key != ?",
+                    [core_env::PENDING_CREDENTIAL_DELETES_KEY],
+                )
+                .await
+                .map_err(|_| BackupError::Database)?;
+        } else {
+            transaction
+                .execute(&format!("DELETE FROM {table}"), ())
+                .await
+                .map_err(|_| BackupError::Database)?;
+        }
     }
     for table in EXPORT_TABLES {
         let rows = payload.tables.remove(table).unwrap_or_default();
@@ -169,7 +188,7 @@ pub async fn restore(path: &Path, expected_checksum: &str) -> Result<RestorePrev
         .commit()
         .await
         .map_err(|_| BackupError::Database)?;
-    Ok(result_preview)
+    Ok(())
 }
 
 fn verify_expected_checksum(
@@ -281,6 +300,12 @@ async fn restore_table(
         columns.join(", ")
     );
     for row in rows {
+        if table == "app_state"
+            && row.first().and_then(serde_json::Value::as_str)
+                == Some(core_env::PENDING_CREDENTIAL_DELETES_KEY)
+        {
+            continue;
+        }
         let values = row.into_iter().map(json_to_sql).collect::<Vec<_>>();
         transaction
             .execute(&sql, values)
@@ -556,6 +581,121 @@ mod tests {
         assert_eq!(
             verify_expected_checksum(&manifest, "replacement"),
             Err(BackupError::Integrity)
+        );
+    }
+
+    async fn open_test_restore_db() -> turso::Connection {
+        let db = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("open memory db");
+        let conn = db.connect().expect("connect");
+        conn.execute_batch(
+            "CREATE TABLE local_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                avatar TEXT NOT NULL,
+                pin_hash TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_used_at INTEGER NOT NULL
+            );
+            CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE profile_settings (profile_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL);
+            CREATE TABLE profile_core_storage (profile_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL);
+            CREATE TABLE profile_integrations (profile_id TEXT NOT NULL, provider TEXT NOT NULL, enabled INTEGER NOT NULL, credential_ref TEXT, metadata_json TEXT NOT NULL);
+            CREATE TABLE download_jobs (id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, title TEXT NOT NULL, filename TEXT NOT NULL, destination TEXT NOT NULL, state TEXT NOT NULL, source_kind TEXT NOT NULL, credential_ref TEXT NOT NULL, bytes_downloaded INTEGER NOT NULL, bytes_total INTEGER, error_code TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER);
+            CREATE TABLE local_roots (id TEXT PRIMARY KEY, path TEXT NOT NULL, enabled INTEGER NOT NULL, recursive INTEGER NOT NULL, last_scan_at INTEGER, last_error TEXT);
+            CREATE TABLE local_media_items (id TEXT PRIMARY KEY, root_id TEXT NOT NULL, path TEXT NOT NULL, size_bytes INTEGER NOT NULL, modified_at INTEGER NOT NULL, fingerprint TEXT NOT NULL, media_type TEXT NOT NULL, title TEXT NOT NULL, season INTEGER, episode INTEGER, metadata_json TEXT NOT NULL);",
+        )
+        .await
+        .expect("create schema");
+        conn
+    }
+
+    #[tokio::test]
+    async fn restore_ignores_imported_pending_credential_deletes() {
+        let mut conn = open_test_restore_db().await;
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "app_state".to_owned(),
+                vec![
+                    vec![
+                        serde_json::json!("active_profile_id"),
+                        serde_json::json!("owner"),
+                    ],
+                    vec![
+                        serde_json::json!(core_env::PENDING_CREDENTIAL_DELETES_KEY),
+                        serde_json::json!(r#"[{"profile_id":"ghost","references":["stremio-auth/owner"]}]"#),
+                    ],
+                ],
+            )]),
+        };
+
+        restore_payload_into_conn(&mut conn, &mut payload)
+            .await
+            .expect("restore payload");
+
+        let mut rows = conn
+            .query("SELECT key, value FROM app_state ORDER BY key", ())
+            .await
+            .expect("query app_state");
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().await.expect("next row") {
+            entries.push((
+                row.get::<String>(0).expect("key"),
+                row.get::<String>(1).expect("value"),
+            ));
+        }
+        assert_eq!(entries, vec![("active_profile_id".to_owned(), "owner".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn restore_preserves_local_pending_credential_deletes() {
+        let mut conn = open_test_restore_db().await;
+        let local_queue = r#"[{"profile_id":"deleted-1","references":["stremio-auth/deleted-1"]}]"#;
+        conn.execute(
+            "INSERT INTO app_state (key, value) VALUES (?, ?)",
+            (core_env::PENDING_CREDENTIAL_DELETES_KEY, local_queue),
+        )
+        .await
+        .expect("seed pending delete");
+
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "app_state".to_owned(),
+                vec![vec![
+                    serde_json::json!("active_profile_id"),
+                    serde_json::json!("owner"),
+                ]],
+            )]),
+        };
+
+        restore_payload_into_conn(&mut conn, &mut payload)
+            .await
+            .expect("restore payload");
+
+        let mut rows = conn
+            .query("SELECT key, value FROM app_state ORDER BY key", ())
+            .await
+            .expect("query app_state");
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().await.expect("next row") {
+            entries.push((
+                row.get::<String>(0).expect("key"),
+                row.get::<String>(1).expect("value"),
+            ));
+        }
+        assert_eq!(
+            entries,
+            vec![
+                ("active_profile_id".to_owned(), "owner".to_owned()),
+                (
+                    core_env::PENDING_CREDENTIAL_DELETES_KEY.to_owned(),
+                    local_queue.to_owned(),
+                ),
+            ]
         );
     }
 }

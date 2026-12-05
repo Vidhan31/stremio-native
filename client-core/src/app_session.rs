@@ -102,6 +102,52 @@ pub struct SessionStartOptions {
     pub updater_installer_request: InstallerRequest,
 }
 
+static PENDING_CREDENTIAL_RETRY_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn schedule_pending_credential_delete_retry() {
+    if PENDING_CREDENTIAL_RETRY_ACTIVE
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                PENDING_CREDENTIAL_RETRY_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = ResetGuard;
+        for delay_secs in [15_u64, 30, 60, 120] {
+            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+            if !core_env::flush_pending_credential_deletes().await {
+                return;
+            }
+        }
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            if !core_env::flush_pending_credential_deletes().await {
+                return;
+            }
+        }
+    });
+}
+
+fn maybe_flush_pending_credential_deletes() {
+    if PENDING_CREDENTIAL_RETRY_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::spawn(async {
+            let _ = core_env::flush_pending_credential_deletes().await;
+        });
+    }
+}
+
 /// Controller for creating, deleting, and live-switching local profiles.
 #[derive(Clone)]
 pub struct ProfileController {
@@ -220,6 +266,7 @@ impl ProfileController {
                     downloads::project_active_profile(ui.clone()).await;
                     refresh_integration_projection(&ui, &target_id, None).await;
                     load_profile_customization(&ui, &target_id).await;
+                    maybe_flush_pending_credential_deletes();
                 }
                 Err(error) => {
                     ui.emit(UiEvent::ProfilePickerState {
@@ -352,6 +399,7 @@ impl ProfileController {
             match result {
                 Ok(false) => refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await,
                 Ok(true) => {
+                    schedule_pending_credential_delete_retry();
                     refresh_profile_projection(
                         &ui,
                         Some(
@@ -469,6 +517,7 @@ impl IntegrationController {
             .await;
             match result {
                 Ok((profile, status)) => {
+                    maybe_flush_pending_credential_deletes();
                     refresh_integration_projection(&ui, &profile, Some(status)).await;
                 }
                 Err(error) => ui.emit(UiEvent::IntegrationsStatus(error.to_string())),
@@ -546,6 +595,7 @@ impl IntegrationController {
             .await;
             match result {
                 Ok(profile) => {
+                    maybe_flush_pending_credential_deletes();
                     refresh_integration_projection(
                         &ui,
                         &profile,
@@ -1830,7 +1880,9 @@ impl AppSession {
         {
             let startup_ui = ui.clone();
             tokio::spawn(async move {
-                core_env::flush_pending_credential_deletes().await;
+                if core_env::flush_pending_credential_deletes().await {
+                    schedule_pending_credential_delete_retry();
+                }
                 if let Ok(profile) = profiles::active_profile_id().await {
                     refresh_integration_projection(&startup_ui, &profile, None).await;
                 }
