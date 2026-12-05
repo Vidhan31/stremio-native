@@ -209,10 +209,9 @@ pub fn install(store: Arc<dyn CredentialStore>) {
     let _ = STORE.set(store);
 }
 
-pub async fn delete_profile_credentials(profile_id: &str) -> Result<(), IntegrationError> {
-    debrid::invalidate_availability_cache();
-    media_integrations::invalidate_response_cache();
-    let store = STORE.get().ok_or(CredentialError::Unavailable)?;
+pub async fn profile_credential_refs(
+    profile_id: &str,
+) -> Result<Vec<CredentialRef>, IntegrationError> {
     let conn = crate::db::get_conn()
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -257,14 +256,37 @@ pub async fn delete_profile_credentials(profile_id: &str) -> Result<(), Integrat
     drop(conn);
     references.sort();
     references.dedup();
+    references
+        .into_iter()
+        .map(CredentialRef::new)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
+pub async fn delete_credential_refs(references: &[CredentialRef]) -> Result<(), IntegrationError> {
+    debrid::invalidate_availability_cache();
+    media_integrations::invalidate_response_cache();
+    let store = STORE.get().ok_or(CredentialError::Unavailable)?;
+    let mut first_error = None;
     for reference in references {
-        let reference = CredentialRef::new(reference)?;
-        match store.delete(&reference).await {
+        match store.delete(reference).await {
             Ok(()) | Err(CredentialError::Missing) => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(IntegrationError::from(error));
+                }
+            }
         }
     }
-    Ok(())
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+pub async fn delete_profile_credentials(profile_id: &str) -> Result<(), IntegrationError> {
+    let references = profile_credential_refs(profile_id).await?;
+    delete_credential_refs(&references).await
 }
 
 pub async fn exportable_secrets() -> Result<Vec<(String, SecretKind, Vec<u8>)>, IntegrationError> {

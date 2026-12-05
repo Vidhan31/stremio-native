@@ -294,38 +294,46 @@ impl ProfileController {
                     .get_or_init(|| tokio::sync::Mutex::new(()))
                     .lock()
                     .await;
+                let integration_refs = integrations::profile_credential_refs(profile_id.as_str())
+                    .await
+                    .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
                 let newly_queued = core_env::queue_profile_credential_delete(profile_id.as_str())
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                let delete_result: Result<(), profiles::ProfileError> = async {
-                    secure_settings::delete_profile_credentials(profile_id.as_str())
-                        .await
-                        .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                    integrations::delete_profile_credentials(profile_id.as_str())
-                        .await
-                        .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                    profiles::delete_profile(&profile_id).await
-                }
-                .await;
-                if let Err(error) = delete_result {
+                if let Err(error) = profiles::delete_profile(&profile_id).await {
                     if newly_queued {
                         let _ =
                             core_env::dequeue_profile_credential_delete(profile_id.as_str()).await;
                     }
                     return Err(error);
                 }
-                let cleanup_incomplete =
-                    if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await
-                    {
-                        tracing::warn!(
-                            %error,
-                            profile_id = profile_id.as_str(),
-                            "failed to remove account credential after deleting profile"
-                        );
-                        true
-                    } else {
-                        false
-                    };
+                let mut cleanup_incomplete = false;
+                if let Err(error) =
+                    secure_settings::delete_profile_credentials(profile_id.as_str()).await
+                {
+                    tracing::warn!(
+                        %error,
+                        profile_id = profile_id.as_str(),
+                        "failed to remove secure settings credentials after deleting profile"
+                    );
+                    cleanup_incomplete = true;
+                }
+                if let Err(error) = integrations::delete_credential_refs(&integration_refs).await {
+                    tracing::warn!(
+                        %error,
+                        profile_id = profile_id.as_str(),
+                        "failed to remove integration credentials after deleting profile"
+                    );
+                    cleanup_incomplete = true;
+                }
+                if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await {
+                    tracing::warn!(
+                        %error,
+                        profile_id = profile_id.as_str(),
+                        "failed to remove account credential after deleting profile"
+                    );
+                    cleanup_incomplete = true;
+                }
                 Ok(cleanup_incomplete)
             }
             .await;
