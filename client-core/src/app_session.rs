@@ -105,6 +105,21 @@ pub struct SessionStartOptions {
 static PENDING_CREDENTIAL_RETRY_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+async fn run_pending_credential_delete_retry_loop() {
+    for delay_secs in [15_u64, 30, 60, 120] {
+        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+        if !core_env::flush_pending_credential_deletes().await {
+            return;
+        }
+    }
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        if !core_env::flush_pending_credential_deletes().await {
+            return;
+        }
+    }
+}
+
 fn schedule_pending_credential_delete_retry() {
     if PENDING_CREDENTIAL_RETRY_ACTIVE
         .compare_exchange(
@@ -124,18 +139,11 @@ fn schedule_pending_credential_delete_retry() {
                 PENDING_CREDENTIAL_RETRY_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
             }
         }
-        let _reset = ResetGuard;
-        for delay_secs in [15_u64, 30, 60, 120] {
-            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-            if !core_env::flush_pending_credential_deletes().await {
-                return;
-            }
-        }
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-            if !core_env::flush_pending_credential_deletes().await {
-                return;
-            }
+        let reset = ResetGuard;
+        run_pending_credential_delete_retry_loop().await;
+        drop(reset);
+        if core_env::has_pending_credential_deletes().await {
+            schedule_pending_credential_delete_retry();
         }
     });
 }

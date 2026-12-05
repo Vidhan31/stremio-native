@@ -648,12 +648,12 @@ async fn flush_pending_credential_deletes_with(
     if pending.is_empty() {
         return false;
     }
-    let mut drop_profiles = Vec::new();
     let mut resolved_by_profile: Vec<(String, Vec<credential_store::CredentialRef>)> = Vec::new();
     for entry in pending {
         match profile_exists_in_db(conn, &entry.profile_id).await {
             Ok(true) => {
-                drop_profiles.push(entry.profile_id);
+                // Keep the pending entry when the profile exists (e.g. after a restore)
+                // so a later restore that omits the profile still cleans up the vault.
                 continue;
             }
             Ok(false) => {}
@@ -679,17 +679,13 @@ async fn flush_pending_credential_deletes_with(
             resolved_by_profile.push((entry.profile_id, resolved_refs));
         }
     }
-    if drop_profiles.is_empty() && resolved_by_profile.is_empty() {
+    if resolved_by_profile.is_empty() {
         return true;
     }
     let _guard = pending_credential_delete_lock().lock().await;
     if let Ok(mut current) = read_pending_credential_deletes(conn).await {
         let mut changed = false;
         current.retain_mut(|entry| {
-            if drop_profiles.iter().any(|id| id == &entry.profile_id) {
-                changed = true;
-                return false;
-            }
             if let Some((_, resolved_refs)) = resolved_by_profile
                 .iter()
                 .find(|(id, _)| id == &entry.profile_id)
@@ -709,12 +705,28 @@ async fn flush_pending_credential_deletes_with(
                 true
             }
         });
-        if changed {
-            let _ = write_pending_credential_deletes(conn, &current).await;
+        if changed && let Err(error) = write_pending_credential_deletes(conn, &current).await {
+            tracing::warn!(
+                %error,
+                "failed to persist updated pending credential delete queue"
+            );
+            return true;
         }
         !current.is_empty()
     } else {
         true
+    }
+}
+
+/// Returns whether any pending profile credential deletions remain in storage.
+pub async fn has_pending_credential_deletes() -> bool {
+    let Ok(conn) = get_db_conn().await else {
+        return true;
+    };
+    let _guard = pending_credential_delete_lock().lock().await;
+    match read_pending_credential_deletes(&conn).await {
+        Ok(pending) => !pending.is_empty(),
+        Err(_) => true,
     }
 }
 
@@ -1474,5 +1486,111 @@ mod tests {
             .expect("read pending");
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].profile_id, profile_id);
+    }
+
+    #[tokio::test]
+    async fn pending_cleanup_preserves_entry_while_profile_exists_and_flushes_after_removal() {
+        use credential_store::{CredentialError, CredentialStore, SecretKind, SecretValue};
+
+        let conn = setup_pending_cleanup_db().await;
+        let store = FlakyCredentialStore::new();
+        let profile_id = "profile-restored";
+        let account_ref = super::vault_reference(profile_id).expect("account ref");
+        store
+            .put(
+                &account_ref,
+                SecretKind::StremioAuth,
+                SecretValue::new(b"secret".to_vec()),
+            )
+            .await
+            .expect("seed secret");
+
+        super::queue_profile_credential_delete_with(&conn, profile_id, &[])
+            .await
+            .expect("queue delete");
+
+        // Simulate a restore that makes the profile ID live again.
+        conn.execute("INSERT INTO local_profiles (id) VALUES (?)", [profile_id])
+            .await
+            .expect("restore profile row");
+
+        let has_remaining = super::flush_pending_credential_deletes_with(&conn, &store).await;
+        assert!(has_remaining);
+        assert!(
+            store.get(&account_ref).await.is_ok(),
+            "secret must remain while profile exists"
+        );
+        let pending = super::read_pending_credential_deletes(&conn)
+            .await
+            .expect("read pending while profile exists");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].profile_id, profile_id);
+
+        // Simulate a later restore that omits the profile.
+        conn.execute("DELETE FROM local_profiles WHERE id = ?", [profile_id])
+            .await
+            .expect("remove profile row");
+
+        let has_remaining = super::flush_pending_credential_deletes_with(&conn, &store).await;
+        assert!(!has_remaining);
+        assert_eq!(store.get(&account_ref).await, Err(CredentialError::Missing));
+        assert!(
+            super::read_pending_credential_deletes(&conn)
+                .await
+                .expect("read pending after removal")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_cleanup_returns_true_when_queue_write_fails() {
+        use credential_store::{CredentialError, CredentialStore, SecretKind, SecretValue};
+
+        let conn = setup_pending_cleanup_db().await;
+        let store = FlakyCredentialStore::new();
+        let profile_id = "profile-write-fail";
+        let account_ref = super::vault_reference(profile_id).expect("account ref");
+        store
+            .put(
+                &account_ref,
+                SecretKind::StremioAuth,
+                SecretValue::new(b"secret".to_vec()),
+            )
+            .await
+            .expect("seed secret");
+
+        super::queue_profile_credential_delete_with(&conn, profile_id, &[])
+            .await
+            .expect("queue delete");
+
+        conn.execute_batch(
+            "CREATE TRIGGER block_pending_delete
+             BEFORE DELETE ON app_state
+             BEGIN
+                 SELECT RAISE(ABORT, 'write failed');
+             END;",
+        )
+        .await
+        .expect("create trigger");
+
+        let has_remaining = super::flush_pending_credential_deletes_with(&conn, &store).await;
+        assert!(
+            has_remaining,
+            "flush must report pending work when queue persistence fails"
+        );
+        assert_eq!(store.get(&account_ref).await, Err(CredentialError::Missing));
+
+        conn.execute_batch("DROP TRIGGER block_pending_delete;")
+            .await
+            .expect("drop trigger");
+
+        let has_remaining = super::flush_pending_credential_deletes_with(&conn, &store).await;
+        assert!(!has_remaining);
+        assert!(
+            super::read_pending_credential_deletes(&conn)
+                .await
+                .expect("read pending after trigger removal")
+                .is_empty()
+        );
     }
 }
