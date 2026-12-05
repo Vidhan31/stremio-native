@@ -449,6 +449,11 @@ impl CommunityAddonsController {
         }
     }
 
+    pub fn reset_for_profile_switch(&self) {
+        self.adult_unlocked.store(false, Ordering::Release);
+        LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn filters_changed(
         &self,
         ui: &UiHandle,
@@ -457,19 +462,22 @@ impl CommunityAddonsController {
         category: &str,
         query: &str,
     ) {
-        *self
-            .latest_filters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = (
-            media_type.to_owned(),
-            sort.to_owned(),
-            category.to_owned(),
-            query.to_owned(),
-        );
+        let revision = {
+            let mut latest = self
+                .latest_filters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *latest = (
+                media_type.to_owned(),
+                sort.to_owned(),
+                category.to_owned(),
+                query.to_owned(),
+            );
+            LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+        };
         let unlocked = self.adult_unlocked.load(Ordering::Acquire);
         let filters = filters_from_inputs(media_type, sort, category, query, unlocked);
         ui.emit(UiEvent::CommunityAddonsLoading);
-        let revision = LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1;
         tokio::spawn(fetch_and_project(ui.clone(), filters, false, revision));
     }
 
@@ -540,13 +548,17 @@ impl CommunityAddonsController {
                 Ok(_) => {
                     adult_unlocked.store(true, Ordering::Release);
                     ui.emit(UiEvent::CommunityAdultUnlocked);
-                    let (media_type, sort, category, query) = latest_filters
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
+                    let ((media_type, sort, category, query), revision) = {
+                        let latest = latest_filters
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (
+                            latest.clone(),
+                            LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1,
+                        )
+                    };
                     let filters =
                         filters_from_inputs(&media_type, &sort, &category, &query, true);
-                    let revision = LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1;
                     fetch_and_project(ui, filters, false, revision).await;
                 }
                 Err(error) => {

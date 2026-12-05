@@ -215,8 +215,9 @@ impl HotkeyConfig {
     pub fn rebind(
         &mut self,
         action: HotkeyAction,
-        chord: KeyChord,
+        mut chord: KeyChord,
     ) -> Result<(), HotkeyValidationError> {
+        chord.key = normalize_config_key(&chord.key);
         let idx = self
             .bindings
             .iter()

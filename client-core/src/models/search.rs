@@ -194,6 +194,14 @@ pub fn build_local_search_sync(local_search: &LocalSearch) -> Option<Vec<SearchS
     )
 }
 
+pub fn invalidate_results_sync() {
+    if let Some(state) = LAST_RESULTS_SYNC_STATE.get() {
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 pub fn build_results_sync(
     search: &CatalogsWithExtra,
     addons: &[Descriptor],

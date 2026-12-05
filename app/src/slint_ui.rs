@@ -137,11 +137,12 @@ impl UiSink for SlintUiSink {
         let ui_weak = self.0.ui.clone();
         let tray_view = self.tray_view_clone();
         let ui_state = Arc::clone(&self.0.ui_state);
+        let navigation = self.0.navigation.clone();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
-            apply_ui_event(&ui, &ui_state, tray_view.as_ref(), event);
+            apply_ui_event(&ui, &ui_state, &navigation, tray_view.as_ref(), event);
         });
     }
 
@@ -292,6 +293,7 @@ fn map_taskbar_state(state: TaskbarButtonState) -> taskbar_media::ButtonState {
 fn apply_ui_event(
     ui: &MainWindow,
     ui_state: &AppUiState,
+    navigation: &client_core::navigation::NavigationController,
     tray_view: Option<&tray::TrayView>,
     event: UiEvent,
 ) {
@@ -338,6 +340,10 @@ fn apply_ui_event(
             project_navigation(ui, &snapshot);
         }
         UiEvent::SelectTab(tab) => ui.invoke_tab_changed(tab as i32),
+        UiEvent::SelectLibraryContinueWatching => {
+            ui_state.mark_continue_watching_tab_entry();
+            ui.invoke_tab_changed(client_core::navigation::Tab::Library as i32);
+        }
 
         UiEvent::AuthUpdated {
             email,
@@ -480,7 +486,7 @@ fn apply_ui_event(
         UiEvent::CommunityAdultUnlocked => ui.set_addons_community_adult_unlocked(true),
 
         UiEvent::DetailsLoading(loading) => ui.set_details_loading(loading),
-        UiEvent::DetailsSynced(view) => apply_details_sync(ui, view),
+        UiEvent::DetailsSynced(view) => apply_details_sync(ui, navigation, view),
         UiEvent::DetailsLibraryFlagsUpdated {
             is_in_library,
             is_watched,
@@ -850,7 +856,7 @@ fn apply_ui_event(
             if clear_frame {
                 ui.set_hover_preview_frame(slint::Image::default());
             } else if let Some(img) = frame {
-                ui.set_hover_preview_frame(rgba_image_to_slint(img));
+                ui.set_hover_preview_frame(rgba_image_to_slint_uncached(img));
             }
         }
         UiEvent::HoverPreviewClose => {
@@ -902,6 +908,10 @@ fn apply_ui_event(
             ui.set_show_details(false);
             ui.set_show_player(false);
             ui.set_addon_details_open(false);
+            ui.set_addons_community_adult_unlocked(false);
+            ui.set_addons_community_list(ModelRc::new(VecModel::default()));
+            ui.set_addons_community_has_next_page(false);
+            ui.set_addons_community_loading(false);
         }
         UiEvent::ConfiguredIntegrationsUpdated { names, status } => {
             let mapped: Vec<SharedString> = names.into_iter().map(SharedString::from).collect();
@@ -983,7 +993,14 @@ fn apply_settings_bootstrap(ui: &MainWindow, view: SettingsBootstrapView) {
 fn board_section_fingerprint(section: &BoardSectionView) -> u64 {
     let mut hasher = DefaultHasher::new();
     section.title.hash(&mut hasher);
+    section.r_type.hash(&mut hasher);
+    section.catalog_id.hash(&mut hasher);
+    section.addon_base.hash(&mut hasher);
+    section.catalog_index.hash(&mut hasher);
+    section.loading.hash(&mut hasher);
+    section.error_message.hash(&mut hasher);
     section.is_continue_watching.hash(&mut hasher);
+    section.poster_shape.hash(&mut hasher);
     section.items.len().hash(&mut hasher);
     for item in &section.items {
         item.id.hash(&mut hasher);
@@ -995,6 +1012,8 @@ fn board_section_fingerprint(section: &BoardSectionView) -> u64 {
         item.show_checkmark.hash(&mut hasher);
         item.show_progress.hash(&mut hasher);
         item.progress_value.to_bits().hash(&mut hasher);
+        item.new_videos.hash(&mut hasher);
+        item.can_play.hash(&mut hasher);
         if let Some(poster) = &item.poster {
             poster.width.hash(&mut hasher);
             poster.height.hash(&mut hasher);
@@ -1149,8 +1168,14 @@ fn apply_addon_details_sync(ui: &MainWindow, view: AddonDetailsSyncView) {
     ui.set_addon_details_configuration_required(view.configuration_required);
 }
 
-fn apply_details_sync(ui: &MainWindow, view: DetailsSyncView) {
-    if view.filter_revision != client_core::models::details::current_filter_revision() {
+fn apply_details_sync(
+    ui: &MainWindow,
+    navigation: &client_core::navigation::NavigationController,
+    view: DetailsSyncView,
+) {
+    if view.filter_revision != client_core::models::details::current_filter_revision()
+        || view.route_revision != navigation.snapshot().revision
+    {
         return;
     }
     let poster_img = view
@@ -1537,6 +1562,12 @@ fn to_styled_text(text: &str) -> slint::StyledText {
         .unwrap_or_else(|_| slint::StyledText::from_plain_text(text))
 }
 
+fn rgba_image_to_slint_uncached(img: RgbaImage) -> slint::Image {
+    let buffer =
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&img.pixels, img.width, img.height);
+    slint::Image::from_rgba8(buffer)
+}
+
 fn rgba_image_to_slint(img: RgbaImage) -> slint::Image {
     const MAX_CACHED_IMAGES: usize = 256;
     thread_local! {
@@ -1555,9 +1586,7 @@ fn rgba_image_to_slint(img: RgbaImage) -> slint::Image {
         if let Some(existing) = cache.0.get(&key) {
             return existing.clone();
         }
-        let buffer =
-            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&img.pixels, img.width, img.height);
-        let image = slint::Image::from_rgba8(buffer);
+        let image = rgba_image_to_slint_uncached(img);
         if cache.0.len() >= MAX_CACHED_IMAGES
             && let Some(evicted) = cache.1.pop_front()
         {

@@ -1178,13 +1178,11 @@ impl NativePlaybackBridge {
 
     pub fn stop_for_profile_switch(&self) {
         self.cancel_statistics_poll();
-        self.cancel_background_tasks();
-        let canceled_sleep_timer = {
+        let canceled_sleep_timer = self.cancel_background_tasks();
+        {
             let mut session = lock_session(&self.session);
-            let canceled = cancel_sleep_timer(&mut session);
             *session = SessionState::default();
-            canceled
-        };
+        }
         if canceled_sleep_timer {
             self.ui.emit(UiEvent::PlayerSleepTimerLabel(String::new()));
         }
@@ -2395,7 +2393,14 @@ impl NativePlaybackBridge {
         session.recovery.reset_for_source();
     }
 
-    fn cancel_background_tasks(&self) {
+    /// Clears any pending stream-switch state saved by [`Self::prepare_stream_switch`].
+    pub fn clear_pending_stream_switch(&self) {
+        let mut session = lock_session(&self.session);
+        session.stream_switch_position = None;
+        session.pending_pause_restore = None;
+    }
+
+    fn cancel_background_tasks(&self) -> bool {
         let mut session = lock_session(&self.session);
         if let Some(task) = session.tidb_task.take() {
             task.abort();
@@ -2403,11 +2408,12 @@ impl NativePlaybackBridge {
         if let Some(task) = session.recovery_task.take() {
             task.abort();
         }
-        cancel_sleep_timer(&mut session);
+        let canceled_sleep_timer = cancel_sleep_timer(&mut session);
         drop(session);
         if let Some(task) = lock_autohide_task(&self.autohide_task).take() {
             task.abort();
         }
+        canceled_sleep_timer
     }
 }
 

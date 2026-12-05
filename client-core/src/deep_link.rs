@@ -115,6 +115,7 @@ pub fn handle_command(
         DeepLink::Search(query) => {
             let trimmed = query.trim().to_owned();
             if !trimmed.is_empty() {
+                crate::models::search::invalidate_results_sync();
                 ui.emit(UiEvent::SearchSubmitted {
                     query: trimmed.clone(),
                 });
@@ -152,11 +153,12 @@ pub fn handle_command(
         }
         DeepLink::Library(request, continue_watching) => {
             ui_state.set_continue_watching_mode(continue_watching);
-            if continue_watching {
-                ui_state.mark_continue_watching_tab_entry();
-            }
             ui.emit(UiEvent::LibraryContinueWatchingMode(continue_watching));
-            ui.emit(UiEvent::SelectTab(Tab::Library));
+            if continue_watching {
+                ui.emit(UiEvent::SelectLibraryContinueWatching);
+            } else {
+                ui.emit(UiEvent::SelectTab(Tab::Library));
+            }
             let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Library));
             if transition.changed {
                 ui.emit(UiEvent::NavigationChanged(transition.after));

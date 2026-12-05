@@ -404,7 +404,16 @@ impl DetailsController {
 
     /// Reprojects the active `MetaDetails` slice into a [`DetailsSyncView`].
     pub fn sync(&self, meta_details: &MetaDetails, is_in_library: bool) {
-        sync(meta_details, is_in_library, &self.navigation, &self.ui);
+        let filter_revision = current_filter_revision();
+        let route_revision = self.navigation.snapshot().revision;
+        sync(
+            meta_details,
+            is_in_library,
+            &self.navigation,
+            &self.ui,
+            filter_revision,
+            route_revision,
+        );
     }
 
     fn sync_from_runtime(&self) {
@@ -444,10 +453,12 @@ pub fn open_details_route(
     let transition = navigation.dispatch(NavigationIntent::OpenDetails {
         media_id: id.to_owned(),
     });
+    let route_revision = transition.after.revision;
     if transition.changed {
         ui.emit(UiEvent::NavigationChanged(transition.after));
     }
 
+    let filter_revision = current_filter_revision();
     let ready = rt.model().ok().is_some_and(|model| {
         if !selected_details_are_ready(&model, id) {
             return false;
@@ -458,7 +469,14 @@ pub fn open_details_route(
             .items
             .get(id)
             .is_some_and(|item| !item.removed);
-        sync(&model.meta_details, is_in_library, navigation, ui);
+        sync(
+            &model.meta_details,
+            is_in_library,
+            navigation,
+            ui,
+            filter_revision,
+            route_revision,
+        );
         true
     });
     ui.emit(UiEvent::DetailsLoading(!ready));
@@ -767,11 +785,21 @@ pub fn sync(
     is_in_library: bool,
     navigation: &NavigationController,
     ui: &UiHandle,
+    filter_revision: u64,
+    route_revision: u64,
 ) {
-    if let Some(view) = build_sync(meta_details, is_in_library, navigation, ui) {
+    if let Some(view) = build_sync(
+        meta_details,
+        is_in_library,
+        navigation,
+        ui,
+        filter_revision,
+        route_revision,
+    ) {
         if view.filter_revision != current_filter_revision()
             || view.route_revision != navigation.snapshot().revision
         {
+            LAST_SYNCED_EPISODES.with(|cache| cache.set(None));
             return;
         }
         ui.emit(UiEvent::DetailsLoading(false));
@@ -786,9 +814,9 @@ pub fn build_sync(
     is_in_library: bool,
     navigation: &NavigationController,
     ui: &UiHandle,
+    filter_revision: u64,
+    route_revision: u64,
 ) -> Option<DetailsSyncView> {
-    let filter_revision = current_filter_revision();
-    let route_revision = navigation.snapshot().revision;
     let selected = meta_details.selected.as_ref()?;
     let selected_id = selected.meta_path.id.as_str();
     let encoded_type: String =
@@ -992,6 +1020,8 @@ pub fn build_sync(
 
     let mut episode_views = Vec::new();
     let mut episode_fingerprint = Fingerprint::new();
+    episode_fingerprint.u64(filter_revision);
+    episode_fingerprint.u64(route_revision);
     let mut seasons = Vec::new();
     let mut active_season = *get_active_season()
         .lock()

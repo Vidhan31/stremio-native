@@ -418,10 +418,103 @@ fn vault_reference(profile_id: &str) -> Result<credential_store::CredentialRef, 
         .map_err(|error| credential_error("credential reference", error))
 }
 
+const PENDING_CREDENTIAL_DELETES_KEY: &str = "pending_credential_deletes";
+
+async fn read_pending_credential_deletes(conn: &turso::Connection) -> Result<Vec<String>, EnvError> {
+    let mut rows = conn
+        .query(
+            "SELECT value FROM app_state WHERE key = ?",
+            [PENDING_CREDENTIAL_DELETES_KEY],
+        )
+        .await
+        .map_err(|error| EnvError::StorageReadError(error.to_string()))?;
+    let value = rows
+        .next()
+        .await
+        .map_err(|error| EnvError::StorageReadError(error.to_string()))?
+        .map(|row| row.get::<String>(0))
+        .transpose()
+        .map_err(|error| EnvError::StorageReadError(error.to_string()))?;
+    drop(rows);
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(&value).map_err(|error| EnvError::Serde(error.to_string()))
+}
+
+async fn write_pending_credential_deletes(
+    conn: &turso::Connection,
+    pending: &[String],
+) -> Result<(), EnvError> {
+    if pending.is_empty() {
+        conn.execute(
+            "DELETE FROM app_state WHERE key = ?",
+            [PENDING_CREDENTIAL_DELETES_KEY],
+        )
+        .await
+        .map_err(|error| EnvError::StorageWriteError(error.to_string()))?;
+    } else {
+        let serialized =
+            serde_json::to_string(pending).map_err(|error| EnvError::Serde(error.to_string()))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO app_state (key, value) VALUES (?, ?)",
+            (PENDING_CREDENTIAL_DELETES_KEY, serialized.as_str()),
+        )
+        .await
+        .map_err(|error| EnvError::StorageWriteError(error.to_string()))?;
+    }
+    Ok(())
+}
+
+pub async fn queue_profile_credential_delete(profile_id: &str) -> Result<(), EnvError> {
+    let conn = get_db_conn().await?;
+    let mut pending = read_pending_credential_deletes(&conn).await?;
+    if !pending.iter().any(|id| id == profile_id) {
+        pending.push(profile_id.to_owned());
+        write_pending_credential_deletes(&conn, &pending).await?;
+    }
+    Ok(())
+}
+
+pub async fn flush_pending_credential_deletes() {
+    let Ok(conn) = get_db_conn().await else {
+        return;
+    };
+    let Ok(pending) = read_pending_credential_deletes(&conn).await else {
+        return;
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let mut remaining = Vec::new();
+    for profile_id in pending {
+        let Ok(reference) = vault_reference(&profile_id) else {
+            continue;
+        };
+        match credential_store().delete(&reference).await {
+            Ok(()) | Err(credential_store::CredentialError::Missing) => {}
+            Err(_) => remaining.push(profile_id),
+        }
+    }
+    let _ = write_pending_credential_deletes(&conn, &remaining).await;
+}
+
 pub async fn delete_profile_credential(profile_id: &str) -> Result<(), EnvError> {
     let reference = vault_reference(profile_id)?;
     match credential_store().delete(&reference).await {
-        Ok(()) | Err(credential_store::CredentialError::Missing) => Ok(()),
+        Ok(()) | Err(credential_store::CredentialError::Missing) => {
+            if let Ok(conn) = get_db_conn().await
+                && let Ok(mut pending) = read_pending_credential_deletes(&conn).await
+            {
+                let before = pending.len();
+                pending.retain(|id| id != profile_id);
+                if pending.len() != before {
+                    let _ = write_pending_credential_deletes(&conn, &pending).await;
+                }
+            }
+            flush_pending_credential_deletes().await;
+            Ok(())
+        }
         Err(error) => Err(credential_error("delete profile credential", error)),
     }
 }

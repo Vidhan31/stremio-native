@@ -689,6 +689,7 @@ pub enum UiEvent {
     NavigationChanged(NavigationSnapshot),
     /// Requests switching root tab via frontend tab handler.
     SelectTab(Tab),
+    SelectLibraryContinueWatching,
 
     /// Auth / user avatar presentation changed.
     AuthUpdated {

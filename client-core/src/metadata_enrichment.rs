@@ -19,10 +19,22 @@ pub fn is_token_current(token: u64) -> bool {
 
 pub fn request(ui: UiHandle, external_id: String) {
     let token = REQUEST_TOKEN.fetch_add(1, Ordering::AcqRel) + 1;
-    *CURRENT_ENRICHMENT_ID
-        .get_or_init(|| Mutex::new(String::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = external_id.clone();
+    let id_changed = {
+        let mut current = CURRENT_ENRICHMENT_ID
+            .get_or_init(|| Mutex::new(String::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = *current != external_id;
+        *current = external_id.clone();
+        changed
+    };
+    if id_changed
+        && let Some(last) = LAST_REQUEST.get()
+    {
+        *last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
 
     tokio::spawn(async move {
         if !is_token_current(token) {

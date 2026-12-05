@@ -110,6 +110,7 @@ pub struct ProfileController {
     playback_selections: Arc<PlaybackSelections>,
     navigation: NavigationController,
     download_manager: Arc<DownloadManager>,
+    community_addons: CommunityAddonsController,
     ui: UiHandle,
     ui_state: Arc<AppUiState>,
     limiter: Arc<profiles::PinAttemptLimiter>,
@@ -144,6 +145,7 @@ impl ProfileController {
         let playback_selections = Arc::clone(&self.playback_selections);
         let navigation = self.navigation.clone();
         let download_manager = Arc::clone(&self.download_manager);
+        let community_addons = self.community_addons.clone();
         let limiter = Arc::clone(&self.limiter);
         let ui = self.ui.clone();
         let ui_state = Arc::clone(&self.ui_state);
@@ -169,16 +171,14 @@ impl ProfileController {
                     .await
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?
                     .unwrap_or_default();
-                profiles::set_active_profile(&target_id).await?;
-                core_env::set_active_profile_scope(target_id.as_str());
-                if let Err(error) =
-                    secure_settings::activate_profile(target_id.as_str(), None).await
-                {
-                    core_env::set_active_profile_scope(previous_id.as_str());
-                    profiles::set_active_profile(&previous_id).await?;
+                secure_settings::activate_profile(target_id.as_str(), None)
+                    .await
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                if let Err(error) = profiles::set_active_profile(&target_id).await {
                     let _ = secure_settings::activate_profile(previous_id.as_str(), None).await;
-                    return Err(anyhow::anyhow!(error.to_string()));
+                    return Err(error.into());
                 }
+                core_env::set_active_profile_scope(target_id.as_str());
                 if let Err(error) = download_manager.pause_profile(previous_id.as_str()).await {
                     tracing::warn!(%error, "could not pause every previous-profile download");
                 }
@@ -200,6 +200,8 @@ impl ProfileController {
                     }
                     playback_selections.clear();
                     metadata_enrichment::clear();
+                    community_addons.reset_for_profile_switch();
+                    crate::models::addons::clear_pending_order();
                     ui.emit(UiEvent::ProfileSwitchedCleanup);
                     let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
                     ui.emit(UiEvent::NavigationChanged(transition.after));
@@ -292,6 +294,9 @@ impl ProfileController {
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
                 integrations::delete_profile_credentials(profile_id.as_str())
+                    .await
+                    .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
+                core_env::queue_profile_credential_delete(profile_id.as_str())
                     .await
                     .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
                 profiles::delete_profile(&profile_id).await?;
@@ -882,6 +887,7 @@ pub struct StreamActionController {
     discover: DiscoverController,
     clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
     play_generation: Arc<std::sync::atomic::AtomicU64>,
+    play_commit_lock: Arc<Mutex<()>>,
 }
 
 impl StreamActionController {
@@ -919,33 +925,49 @@ impl StreamActionController {
             return;
         };
 
-        if switching_in_player && let Some(bridge) = self.native_playback_bridge.as_ref() {
-            bridge.prepare_stream_switch();
-        }
+        let (request_gen, expected_nav_revision, expected_meta_id) = {
+            let _commit_guard = self
+                .play_commit_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if switching_in_player && let Some(bridge) = self.native_playback_bridge.as_ref() {
+                bridge.prepare_stream_switch();
+            }
 
-        let request_gen = self
-            .play_generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        let expected_nav_revision = self.navigation.snapshot().revision;
-        let expected_meta_id = self.runtime.model().ok().and_then(|model| {
-            model
-                .meta_details
-                .selected
-                .as_ref()
-                .map(|sel| sel.meta_path.id.clone())
-        });
+            let request_gen = self
+                .play_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            let expected_nav_revision = self.navigation.snapshot().revision;
+            let expected_meta_id = self.runtime.model().ok().and_then(|model| {
+                model
+                    .meta_details
+                    .selected
+                    .as_ref()
+                    .map(|sel| sel.meta_path.id.clone())
+            });
+            (request_gen, expected_nav_revision, expected_meta_id)
+        };
 
         let ui = self.ui.clone();
         let runtime = Arc::clone(&self.runtime);
         let navigation = self.navigation.clone();
         let play_generation = Arc::clone(&self.play_generation);
+        let play_commit_lock = Arc::clone(&self.play_commit_lock);
+        let playback_bridge = self.native_playback_bridge.clone();
         tokio::spawn(async move {
             let selected = integrations::resolve_explicit_selection(selected).await;
 
-            if play_generation.load(std::sync::atomic::Ordering::SeqCst) != request_gen
-                || navigation.snapshot().revision != expected_nav_revision
-            {
+            let _commit_guard = play_commit_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if play_generation.load(std::sync::atomic::Ordering::SeqCst) != request_gen {
+                return;
+            }
+            if navigation.snapshot().revision != expected_nav_revision {
+                if switching_in_player && let Some(bridge) = playback_bridge.as_ref() {
+                    bridge.clear_pending_stream_switch();
+                }
                 return;
             }
 
@@ -1021,6 +1043,9 @@ impl StreamActionController {
                     Some((title, is_series, video_id, poster))
                 })
             else {
+                if switching_in_player && let Some(bridge) = playback_bridge.as_ref() {
+                    bridge.clear_pending_stream_switch();
+                }
                 return;
             };
 
@@ -1716,11 +1741,13 @@ impl AppSession {
             ui.clone(),
             Arc::clone(&ui_state),
         );
+        let switch_lock = Arc::new(tokio::sync::Mutex::new(()));
         let addons = AddonsController::new(
             Arc::clone(&runtime),
             navigation.clone(),
             ui.clone(),
             Arc::clone(&ui_state),
+            Arc::clone(&switch_lock),
         );
         let community_addons = CommunityAddonsController::new();
         let details = DetailsController::new(Arc::clone(&runtime), navigation.clone(), ui.clone());
@@ -1744,16 +1771,18 @@ impl AppSession {
             playback_selections: Arc::clone(&playback_selections),
             navigation: navigation.clone(),
             download_manager: Arc::clone(&download_manager),
+            community_addons: community_addons.clone(),
             ui: ui.clone(),
             ui_state: Arc::clone(&ui_state),
             limiter: Arc::new(profiles::PinAttemptLimiter::default()),
             pending_confirmation: Arc::new(Mutex::new(None)),
-            switch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            switch_lock,
         };
         let integrations_controller = IntegrationController { ui: ui.clone() };
         {
             let startup_ui = ui.clone();
             tokio::spawn(async move {
+                core_env::flush_pending_credential_deletes().await;
                 if let Ok(profile) = profiles::active_profile_id().await {
                     refresh_integration_projection(&startup_ui, &profile, None).await;
                 }
@@ -1775,6 +1804,7 @@ impl AppSession {
             discover: discover.clone(),
             clipboard: Arc::new(Mutex::new(arboard::Clipboard::new().ok())),
             play_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            play_commit_lock: Arc::new(Mutex::new(())),
         };
         let window_controller = WindowController {
             runtime: Arc::clone(&runtime),

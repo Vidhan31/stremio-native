@@ -486,6 +486,12 @@ pub fn start_event_loop(
                         addons_sync_needed.then(|| model.remote_addons.clone());
                     let addon_details_cloned =
                         addon_details_sync_needed.then(|| model.addon_details.clone());
+                    let details_revisions = details_sync_needed.then(|| {
+                        (
+                            models::details::current_filter_revision(),
+                            navigation.snapshot().revision,
+                        )
+                    });
                     let meta_details_cloned =
                         details_sync_needed.then(|| model.meta_details.clone());
                     let settings_cloned = settings_sync_needed.then(|| {
@@ -826,9 +832,17 @@ pub fn start_event_loop(
 
                     if details_sync_needed
                         && details_patch_allowed
-                        && let Some(det) = &meta_details_cloned
+                        && let (Some(det), Some((filter_revision, route_revision))) =
+                            (&meta_details_cloned, details_revisions)
                     {
-                        models::details::sync(det, details_is_in_library, &navigation, &ui);
+                        models::details::sync(
+                            det,
+                            details_is_in_library,
+                            &navigation,
+                            &ui,
+                            filter_revision,
+                            route_revision,
+                        );
                     }
 
                     if settings_sync_needed
