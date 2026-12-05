@@ -13,9 +13,11 @@
   - `server/`: HTTP server, Axum routes, local addon indexing, and casting.
   - `enginefs/`: Torrent streaming engine, libtorrent alerts, piece caching, and transcoding.
   - `bindings/`: Native C++ FFI bridges (`libtorrent-sys`, `async-rar`, `async-sevenz`).
-- The desktop client separates business logic from the Slint UI across two crates:
-  - `client-core/`: Application state, session lifecycle, models, playback orchestration, storage, and UI event definitions. Put all non-UI state and business logic here. Keep `client-core/` free of `slint`, `slint-build`, `winit`, Qt, and all other UI toolkit dependencies.
-  - `app/`: Thin Slint presentation shell, UI callback bindings, and OS window adapters. Keep only toolkit presentation and platform window code in `app/`.
+- The desktop client separates business logic from the UI across:
+  - `client-core/`: Application state, session lifecycle, models, playback orchestration, storage, and UI event definitions. Put all non-UI state and business logic here; keep it free of UI toolkit and FFI glue.
+  - `qt-bridge/`: Rust `cxx` FFI bridge (`staticlib` + `lib`) connecting `client-core/` and `qt/`.
+  - `qt/`: Qt 6.12 QML + C++ frontend (`CMake` is build authority; Corrosion drives Cargo for `qt-bridge`). Use `QtQuick.Templates` for controls so QML maintains 100% AOT compilation (`STRICT_AOT=1`) with `STREMIO_QT_WERROR=ON`.
+  - `app/`: Legacy Slint UI (leave untouched).
 
 # Upstream reference
 
@@ -25,4 +27,4 @@
 
 # Build environment
 
-- Never run cargo directly on the host. Execute all builds, checks, and runs inside Distrobox; follow the `stremio-build` skill.
+- Execute all `cargo`, `cmake`, `ctest`, and Qt builds, checks, and runs inside the `stremio-dev` Distrobox container; follow the `stremio-build` skill.

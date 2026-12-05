@@ -26,6 +26,8 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "C
         $<$<COMPILE_LANGUAGE:CXX>:-Wnon-virtual-dtor>
         $<$<COMPILE_LANGUAGE:CXX>:-Woverloaded-virtual>
         -Wformat=2
+        -Wimplicit-fallthrough
+        -Wnull-dereference
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O2>
         $<$<CONFIG:RelWithDebInfo>:-g>
@@ -104,10 +106,35 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "C
     endif()
 
     target_compile_definitions(stremio_compiler_flags INTERFACE
+        QT_DISABLE_DEPRECATED_UP_TO=0x060C00
+        QT_NO_CAST_FROM_ASCII
+        QT_NO_CAST_TO_ASCII
+        QT_NO_NARROWING_CONVERSIONS_IN_CONNECT
         $<$<CONFIG:Release>:QT_NO_DEBUG_OUTPUT>
         $<$<CONFIG:Release>:QT_NO_INFO_OUTPUT>
         $<$<CONFIG:Release,RelWithDebInfo>:QT_USE_QSTRINGBUILDER>
     )
+
+    option(ENABLE_FAST_LINKER "Use mold or lld linker when available" ON)
+    if(ENABLE_FAST_LINKER AND UNIX AND NOT APPLE)
+        find_program(STREMIO_MOLD_BIN mold)
+        if(STREMIO_MOLD_BIN)
+            check_linker_flag(CXX "-fuse-ld=mold" STREMIO_HAS_LD_MOLD)
+        endif()
+        if(STREMIO_HAS_LD_MOLD)
+            target_link_options(stremio_compiler_flags INTERFACE -fuse-ld=mold)
+            message(STATUS "Using fast linker: mold (${STREMIO_MOLD_BIN})")
+        else()
+            find_program(STREMIO_LLD_BIN ld.lld)
+            if(STREMIO_LLD_BIN)
+                check_linker_flag(CXX "-fuse-ld=lld" STREMIO_HAS_LD_LLD)
+            endif()
+            if(STREMIO_HAS_LD_LLD)
+                target_link_options(stremio_compiler_flags INTERFACE -fuse-ld=lld)
+                message(STATUS "Using fast linker: lld (${STREMIO_LLD_BIN})")
+            endif()
+        endif()
+    endif()
 endif()
 
 find_program(CCACHE_PROGRAM ccache)

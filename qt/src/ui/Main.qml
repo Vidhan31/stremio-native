@@ -1,10 +1,10 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Controls as Controls
+import QtQuick.Templates as T
 import QtQuick.Layouts
 import Stremio
 
-Controls.ApplicationWindow {
+T.ApplicationWindow {
     id: root
 
     width: 680
@@ -20,7 +20,7 @@ Controls.ApplicationWindow {
         anchors.margins: 28
         spacing: 18
 
-        Controls.Label {
+        Text {
             text: qsTr("Stremio Native — Qt 6.12 + Rust CXX")
             color: "#f4f5f8"
             font.pixelSize: 22
@@ -42,7 +42,7 @@ Controls.ApplicationWindow {
                 anchors.margins: 14
                 spacing: 8
 
-                Controls.Label {
+                Text {
                     text: BridgeClient.greeting
                     color: "#9d86ff"
                     font.pixelSize: 15
@@ -50,14 +50,14 @@ Controls.ApplicationWindow {
                     Layout.fillWidth: true
                 }
 
-                Controls.Label {
+                Text {
                     text: qsTr("Bridge Version: %1").arg(BridgeClient.bridgeVersion)
                     color: "#c8cbd6"
                     font.pixelSize: 13
                     Layout.fillWidth: true
                 }
 
-                Controls.Label {
+                Text {
                     text: qsTr("Rust Target: %1").arg(BridgeClient.rustTarget)
                     color: "#c8cbd6"
                     font.pixelSize: 13
@@ -70,18 +70,58 @@ Controls.ApplicationWindow {
             Layout.fillWidth: true
             spacing: 10
 
-            Controls.TextField {
+            T.TextField {
                 id: messageInput
                 Layout.fillWidth: true
-                placeholderText: qsTr("Type a message to send to Rust...")
+                implicitHeight: 40
+                leftPadding: 12
+                rightPadding: 12
+                verticalAlignment: TextInput.AlignVCenter
                 text: qsTr("hello from QML")
                 color: "#f4f5f8"
+                selectionColor: "#7b5bf5"
+                selectedTextColor: "#ffffff"
+                font.pixelSize: 14
                 onAccepted: BridgeClient.ping(messageInput.text)
+
+                background: Rectangle {
+                    radius: 8
+                    color: "#181a24"
+                    border.color: messageInput.activeFocus ? "#7b5bf5" : "#2b2f42"
+                    border.width: 1
+                }
+
+                Text {
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    text: qsTr("Type a message to send to Rust...")
+                    color: "#71768c"
+                    font.pixelSize: 14
+                    verticalAlignment: Text.AlignVCenter
+                    visible: messageInput.text.length === 0
+                }
             }
 
-            Controls.Button {
-                text: qsTr("Ping Rust")
+            T.Button {
+                id: pingButton
+                implicitWidth: 112
+                implicitHeight: 40
                 onClicked: BridgeClient.ping(messageInput.text)
+
+                background: Rectangle {
+                    radius: 8
+                    color: pingButton.down ? "#6444df" : (pingButton.hovered ? "#8c70ff" : "#7b5bf5")
+                }
+
+                contentItem: Text {
+                    text: qsTr("Ping Rust")
+                    color: "#ffffff"
+                    font.pixelSize: 14
+                    font.weight: Font.Medium
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
             }
         }
 
@@ -93,7 +133,7 @@ Controls.ApplicationWindow {
             border.color: "#2b2f42"
             border.width: 1
 
-            Controls.Label {
+            Text {
                 anchors.fill: parent
                 anchors.margins: 14
                 text: BridgeClient.lastPong

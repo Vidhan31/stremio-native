@@ -28,7 +28,7 @@ endif()
 
 project(StremioQt VERSION 1.0.6 LANGUAGES C CXX)
 
-option(STREMIO_QT_WERROR "Treat compiler warnings as errors for first-party C++ targets" OFF)
+option(STREMIO_QT_WERROR "Treat compiler warnings as errors for first-party C++ targets" ON)
 option(ENABLE_CLANG_TIDY "Enable clang-tidy static analysis on first-party targets" OFF)
 option(ENABLE_LTO "Enable Link-Time Optimization (LTO) for release executables" OFF)
 
@@ -192,6 +192,12 @@ elseif(TARGET format-cpp)
 elseif(TARGET format-qml)
     add_custom_target(format DEPENDS format-qml)
 endif()
+
+add_custom_target(check-aot
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-aot-stats.sh" "${CMAKE_BINARY_DIR}"
+    DEPENDS all_aotstats
+    COMMENT "Validating QML AOT compilation statistics"
+)
 
 include(CTest)
 enable_testing()

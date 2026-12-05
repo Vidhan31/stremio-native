@@ -86,6 +86,22 @@ qt-test preset="test-debug":
 qt-lint build_dir="qt/build":
     @just _in-env "cmake --build {{build_dir}} --target all_qmllint"
 
+# Check QML AOT compilation statistics (set STRICT_AOT=1 to fail on interpreted bindings)
+qt-aot build_dir="qt/build":
+    @just _in-env "cmake --build {{build_dir}} --target check-aot"
+
+# Format Qt C++ and QML source files
+qt-fmt build_dir="qt/build":
+    @just _in-env "cmake --build {{build_dir}} --target format"
+
+# Check Qt C++ formatting without modifying files
+qt-fmt-check build_dir="qt/build":
+    @just _in-env "cmake --build {{build_dir}} --target format-check-cpp"
+
+# Run full Qt QML validation (build, test, qmllint, strict AOT check, C++ format check)
+qt-ci: qt-build qt-test qt-lint
+    @just _in-env "STRICT_AOT=1 cmake --build qt/build --target check-aot && cmake --build qt/build --target format-check-cpp"
+
 # Run the Qt QML smoke-test application
 qt-run build_dir="qt/build":
     @just _in-env "./{{build_dir}}/stremio-qt"
