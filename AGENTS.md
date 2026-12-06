@@ -13,3 +13,4 @@
   - `qt/`: Qt 6.12 QML and C++ frontend. CMake is the build authority, and Corrosion drives Cargo for `qt-bridge`. Use `QtQuick.Templates` for controls so QML keeps 100% AOT compilation under `STRICT_AOT=1` and `STREMIO_QT_WERROR=ON`.
   - `app/`: Legacy Slint UI. Leave it untouched.
 - Follow the `stremio-build` skill for all builds, checks, and tests.
+- Prefer `QtQuick.Templates` over `QtQuick.Controls`.
