@@ -161,8 +161,7 @@ impl NavigationSnapshot {
         media_id: &str,
         presentation: DetailsPresentation,
     ) -> bool {
-        self.revision == route_revision
-            || self.details_presentation(media_id) == Some(presentation)
+        self.revision == route_revision || self.details_presentation(media_id) == Some(presentation)
     }
 }
 

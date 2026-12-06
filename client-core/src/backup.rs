@@ -627,7 +627,9 @@ mod tests {
                     ],
                     vec![
                         serde_json::json!(core_env::PENDING_CREDENTIAL_DELETES_KEY),
-                        serde_json::json!(r#"[{"profile_id":"ghost","references":["stremio-auth/owner"]}]"#),
+                        serde_json::json!(
+                            r#"[{"profile_id":"ghost","references":["stremio-auth/owner"]}]"#
+                        ),
                     ],
                 ],
             )]),
@@ -648,7 +650,10 @@ mod tests {
                 row.get::<String>(1).expect("value"),
             ));
         }
-        assert_eq!(entries, vec![("active_profile_id".to_owned(), "owner".to_owned())]);
+        assert_eq!(
+            entries,
+            vec![("active_profile_id".to_owned(), "owner".to_owned())]
+        );
     }
 
     #[tokio::test]

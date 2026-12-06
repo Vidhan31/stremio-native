@@ -3,10 +3,7 @@
 //! This crate provides safe, async Rust bindings for extracting RAR archives
 //! using the UnRAR C++ library.
 
-#![allow(
-    unreachable_pub,
-    clippy::unwrap_used
-)]
+#![allow(unreachable_pub, clippy::unwrap_used)]
 //!
 //! # Example
 //!

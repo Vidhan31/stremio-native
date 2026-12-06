@@ -1,6 +1,10 @@
 //! FFI bindings for UnRAR library using autocxx
 
-#![allow(clippy::module_inception, clippy::upper_case_acronyms, clippy::undocumented_unsafe_blocks)]
+#![allow(
+    clippy::module_inception,
+    clippy::upper_case_acronyms,
+    clippy::undocumented_unsafe_blocks
+)]
 #![allow(dead_code)]
 #![allow(unsafe_op_in_unsafe_fn)]
 #![allow(unused_imports)]

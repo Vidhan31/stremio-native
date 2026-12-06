@@ -86,11 +86,12 @@ async fn persist_addon_reorder(task: AddonReorderPersistTask) {
     }
 
     let Some(auth_key) = profile.auth_key().cloned() else {
-        let stored_profile = core_env::get_profile_storage::<stremio_core::types::profile::Profile>(
-            &profile_id,
-            PROFILE_STORAGE_KEY,
-        )
-        .await;
+        let stored_profile =
+            core_env::get_profile_storage::<stremio_core::types::profile::Profile>(
+                &profile_id,
+                PROFILE_STORAGE_KEY,
+            )
+            .await;
         let mut stored_profile = match stored_profile {
             Ok(Some(stored_profile)) => stored_profile,
             Ok(None) => profile,

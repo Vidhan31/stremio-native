@@ -28,12 +28,8 @@ pub fn request(ui: UiHandle, external_id: String) {
         *current = external_id.clone();
         changed
     };
-    if id_changed
-        && let Some(last) = LAST_REQUEST.get()
-    {
-        *last
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    if id_changed && let Some(last) = LAST_REQUEST.get() {
+        *last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     tokio::spawn(async move {

@@ -1,12 +1,9 @@
-#![allow(
-    unreachable_pub,
-    clippy::unwrap_used
-)]
+#![allow(unreachable_pub, clippy::unwrap_used)]
 
 mod ffi;
 
 use crate::ffi::{ReaderRequest, ReaderResponse, RustReaderContext};
-use std::ffi::{c_void, CStr};
+use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::sync::mpsc;
@@ -288,13 +285,7 @@ impl SevenZ {
             let callback_ctx = (&raw mut context).cast::<autocxx::c_void>();
 
             // SAFETY: archive is valid and callback_ctx points to stack-allocated RustWriterContext during call.
-            let res = unsafe {
-                ffi::ExtractEntry(
-                    archive,
-                    autocxx::c_uint(index),
-                    callback_ctx,
-                )
-            };
+            let res = unsafe { ffi::ExtractEntry(archive, autocxx::c_uint(index), callback_ctx) };
 
             if res == autocxx::c_int(0) {
                 Ok(())

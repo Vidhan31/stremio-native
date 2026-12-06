@@ -557,8 +557,7 @@ impl CommunityAddonsController {
                             LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1,
                         )
                     };
-                    let filters =
-                        filters_from_inputs(&media_type, &sort, &category, &query, true);
+                    let filters = filters_from_inputs(&media_type, &sort, &category, &query, true);
                     fetch_and_project(ui, filters, false, revision).await;
                 }
                 Err(error) => {
