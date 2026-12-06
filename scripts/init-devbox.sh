@@ -22,6 +22,30 @@ fi
 # Build pinned libplacebo + libmpv into /opt/stremio-mpv if missing or outdated
 bash "${SCRIPT_DIR}/build-mpv-linux.sh" --prefix /opt/stremio-mpv
 
+# Configure vcpkg and pinned libmpv environment in /etc/profile.d/stremio-dev.sh
+if [[ ! -f /etc/profile.d/stremio-dev.sh ]]; then
+    sudo sh -c 'cat << "EOF" > /etc/profile.d/stremio-dev.sh
+export VCPKG_ROOT=/opt/vcpkg
+export VCPKG_INSTALLED_DIR=/opt/vcpkg/installed
+export VCPKGRS_TRIPLET=x64-linux-release
+export STREMIO_MPV_DIR=/opt/stremio-mpv
+export PKG_CONFIG_PATH=/opt/stremio-mpv/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
+export PATH=$PATH:/opt/vcpkg
+EOF'
+fi
+
+# Ensure parent Cargo config exists to link sibling checkouts
+PROJECTS_DIR="$(cd "${PROJECT_DIR}/.." && pwd)"
+PARENT_CARGO_CONFIG="${PROJECTS_DIR}/.cargo/config.toml"
+
+if [[ ! -f "$PARENT_CARGO_CONFIG" ]]; then
+    mkdir -p "${PROJECTS_DIR}/.cargo"
+    cat << 'EOF' > "$PARENT_CARGO_CONFIG"
+[patch."https://github.com/Vidhan31/stremio-core.git"]
+stremio-core = { path = "stremio-core" }
+EOF
+fi
+
 # Install Qt 6.12.1 into /opt/qt via pinned uv + aqtinstall if missing or incomplete
 QT_VERSION="6.12.1"
 QT_PREFIX="/opt/qt"
@@ -55,61 +79,62 @@ install_pinned_uv() {
     export PATH="${HOME}/.local/bin:${PATH}"
 }
 
-if [[ ! -f "$QT_COMPLETE_MARKER" ]] || ! qt_sdk_present "$QT_SDK_DIR"; then
-    printf 'Installing Qt %s into %s...\n' "$QT_VERSION" "$QT_PREFIX"
+install_qt_sdk() {
     sudo mkdir -p "$QT_PREFIX"
     sudo chown "$(id -u):$(id -g)" "$QT_PREFIX"
     chmod 0755 "$QT_PREFIX"
 
-    if [[ -e "${QT_PREFIX}/${QT_VERSION}" ]]; then
-        printf 'Removing incomplete Qt %s installation...\n' "$QT_VERSION"
-        rm -rf "${QT_PREFIX}/${QT_VERSION}"
+    exec 9>"${QT_PREFIX}/.install.lock"
+    flock 9
+
+    if [[ -f "$QT_COMPLETE_MARKER" ]] && qt_sdk_present "$QT_SDK_DIR"; then
+        return 0
     fi
+
+    printf 'Installing Qt %s into %s...\n' "$QT_VERSION" "$QT_PREFIX"
 
     if ! command -v uvx >/dev/null 2>&1; then
         install_pinned_uv
     fi
 
-    QT_STAGING_DIR="$(mktemp -d "${QT_PREFIX}/.staging.XXXXXX")"
-    if ! uvx --from "aqtinstall==${AQTINSTALL_VERSION}" aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 -O "$QT_STAGING_DIR" -m qtshadertools qtimageformats qttasktree; then
-        rm -rf "$QT_STAGING_DIR"
-        exit 1
+    local staging_dir backup_dir=""
+    staging_dir="$(mktemp -d "${QT_PREFIX}/.staging.XXXXXX")"
+    trap 'rm -rf "$staging_dir"' RETURN
+
+    if ! uvx --from "aqtinstall==${AQTINSTALL_VERSION}" aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 -O "$staging_dir" -m qtshadertools qtimageformats qttasktree; then
+        return 1
     fi
 
-    STAGED_SDK_DIR="${QT_STAGING_DIR}/${QT_VERSION}/gcc_64"
-    if ! qt_sdk_present "$STAGED_SDK_DIR"; then
-        printf 'Error: Staged Qt %s SDK at %s is incomplete.\n' "$QT_VERSION" "$STAGED_SDK_DIR" >&2
-        rm -rf "$QT_STAGING_DIR"
-        exit 1
+    local staged_sdk_dir="${staging_dir}/${QT_VERSION}/gcc_64"
+    if ! qt_sdk_present "$staged_sdk_dir"; then
+        printf 'Error: Staged Qt %s SDK at %s is incomplete.\n' "$QT_VERSION" "$staged_sdk_dir" >&2
+        return 1
     fi
 
-    : > "${STAGED_SDK_DIR}/.stremio-complete"
-    chmod -R u+rwX,go+rX,go-w "${QT_STAGING_DIR}/${QT_VERSION}"
-    mv "${QT_STAGING_DIR}/${QT_VERSION}" "${QT_PREFIX}/${QT_VERSION}"
-    rmdir "$QT_STAGING_DIR"
-fi
+    : > "${staged_sdk_dir}/.stremio-complete"
+    chmod -R u+rwX,go+rX,go-w "${staging_dir}/${QT_VERSION}"
 
-# Configure vcpkg, Qt 6.12, and pinned libmpv environment in /etc/profile.d/stremio-dev.sh
-if [[ ! -f /etc/profile.d/stremio-dev.sh ]] || ! grep -q 'QT_DIR' /etc/profile.d/stremio-dev.sh; then
-    sudo sh -c 'cat << "EOF" > /etc/profile.d/stremio-dev.sh
-export VCPKG_ROOT=/opt/vcpkg
-export VCPKG_INSTALLED_DIR=/opt/vcpkg/installed
-export VCPKGRS_TRIPLET=x64-linux-release
-export STREMIO_MPV_DIR=/opt/stremio-mpv
-export PKG_CONFIG_PATH=/opt/stremio-mpv/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
-export QT_DIR=/opt/qt/6.12.1/gcc_64
-export PATH=$PATH:/opt/vcpkg
-EOF'
-fi
+    if [[ -e "${QT_PREFIX}/${QT_VERSION}" ]]; then
+        backup_dir="${QT_PREFIX}/.${QT_VERSION}.old.$$"
+        mv "${QT_PREFIX}/${QT_VERSION}" "$backup_dir"
+    fi
 
-# Ensure parent Cargo config exists to link sibling checkouts
-PROJECTS_DIR="$(cd "${PROJECT_DIR}/.." && pwd)"
-PARENT_CARGO_CONFIG="${PROJECTS_DIR}/.cargo/config.toml"
+    if ! mv "${staging_dir}/${QT_VERSION}" "${QT_PREFIX}/${QT_VERSION}"; then
+        if [[ -n "$backup_dir" ]] && [[ -e "$backup_dir" ]]; then
+            mv "$backup_dir" "${QT_PREFIX}/${QT_VERSION}"
+        fi
+        return 1
+    fi
 
-if [[ ! -f "$PARENT_CARGO_CONFIG" ]]; then
-    mkdir -p "${PROJECTS_DIR}/.cargo"
-    cat << 'EOF' > "$PARENT_CARGO_CONFIG"
-[patch."https://github.com/Vidhan31/stremio-core.git"]
-stremio-core = { path = "stremio-core" }
-EOF
+    if [[ -n "$backup_dir" ]] && [[ -e "$backup_dir" ]]; then
+        rm -rf "$backup_dir"
+    fi
+}
+
+if (install_qt_sdk); then
+    if ! grep -q '^export QT_DIR=' /etc/profile.d/stremio-dev.sh; then
+        sudo sh -c 'printf "export QT_DIR=/opt/qt/6.12.1/gcc_64\n" >> /etc/profile.d/stremio-dev.sh'
+    fi
+else
+    printf 'Warning: Qt %s installation failed; vcpkg, libmpv, and Cargo setup succeeded, but Qt builds will be unavailable.\n' "$QT_VERSION" >&2
 fi
