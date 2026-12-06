@@ -23,7 +23,9 @@ fi
 bash "${SCRIPT_DIR}/build-mpv-linux.sh" --prefix /opt/stremio-mpv
 
 # Configure vcpkg and pinned libmpv environment in /etc/profile.d/stremio-dev.sh
-if [[ ! -f /etc/profile.d/stremio-dev.sh ]]; then
+if [[ ! -f /etc/profile.d/stremio-dev.sh ]] \
+    || ! grep -q 'STREMIO_MPV_DIR' /etc/profile.d/stremio-dev.sh \
+    || ! grep -q '/opt/stremio-mpv/lib/pkgconfig' /etc/profile.d/stremio-dev.sh; then
     sudo sh -c 'cat << "EOF" > /etc/profile.d/stremio-dev.sh
 export VCPKG_ROOT=/opt/vcpkg
 export VCPKG_INSTALLED_DIR=/opt/vcpkg/installed
@@ -65,27 +67,27 @@ qt_sdk_present() {
 
 install_pinned_uv() {
     local tmp_dir
-    tmp_dir="$(mktemp -d)"
+    tmp_dir="$(mktemp -d)" || return 1
     (
         trap 'rm -rf "$tmp_dir"' EXIT
         local tarball="${tmp_dir}/uv-x86_64-unknown-linux-gnu.tar.gz"
-        curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" -o "$tarball"
-        printf '%s  %s\n' "$UV_SHA256" "$tarball" | sha256sum -c - >/dev/null
-        tar -xzf "$tarball" -C "$tmp_dir"
-        mkdir -p "${HOME}/.local/bin"
-        install -m 0755 "${tmp_dir}/uv-x86_64-unknown-linux-gnu/uv" "${HOME}/.local/bin/uv"
-        install -m 0755 "${tmp_dir}/uv-x86_64-unknown-linux-gnu/uvx" "${HOME}/.local/bin/uvx"
-    )
+        curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz" -o "$tarball" || exit 1
+        printf '%s  %s\n' "$UV_SHA256" "$tarball" | sha256sum -c - >/dev/null || exit 1
+        tar -xzf "$tarball" -C "$tmp_dir" || exit 1
+        mkdir -p "${HOME}/.local/bin" || exit 1
+        install -m 0755 "${tmp_dir}/uv-x86_64-unknown-linux-gnu/uv" "${HOME}/.local/bin/uv" || exit 1
+        install -m 0755 "${tmp_dir}/uv-x86_64-unknown-linux-gnu/uvx" "${HOME}/.local/bin/uvx" || exit 1
+    ) || return 1
     export PATH="${HOME}/.local/bin:${PATH}"
 }
 
 install_qt_sdk() {
-    sudo mkdir -p "$QT_PREFIX"
-    sudo chown "$(id -u):$(id -g)" "$QT_PREFIX"
-    chmod 0755 "$QT_PREFIX"
+    sudo mkdir -p "$QT_PREFIX" || return 1
+    sudo chown "$(id -u):$(id -g)" "$QT_PREFIX" || return 1
+    chmod 0755 "$QT_PREFIX" || return 1
 
-    exec 9>"${QT_PREFIX}/.install.lock"
-    flock 9
+    exec 9>"${QT_PREFIX}/.install.lock" || return 1
+    flock 9 || return 1
 
     if [[ -f "$QT_COMPLETE_MARKER" ]] && qt_sdk_present "$QT_SDK_DIR"; then
         return 0
@@ -94,11 +96,11 @@ install_qt_sdk() {
     printf 'Installing Qt %s into %s...\n' "$QT_VERSION" "$QT_PREFIX"
 
     if ! command -v uvx >/dev/null 2>&1; then
-        install_pinned_uv
+        install_pinned_uv || return 1
     fi
 
     local staging_dir backup_dir=""
-    staging_dir="$(mktemp -d "${QT_PREFIX}/.staging.XXXXXX")"
+    staging_dir="$(mktemp -d "${QT_PREFIX}/.staging.XXXXXX")" || return 1
     trap 'rm -rf "$staging_dir"' RETURN
 
     if ! uvx --from "aqtinstall==${AQTINSTALL_VERSION}" aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 -O "$staging_dir" -m qtshadertools qtimageformats qttasktree; then
@@ -111,12 +113,12 @@ install_qt_sdk() {
         return 1
     fi
 
-    : > "${staged_sdk_dir}/.stremio-complete"
-    chmod -R u+rwX,go+rX,go-w "${staging_dir}/${QT_VERSION}"
+    : > "${staged_sdk_dir}/.stremio-complete" || return 1
+    chmod -R u+rwX,go+rX,go-w "${staging_dir}/${QT_VERSION}" || return 1
 
     if [[ -e "${QT_PREFIX}/${QT_VERSION}" ]]; then
         backup_dir="${QT_PREFIX}/.${QT_VERSION}.old.$$"
-        mv "${QT_PREFIX}/${QT_VERSION}" "$backup_dir"
+        mv "${QT_PREFIX}/${QT_VERSION}" "$backup_dir" || return 1
     fi
 
     if ! mv "${staging_dir}/${QT_VERSION}" "${QT_PREFIX}/${QT_VERSION}"; then
