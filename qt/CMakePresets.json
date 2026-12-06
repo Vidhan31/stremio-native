@@ -1,0 +1,182 @@
+{
+    "$schema": "https://cmake.org/cmake/help/latest/_downloads/schema.json",
+    "version": 8,
+    "configurePresets": [
+        {
+            "name": "linux-qt6-debug",
+            "displayName": "Linux Qt 6.12 Debug",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_PREFIX_PATH": "$env{QT_DIR};$env{CMAKE_PREFIX_PATH}"
+            },
+            "environment": {
+                "QT_QPA_PLATFORM": "wayland"
+            }
+        },
+        {
+            "name": "linux-qt6-release",
+            "displayName": "Linux Qt 6.12 Release",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build-release",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_PREFIX_PATH": "$env{QT_DIR};$env{CMAKE_PREFIX_PATH}"
+            },
+            "environment": {
+                "QT_QPA_PLATFORM": "wayland"
+            }
+        },
+        {
+            "name": "linux-qt6-relwithdebinfo",
+            "displayName": "Linux Qt 6.12 RelWithDebInfo",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build-relwithdebinfo",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_PREFIX_PATH": "$env{QT_DIR};$env{CMAKE_PREFIX_PATH}"
+            },
+            "environment": {
+                "QT_QPA_PLATFORM": "wayland"
+            }
+        },
+        {
+            "name": "ci-sanitizer",
+            "displayName": "Linux Sanitizer (ASan + UBSan)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build-sanitizer",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Linux"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_PREFIX_PATH": "$env{QT_DIR};$env{CMAKE_PREFIX_PATH}",
+                "ENABLE_ASAN_UBSAN": "ON"
+            },
+            "environment": {
+                "QT_QPA_PLATFORM": "offscreen",
+                "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1",
+                "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"
+            }
+        },
+        {
+            "name": "windows-msvc-debug",
+            "displayName": "Windows MSVC Qt 6.12 Debug",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build-win-debug",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_PREFIX_PATH": "$env{QT_DIR};$env{CMAKE_PREFIX_PATH}"
+            }
+        },
+        {
+            "name": "windows-msvc-release",
+            "displayName": "Windows MSVC Qt 6.12 Release",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build-win-release",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_PREFIX_PATH": "$env{QT_DIR};$env{CMAKE_PREFIX_PATH}"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "build-debug",
+            "configurePreset": "linux-qt6-debug"
+        },
+        {
+            "name": "build-release",
+            "configurePreset": "linux-qt6-release"
+        },
+        {
+            "name": "build-relwithdebinfo",
+            "configurePreset": "linux-qt6-relwithdebinfo"
+        },
+        {
+            "name": "build-ci-sanitizer",
+            "configurePreset": "ci-sanitizer"
+        },
+        {
+            "name": "build-win-debug",
+            "configurePreset": "windows-msvc-debug"
+        },
+        {
+            "name": "build-win-release",
+            "configurePreset": "windows-msvc-release"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "test-debug",
+            "displayName": "Test (Debug)",
+            "configurePreset": "linux-qt6-debug",
+            "output": {
+                "outputOnFailure": true
+            },
+            "environment": {
+                "QT_QPA_PLATFORM": "offscreen"
+            }
+        },
+        {
+            "name": "test-release",
+            "displayName": "Test (Release)",
+            "configurePreset": "linux-qt6-release",
+            "output": {
+                "outputOnFailure": true
+            },
+            "environment": {
+                "QT_QPA_PLATFORM": "offscreen"
+            }
+        },
+        {
+            "name": "test-ci-sanitizer",
+            "displayName": "Test (ASan+UBSan)",
+            "configurePreset": "ci-sanitizer",
+            "output": {
+                "outputOnFailure": true
+            },
+            "environment": {
+                "QT_QPA_PLATFORM": "offscreen",
+                "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1",
+                "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"
+            }
+        },
+        {
+            "name": "test-win-debug",
+            "displayName": "Test (Windows Debug)",
+            "configurePreset": "windows-msvc-debug",
+            "output": {
+                "outputOnFailure": true
+            }
+        }
+    ]
+}

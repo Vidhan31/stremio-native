@@ -1,0 +1,17 @@
+[package]
+name = "qt-bridge"
+version = "1.0.6"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["staticlib", "lib"]
+
+[dependencies]
+client-core = { path = "../client-core" }
+cxx.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+
+[lints]
+workspace = true

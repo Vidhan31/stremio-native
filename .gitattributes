@@ -1,0 +1,34 @@
+# Normalize text files to LF (matching .editorconfig and pre-commit)
+* text=auto eol=lf
+
+*.rs text diff=rust
+*.toml text
+*.lock text
+*.md text diff=markdown
+*.yml text
+*.yaml text
+*.json text
+*.sh text eol=lf
+*.ps1 text eol=lf
+*.xml text
+*.slint text
+*.ftl text
+Justfile text
+
+# Binary assets and packages
+*.png binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.so binary
+*.dll binary
+*.exe binary
+
+# Keep third-party patched crates available for reproducible builds without
+# counting their source toward this repository's GitHub language statistics.
+vendor/** linguist-vendored
+docs/mpv-docs/** linguist-vendored
+docs/mpv-src/** linguist-vendored
+docs/slint-src/** linguist-vendored
+docs/thumbfast/** linguist-vendored
+flatpak/flatpak-builder-tools/** linguist-vendored

@@ -1,0 +1,204 @@
+[workspace]
+resolver = "2"
+members = [
+    "app",
+    "client-core",
+    "qt-bridge",
+    "credential-store",
+    "debrid",
+    "media-integrations",
+    "core-env",
+    "playback-mpv",
+    "server-connector",
+    "stream-ranking",
+    "enginefs",
+    "server",
+    "bindings/async-rar",
+    "bindings/libtorrent-sys",
+    "bindings/async-sevenz",
+]
+exclude = ["vendor/i-slint-renderer-skia"]
+
+[workspace.package]
+rust-version = "1.95"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0.104"
+argon2 = "0.6.0"
+async-trait = "0.1.92"
+axum = "0.8.9"
+base64 = "0.23.1"
+blake3 = "1.8.7"
+bytes = "1.12.2"
+chardetng = "1.0.0"
+chrono = "0.4.45"
+chacha20poly1305 = "0.11.0"
+crash-handler = "0.8.1"
+cxx = "1.0.205"
+dirs = "7.0.0"
+encoding_rs = "0.8.44"
+futures = "0.3.34"
+futures-util = "0.3.34"
+fluent-bundle = "0.16.0"
+glow = "0.18.0"
+http = "1.5.0"
+image = { version = "0.25.10", default-features = false }
+m3u8-rs = "6.0.1"
+moka = "0.12.16"
+notify = "8.2.2"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.5", default-features = false }
+rand = "0.10.2"
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+self_update = { version = "1.3.3", default-features = false, features = ["reqwest", "rustls", "archive-zip", "compression-zip-deflate", "github"] }
+zip = { version = "9.7.3", default-features = false, features = ["deflate"] }
+slint = { version = "=1.19.0", default-features = false }
+# Keep the compiler aligned with the runtime and local renderer patch.
+slint-build = "=1.19.0"
+stremio-core = { git = "https://github.com/Vidhan31/stremio-core.git", rev = "7fb155ff838f1425d75b136c2373b6f70af3f108", features = ["derive", "analytics", "env-future-send"] }
+stream-server = { path = "server", package = "server", default-features = false, features = ["libtorrent"] }
+sys-locale = "0.3.2"
+thiserror = "2.0.21"
+tokio = "1.54.1"
+tokio-util = "0.7.20"
+tower = "0.5.3"
+tracing = { version = "0.1.44", features = ["release_max_level_info"] }
+tracing-appender = "0.2.5"
+tracing-chrome = "0.7.2"
+tracing-subscriber = "0.3.23"
+url = "2.5.8"
+unic-langid = "0.9.6"
+uuid = "1.29.3"
+walkdir = "2.5.0"
+discord-rich-presence = "1.1.0"
+# Pure-Rust zbus backend so Linux builds need no system libdbus. The Windows
+# (SMTC) and macOS (MediaRemote) backends ignore this feature.
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+keepawake = "0.6.1"
+keyring = { version = "4.2.0", default-features = false, features = ["v1", "zbus-secret-service-keyring-store"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3"] }
+mlua = { version = "0.12.2", features = ["lua54", "vendored", "serialize"] }
+minidumper = "0.11.0"
+turso = { version = "0.8.3", default-features = false }
+
+[patch.crates-io]
+# Slint's unversioned OpenGL request maps to exactly 3.3 in glutin. Try newer
+# desktop contexts first so drivers can use their highest supported version.
+i-slint-renderer-skia = { path = "vendor/i-slint-renderer-skia" }
+
+[profile.release]
+opt-level = 3
+# ThinLTO instead of `true` (fat). Fat LTO merges the whole program into one
+# module and optimizes it on a single thread, which is the dominant cost of a
+# release build here. ThinLTO keeps cross-crate inlining through summaries and
+# runs in parallel. `codegen-units = 1` existed to compensate for the lack of
+# cross-unit optimization; ThinLTO restores that across units, so the serial
+# codegen bottleneck is no longer buying anything.
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+strip = true
+
+# Build scripts, proc macros and their dependencies never ship in the binary,
+# so optimizing them cannot affect the app's runtime. They are not left at
+# opt-level 0 either: this tree runs real work at build time -- the Slint
+# compiler over ui/app.slint and the cxx bridge -- and an unoptimized compiler
+# is slow enough to cost more than the build saves. opt-level 1 is the point
+# where that work is close to full speed while compiling far faster than 3.
+[profile.release.build-override]
+opt-level = 1
+
+[profile.dev]
+opt-level = 0
+# Keep file/line information for backtraces and crash reports without emitting
+# full variable/type debug data for every workspace crate.
+debug = "line-tables-only"
+incremental = true
+split-debuginfo = "unpacked"
+
+# Dependencies dominate this workspace's debug artifact size. Their symbols
+# remain available through the opt-in `debugging` profile below when needed.
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+opt-level = 1
+
+# Use `cargo build --profile debugging` when a full source-level debugging
+# session is more important than build time and disk usage.
+[profile.debugging]
+inherits = "dev"
+debug = "full"
+
+# Profiling / Release-with-Debug:
+# Inherits release optimizations, but preserves full debug symbols and prevents
+# stripping. Essential for profilers (perf, samply, flamegraph) and diagnosing
+# crashes in optimized builds.
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"          # each unsafe op needs its own unsafe block
+missing_debug_implementations = "warn"   # every public type implements Debug
+missing_docs = "warn"                    # document every public item
+unreachable_pub = "warn"                 # pub items that aren't actually exported
+rust_2018_idioms = { level = "warn", priority = -1 } # 2018-edition idioms, e.g. Formatter<'_>
+
+[workspace.lints.clippy]
+# Groups first, at lower priority so the individual settings below win.
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Panics: return errors, and give every intentional panic a reason.
+unwrap_used = "warn"                     # use ?, or expect("why this cannot fail")
+expect_used = "allow"                    # expect with a reason is the sanctioned form
+panic_in_result_fn = "warn"              # a fn returning Result shouldn't also panic
+missing_panics_doc = "warn"              # document reachable panics under # Panics
+missing_errors_doc = "warn"              # document failures under # Errors
+
+# Suppressions must explain themselves and expire when no longer needed.
+allow_attributes = "warn"                # prefer #[expect] over #[allow] (needs rust-version 1.81+)
+allow_attributes_without_reason = "warn" # every suppression says why (needs rust-version 1.81+)
+
+# Unsafe must be justified.
+undocumented_unsafe_blocks = "warn"      # // SAFETY: comment on every unsafe block
+multiple_unsafe_ops_per_block = "warn"   # one unsafe operation per block
+
+# API shape.
+fn_params_excessive_bools = "warn"       # bool parameters: use an enum or two methods
+struct_excessive_bools = "warn"          # many bool fields: use an enum or bitflags
+clone_on_ref_ptr = "warn"                # write Rc/Arc::clone(&x) so cheap clones are visible
+redundant_clone = "warn"                 # a clone whose original is never used again
+rc_buffer = "warn"                       # Rc<String> / Rc<Vec<T>>: use Rc<str> / Rc<[T]>
+
+# Idioms.
+string_add = "warn"                      # build strings with format! or push_str, not +
+wildcard_imports = "warn"                # no glob imports (use super::* in tests is allowed)
+
+# Output and debugging leftovers.
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"                    # libraries log, they don't print
+print_stderr = "warn"                    # libraries log, they don't print
+
+# Casts that silently lose information.
+as_conversions = "warn"                  # prefer From / TryFrom
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+
+# Cargo manifest hygiene.
+wildcard_dependencies = "warn"
+negative_feature_names = "warn"
+redundant_feature_names = "warn"
+
+# Pedantic lints that are mostly noise in practice.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"               # a leaf module named after its main item is fine
+enum_glob_use = "allow"                  # use Enum::* inside a function that matches on it
+unsafe_derive_deserialize = "allow"      # derive macros may generate internal methods using unsafe

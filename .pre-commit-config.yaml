@@ -1,0 +1,95 @@
+minimum_pre_commit_version: '3.3.0'
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
+exclude: '^(research|vendor|bindings/[^/]+/vendor)/'
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: ['--fix=lf']
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-symlinks
+      - id: check-added-large-files
+        args: ['--maxkb=1000']
+
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: v4.5.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args: [build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test, release]
+
+  - repo: https://github.com/crate-ci/typos
+    rev: v1.51.1
+    hooks:
+      - id: typos
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        description: Ensure Rust code follows standard formatting rules
+        entry: cargo fmt --all -- --check
+        language: system
+        pass_filenames: false
+        types: [rust]
+
+      - id: cargo-clippy
+        name: cargo clippy
+        description: Lint Rust code with Clippy
+        entry: cargo clippy --locked --workspace --all-targets -- -D warnings
+        language: system
+        pass_filenames: false
+        types: [rust]
+
+      - id: cargo-test
+        name: cargo test
+        description: Run Rust automated unit and integration tests
+        entry: cargo test --locked --workspace
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+
+      - id: qt-clang-format
+        name: Qt C++ formatting (clang-format)
+        description: Format Qt C++ source and header files with clang-format
+        entry: clang-format -i
+        language: system
+        files: ^qt/(src|tests)/.*\.(cpp|h)$
+        types: [file]
+
+      - id: qt-qmlformat
+        name: Qt QML formatting (qmlformat)
+        description: Format Qt QML files with Qt 6 qmlformat when available
+        entry: bash -c 'if [ -n "${QT_DIR:-}" ] && [ -x "${QT_DIR}/bin/qmlformat" ]; then exec "${QT_DIR}/bin/qmlformat" --inplace "$@"; elif [ -x "/opt/qt/6.12.1/gcc_64/bin/qmlformat" ]; then exec "/opt/qt/6.12.1/gcc_64/bin/qmlformat" --inplace "$@"; elif [ ! -f /run/.containerenv ] && command -v distrobox >/dev/null 2>&1 && distrobox enter stremio-dev -- test -x /opt/qt/6.12.1/gcc_64/bin/qmlformat >/dev/null 2>&1; then exec distrobox enter stremio-dev -- /opt/qt/6.12.1/gcc_64/bin/qmlformat --inplace "$@"; elif command -v qmlformat-qt6 >/dev/null 2>&1; then exec qmlformat-qt6 --inplace "$@"; fi' --
+        language: system
+        files: ^qt/src/ui/.*\.qml$
+        types: [file]
+
+      - id: qt-qmllint
+        name: Qt QML linting (qmllint)
+        description: Verify Qt QML files against Qt 6 qmllint when a Qt build directory exists
+        entry: bash -c 'if [ ! -d qt/build ] && [ ! -d qt/build-release ] && [ ! -d qt/build-relwithdebinfo ]; then exit 0; fi; if [ -n "${QT_DIR:-}" ] && [ -x "${QT_DIR}/bin/qmllint" ]; then exec "${QT_DIR}/bin/qmllint" -I qt/build -I qt/build-release -I qt/build-relwithdebinfo "$@"; elif [ -x "/opt/qt/6.12.1/gcc_64/bin/qmllint" ]; then exec "/opt/qt/6.12.1/gcc_64/bin/qmllint" -I qt/build -I qt/build-release -I qt/build-relwithdebinfo "$@"; elif [ ! -f /run/.containerenv ] && command -v distrobox >/dev/null 2>&1 && distrobox enter stremio-dev -- test -x /opt/qt/6.12.1/gcc_64/bin/qmllint >/dev/null 2>&1; then exec distrobox enter stremio-dev -- /opt/qt/6.12.1/gcc_64/bin/qmllint -I qt/build -I qt/build-release -I qt/build-relwithdebinfo "$@"; elif command -v qmllint-qt6 >/dev/null 2>&1; then exec qmllint-qt6 -I qt/build -I qt/build-release -I qt/build-relwithdebinfo "$@"; fi' --
+        language: system
+        files: ^qt/src/ui/.*\.qml$
+        types: [file]
+
+      - id: qt-qml-aot-check
+        name: Qt QML AOT compilation check (local build)
+        description: Check that Qt QML files maintain 100% AOT compilation when a local build exists
+        entry: bash -c 'BUILD_DIR=""; for candidate in qt/build qt/build-release qt/build-relwithdebinfo; do if [ -f "$candidate/CMakeCache.txt" ]; then BUILD_DIR="$candidate"; break; fi; done; if [ -z "$BUILD_DIR" ]; then exit 0; fi; if [ -f /run/.containerenv ] || { [ -n "${QT_DIR:-}" ] && [ -x "${QT_DIR}/bin/qmake" ]; } || [ -x "/opt/qt/6.12.1/gcc_64/bin/qmake" ]; then exec env STRICT_AOT=1 cmake --build "$BUILD_DIR" --target check-aot; elif command -v distrobox >/dev/null 2>&1 && distrobox enter stremio-dev -- test -x /opt/qt/6.12.1/gcc_64/bin/qmake >/dev/null 2>&1; then exec distrobox enter stremio-dev -- env STRICT_AOT=1 cmake --build "$BUILD_DIR" --target check-aot; else exec env STRICT_AOT=1 cmake --build "$BUILD_DIR" --target check-aot; fi'
+        language: system
+        files: ^qt/src/ui/.*\.qml$
+        pass_filenames: false

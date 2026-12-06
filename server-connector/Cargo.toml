@@ -1,0 +1,23 @@
+[package]
+name = "server-connector"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+stream-server.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls", "charset", "http2"] }
+http.workspace = true
+axum.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+async-trait.workspace = true
+anyhow.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[features]
+default = []
+in-process = []
+
+[lints]
+workspace = true
