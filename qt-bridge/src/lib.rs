@@ -51,11 +51,27 @@ mod bridge_impl {
             greeting: String,
         }
 
+        /// Local profile summary forwarded to Qt during startup profile selection.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct ProfileItem {
+            id: String,
+            name: String,
+            avatar: String,
+            role: String,
+            has_pin: bool,
+        }
+
         unsafe extern "C++" {
             include!("BridgeCallbacks.h");
 
             fn on_ui_loading(receiver: usize, loading: bool);
             fn on_session_started(receiver: usize, ok: bool, error: &str);
+            fn on_local_profiles_updated(
+                receiver: usize,
+                profiles: &[ProfileItem],
+                selected_id: &str,
+            );
+            fn on_profile_picker_state(receiver: usize, open: bool, error: &str);
             fn on_ui_quit(receiver: usize);
         }
 
@@ -70,6 +86,9 @@ mod bridge_impl {
 
             /// Starts Tokio and boots `client_core::AppSession` in the background.
             fn start_session(receiver: usize) -> Result<Box<SessionHandle>>;
+
+            /// Submits a profile selection and optional PIN for the startup profile gate.
+            fn select_profile(&self, profile_id: &str, pin: &str) -> Result<()>;
 
             /// Shuts down `AppSession` and checkpoints the Turso database cleanly.
             fn shutdown_session(handle: Box<SessionHandle>) -> Result<()>;
@@ -117,12 +136,26 @@ mod bridge_impl {
                                 .map_err(|error| format!("AppSession shutdown failed: {error}"))
                         }
                         Ok(Err(startup_error)) => {
-                            client_core::db::close_and_checkpoint_db().await;
-                            Err(startup_error)
+                            if let Err(checkpoint_error) =
+                                client_core::db::close_and_checkpoint_db().await
+                            {
+                                Err(format!(
+                                    "{startup_error} (database WAL checkpoint failed: {checkpoint_error})"
+                                ))
+                            } else {
+                                Err(startup_error)
+                            }
                         }
                         Err(join_error) => {
-                            client_core::db::close_and_checkpoint_db().await;
-                            Err(format!("AppSession startup task failed: {join_error}"))
+                            if let Err(checkpoint_error) =
+                                client_core::db::close_and_checkpoint_db().await
+                            {
+                                Err(format!(
+                                    "AppSession startup task failed: {join_error} (database WAL checkpoint failed: {checkpoint_error})"
+                                ))
+                            } else {
+                                Err(format!("AppSession startup task failed: {join_error}"))
+                            }
                         }
                     }
                 })
@@ -130,9 +163,23 @@ mod bridge_impl {
                 Ok(())
             };
 
+            // Clear the global runtime handle before stopping worker threads so a
+            // subsequent start_session never schedules work on a stopped runtime.
+            client_core::app_session::clear_runtime_handle();
+
             // Stop all remaining Tokio worker threads before C++ teardown / exit().
             runtime.shutdown_timeout(Duration::from_secs(2));
             shutdown_result
+        }
+
+        fn select_profile(&self, profile_id: &str, pin: &str) -> Result<(), String> {
+            let sender = self
+                .profile_selection_tx
+                .as_ref()
+                .ok_or_else(|| "profile selection channel is unavailable".to_owned())?;
+            sender
+                .send((profile_id.to_owned(), pin.to_owned()))
+                .map_err(|_| "profile selection channel is closed".to_owned())
         }
     }
 
@@ -183,8 +230,34 @@ mod bridge_impl {
 
     fn dispatch_ui_event(receiver: usize, event: &UiEvent) {
         #[cfg(not(test))]
-        if let UiEvent::Loading(loading) = event {
-            ffi::on_ui_loading(receiver, *loading);
+        match event {
+            UiEvent::Loading(loading) => {
+                ffi::on_ui_loading(receiver, *loading);
+            }
+            UiEvent::LocalProfilesUpdated {
+                profiles,
+                selected_id,
+            } => {
+                let items: Vec<ffi::ProfileItem> = profiles
+                    .iter()
+                    .map(|profile| ffi::ProfileItem {
+                        id: profile.id.clone(),
+                        name: profile.name.clone(),
+                        avatar: profile.avatar.clone(),
+                        role: profile.role.clone(),
+                        has_pin: profile.has_pin,
+                    })
+                    .collect();
+                ffi::on_local_profiles_updated(
+                    receiver,
+                    &items,
+                    selected_id.as_deref().unwrap_or(""),
+                );
+            }
+            UiEvent::ProfilePickerState { open, error } => {
+                ffi::on_profile_picker_state(receiver, *open, error);
+            }
+            _ => {}
         }
         #[cfg(test)]
         let _ = (receiver, event);
@@ -261,8 +334,14 @@ mod bridge_impl {
                     Ok(session)
                 }
                 Err(error) => {
-                    let message = error.to_string();
-                    client_core::db::close_and_checkpoint_db().await;
+                    let mut message = error.to_string();
+                    if let Err(checkpoint_error) = client_core::db::close_and_checkpoint_db().await
+                    {
+                        message = format!(
+                            "{message} (database WAL checkpoint failed: {checkpoint_error})"
+                        );
+                    }
+                    client_core::app_session::clear_runtime_handle();
                     dispatch_session_started(receiver, Err(&message));
                     Err(message)
                 }

@@ -33,6 +33,8 @@ private slots:
     void bootsAppSessionDeliversQueuedLoadingAndShutsDownOnClose() {
         QTemporaryDir dataHome;
         QVERIFY(dataHome.isValid());
+        const QString isolatedRoot = dataHome.filePath(QStringLiteral("stremio-native"));
+        QVERIFY(qputenv("STREMIO_DATA_DIR", isolatedRoot.toUtf8()));
         QVERIFY(qputenv("XDG_DATA_HOME", dataHome.path().toUtf8()));
 
         QQmlApplicationEngine engine;
@@ -60,7 +62,7 @@ private slots:
         QVERIFY(!client->sessionReady());
         QVERIFY2(client->sessionError().isEmpty(), qPrintable(client->sessionError()));
 
-        const QDir appDataDir(dataHome.filePath(QStringLiteral("stremio-native")));
+        const QDir appDataDir(isolatedRoot);
         const QFileInfo dbFile(appDataDir.filePath(QStringLiteral("stremio.db")));
         QVERIFY(dbFile.exists());
         QVERIFY(dbFile.size() > 0);

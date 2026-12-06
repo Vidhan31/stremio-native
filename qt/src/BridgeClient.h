@@ -2,8 +2,10 @@
 
 #include <QObject>
 #include <QString>
+#include <QVariantList>
 #include <QtQml/qqmlregistration.h>
 
+#include <cstddef>
 #include <memory>
 
 namespace stremio::qt {
@@ -23,6 +25,10 @@ class BridgeClient final : public QObject {
     Q_PROPERTY(bool sessionShutDown READ sessionShutDown NOTIFY sessionStateChanged)
     Q_PROPERTY(QString sessionStatus READ sessionStatus NOTIFY sessionStateChanged)
     Q_PROPERTY(QString sessionError READ sessionError NOTIFY sessionStateChanged)
+    Q_PROPERTY(bool profilePickerOpen READ profilePickerOpen NOTIFY profilePickerChanged)
+    Q_PROPERTY(QString profilePickerError READ profilePickerError NOTIFY profilePickerChanged)
+    Q_PROPERTY(QVariantList localProfiles READ localProfiles NOTIFY localProfilesChanged)
+    Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY localProfilesChanged)
 
 public:
     explicit BridgeClient(QObject* parent = nullptr);
@@ -38,19 +44,28 @@ public:
     bool sessionShutDown() const;
     QString sessionStatus() const;
     QString sessionError() const;
+    bool profilePickerOpen() const;
+    QString profilePickerError() const;
+    QVariantList localProfiles() const;
+    QString selectedProfileId() const;
 
-    Q_INVOCABLE QString ping(const QString& message);
-    Q_INVOCABLE void startSession();
-    Q_INVOCABLE void shutdownSession();
+    Q_INVOKABLE QString ping(const QString& message);
+    Q_INVOKABLE void startSession();
+    Q_INVOKABLE void selectProfile(const QString& profileId, const QString& pin);
+    Q_INVOKABLE void shutdownSession();
 
 signals:
     void lastPongChanged();
     void loadingChanged();
     void sessionStateChanged();
+    void profilePickerChanged();
+    void localProfilesChanged();
 
 private:
-    void handleRustLoading(bool loading);
-    void handleRustSessionStarted(bool ok, const QString& error);
+    void handleRustLoading(std::size_t receiver, bool loading);
+    void handleRustSessionStarted(std::size_t receiver, bool ok, const QString& error);
+    void handleRustLocalProfilesUpdated(std::size_t receiver, const QVariantList& profiles, const QString& selectedId);
+    void handleRustProfilePickerState(std::size_t receiver, bool open, const QString& error);
     void handleRustQuit();
 
     struct Impl;
@@ -66,6 +81,10 @@ private:
     bool m_sessionShutDown = false;
     QString m_sessionStatus;
     QString m_sessionError;
+    bool m_profilePickerOpen = false;
+    QString m_profilePickerError;
+    QVariantList m_localProfiles;
+    QString m_selectedProfileId;
 
     friend struct CallbackAccess;
 };

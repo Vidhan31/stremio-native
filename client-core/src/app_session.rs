@@ -2075,16 +2075,28 @@ impl AppSession {
                 }
             }
         }
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                db::close_and_checkpoint_db().await;
-            });
+        let checkpoint_result = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(db::close_and_checkpoint_db())
         });
+        core_env::clear_runtime_handle();
         if let Some(error) = first_error {
+            if let Err(checkpoint_error) = checkpoint_result {
+                tracing::error!(
+                    %checkpoint_error,
+                    "database WAL checkpoint also failed during shutdown"
+                );
+            }
             return Err(error);
         }
+        checkpoint_result?;
         Ok(())
     }
+}
+
+/// Clears the global runtime handle registered in `core_env` when tearing down
+/// a session whose startup failed before [`AppSession::shutdown`] could run.
+pub fn clear_runtime_handle() {
+    core_env::clear_runtime_handle();
 }
 
 pub fn trigger_initial_load(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {

@@ -7,6 +7,7 @@
 #include <QCoreApplication>
 #include <QMetaObject>
 #include <QThread>
+#include <QVariantMap>
 
 #include <atomic>
 #include <cstddef>
@@ -19,10 +20,21 @@
 namespace stremio::qt {
 
 struct CallbackAccess {
-    static void invokeLoading(BridgeClient* client, bool loading) { client->handleRustLoading(loading); }
+    static void invokeLoading(BridgeClient* client, std::size_t receiver, bool loading) {
+        client->handleRustLoading(receiver, loading);
+    }
 
-    static void invokeSessionStarted(BridgeClient* client, bool ok, const QString& error) {
-        client->handleRustSessionStarted(ok, error);
+    static void invokeSessionStarted(BridgeClient* client, std::size_t receiver, bool ok, const QString& error) {
+        client->handleRustSessionStarted(receiver, ok, error);
+    }
+
+    static void invokeLocalProfilesUpdated(BridgeClient* client, std::size_t receiver, const QVariantList& profiles,
+                                           const QString& selectedId) {
+        client->handleRustLocalProfilesUpdated(receiver, profiles, selectedId);
+    }
+
+    static void invokeProfilePickerState(BridgeClient* client, std::size_t receiver, bool open, const QString& error) {
+        client->handleRustProfilePickerState(receiver, open, error);
     }
 
     static void invokeQuit(BridgeClient* client) { client->handleRustQuit(); }
@@ -164,6 +176,22 @@ QString BridgeClient::sessionError() const {
     return m_sessionError;
 }
 
+bool BridgeClient::profilePickerOpen() const {
+    return m_profilePickerOpen;
+}
+
+QString BridgeClient::profilePickerError() const {
+    return m_profilePickerError;
+}
+
+QVariantList BridgeClient::localProfiles() const {
+    return m_localProfiles;
+}
+
+QString BridgeClient::selectedProfileId() const {
+    return m_selectedProfileId;
+}
+
 QString BridgeClient::ping(const QString& message) {
     const QByteArray utf8 = message.toUtf8();
     const rust::Str rustStr(utf8.constData(), static_cast<std::size_t>(utf8.size()));
@@ -183,7 +211,10 @@ void BridgeClient::startSession() {
     m_sessionShutDown = false;
     m_sessionReady = false;
     m_sessionError.clear();
+    m_profilePickerOpen = false;
+    m_profilePickerError.clear();
     m_sessionStatus = QStringLiteral("Starting AppSession...");
+    emit profilePickerChanged();
     emit sessionStateChanged();
 
     const std::size_t token = registerReceiver(this);
@@ -197,6 +228,25 @@ void BridgeClient::startSession() {
         m_sessionError = QString::fromUtf8(error.what());
         m_sessionStatus = QStringLiteral("Session failed to start: %1").arg(m_sessionError);
         emit sessionStateChanged();
+    }
+}
+
+void BridgeClient::selectProfile(const QString& profileId, const QString& pin) {
+    if (!m_impl->session.has_value()) {
+        m_profilePickerError = QStringLiteral("Session is not active");
+        emit profilePickerChanged();
+        return;
+    }
+
+    const QByteArray profileUtf8 = profileId.toUtf8();
+    const QByteArray pinUtf8 = pin.toUtf8();
+    const rust::Str rustProfile(profileUtf8.constData(), static_cast<std::size_t>(profileUtf8.size()));
+    const rust::Str rustPin(pinUtf8.constData(), static_cast<std::size_t>(pinUtf8.size()));
+    try {
+        (*m_impl->session)->select_profile(rustProfile, rustPin);
+    } catch (const std::exception& error) {
+        m_profilePickerError = QString::fromUtf8(error.what());
+        emit profilePickerChanged();
     }
 }
 
@@ -230,17 +280,28 @@ void BridgeClient::shutdownSession() {
     }
 
     m_impl->shuttingDown = false;
+    if (m_profilePickerOpen || !m_profilePickerError.isEmpty()) {
+        m_profilePickerOpen = false;
+        m_profilePickerError.clear();
+        emit profilePickerChanged();
+    }
     emit sessionStateChanged();
 }
 
-void BridgeClient::handleRustLoading(bool loading) {
+void BridgeClient::handleRustLoading(std::size_t receiver, bool loading) {
+    if (receiver != m_impl->receiverToken) {
+        return;
+    }
     const bool onUiThread = (QThread::currentThread() == thread());
     m_loading = loading;
     m_loadingUiThreadVerified = onUiThread;
     emit loadingChanged();
 }
 
-void BridgeClient::handleRustSessionStarted(bool ok, const QString& error) {
+void BridgeClient::handleRustSessionStarted(std::size_t receiver, bool ok, const QString& error) {
+    if (receiver != m_impl->receiverToken) {
+        return;
+    }
     if (ok) {
         m_sessionReady = true;
         m_sessionError.clear();
@@ -251,6 +312,25 @@ void BridgeClient::handleRustSessionStarted(bool ok, const QString& error) {
         m_sessionStatus = QStringLiteral("AppSession startup failed: %1").arg(error);
     }
     emit sessionStateChanged();
+}
+
+void BridgeClient::handleRustLocalProfilesUpdated(std::size_t receiver, const QVariantList& profiles,
+                                                  const QString& selectedId) {
+    if (receiver != m_impl->receiverToken) {
+        return;
+    }
+    m_localProfiles = profiles;
+    m_selectedProfileId = selectedId;
+    emit localProfilesChanged();
+}
+
+void BridgeClient::handleRustProfilePickerState(std::size_t receiver, bool open, const QString& error) {
+    if (receiver != m_impl->receiverToken) {
+        return;
+    }
+    m_profilePickerOpen = open;
+    m_profilePickerError = error;
+    emit profilePickerChanged();
 }
 
 void BridgeClient::handleRustQuit() {
@@ -273,7 +353,8 @@ void on_ui_loading(std::size_t receiver, bool loading) {
     }
     auto* client = entry->client;
     QMetaObject::invokeMethod(
-        client, [client, loading]() { stremio::qt::CallbackAccess::invokeLoading(client, loading); },
+        client,
+        [client, receiver, loading]() { stremio::qt::CallbackAccess::invokeLoading(client, receiver, loading); },
         Qt::QueuedConnection);
 }
 
@@ -290,7 +371,58 @@ void on_session_started(std::size_t receiver, bool ok, rust::Str error) {
     auto* client = entry->client;
     QMetaObject::invokeMethod(
         client,
-        [client, ok, errorMessage]() { stremio::qt::CallbackAccess::invokeSessionStarted(client, ok, errorMessage); },
+        [client, receiver, ok, errorMessage]() {
+            stremio::qt::CallbackAccess::invokeSessionStarted(client, receiver, ok, errorMessage);
+        },
+        Qt::QueuedConnection);
+}
+
+void on_local_profiles_updated(std::size_t receiver, rust::Slice<const ProfileItem> profiles, rust::Str selected_id) {
+    const auto entry = stremio::qt::lookupReceiver(receiver);
+    if (!entry) {
+        return;
+    }
+    QVariantList profileList;
+    profileList.reserve(static_cast<qsizetype>(profiles.size()));
+    for (const auto& item : profiles) {
+        QVariantMap map;
+        map.insert(QStringLiteral("id"), stremio::qt::fromRustString(item.id));
+        map.insert(QStringLiteral("name"), stremio::qt::fromRustString(item.name));
+        map.insert(QStringLiteral("avatar"), stremio::qt::fromRustString(item.avatar));
+        map.insert(QStringLiteral("role"), stremio::qt::fromRustString(item.role));
+        map.insert(QStringLiteral("hasPin"), item.has_pin);
+        profileList.append(std::move(map));
+    }
+    const QString selectedId = stremio::qt::fromRustStr(selected_id);
+    std::lock_guard<std::mutex> lock(entry->mutex);
+    if (entry->client == nullptr) {
+        return;
+    }
+    auto* client = entry->client;
+    QMetaObject::invokeMethod(
+        client,
+        [client, receiver, profileList = std::move(profileList), selectedId]() {
+            stremio::qt::CallbackAccess::invokeLocalProfilesUpdated(client, receiver, profileList, selectedId);
+        },
+        Qt::QueuedConnection);
+}
+
+void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error) {
+    const auto entry = stremio::qt::lookupReceiver(receiver);
+    if (!entry) {
+        return;
+    }
+    const QString errorMessage = stremio::qt::fromRustStr(error);
+    std::lock_guard<std::mutex> lock(entry->mutex);
+    if (entry->client == nullptr) {
+        return;
+    }
+    auto* client = entry->client;
+    QMetaObject::invokeMethod(
+        client,
+        [client, receiver, open, errorMessage]() {
+            stremio::qt::CallbackAccess::invokeProfilePickerState(client, receiver, open, errorMessage);
+        },
         Qt::QueuedConnection);
 }
 

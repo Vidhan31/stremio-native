@@ -22,24 +22,56 @@ use stremio_core::{
 mod http_cache;
 
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-static TOKIO_HANDLE: OnceLock<Handle> = OnceLock::new();
+static TOKIO_HANDLE: RwLock<Option<Handle>> = RwLock::new(None);
 #[cfg(feature = "in-process")]
 static IN_PROCESS_ROUTER: OnceLock<axum::Router> = OnceLock::new();
 type SequentialFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 const SEQUENTIAL_QUEUE_CAPACITY: usize = 64;
 const SEQUENTIAL_WORKER_STACK_BYTES: usize = 512 * 1024;
-static SEQUENTIAL_EXECUTOR: OnceLock<SyncSender<SequentialFuture>> = OnceLock::new();
+static SEQUENTIAL_EXECUTOR: RwLock<Option<SyncSender<SequentialFuture>>> = RwLock::new(None);
 static SEQUENTIAL_SATURATED: AtomicBool = AtomicBool::new(false);
 
 /// Registers the application runtime so core work can be scheduled safely from
 /// native callback threads such as the libmpv actor.
+///
+/// Replaces any previously installed runtime handle and sequential executor so
+/// restarting a session on a new Tokio runtime never schedules work on a
+/// stopped runtime.
 pub fn install_runtime_handle(handle: Handle) {
-    let _ = TOKIO_HANDLE.set(handle.clone());
-    let _ = SEQUENTIAL_EXECUTOR.get_or_init(|| start_sequential_executor(&handle));
+    {
+        let mut slot = TOKIO_HANDLE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(handle.clone());
+    }
+    let next_executor = start_sequential_executor(&handle);
+    let mut executor_slot = SEQUENTIAL_EXECUTOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *executor_slot = Some(next_executor);
+}
+
+/// Clears the registered runtime handle and stops the sequential executor
+/// worker thread during session shutdown.
+pub fn clear_runtime_handle() {
+    {
+        let mut slot = TOKIO_HANDLE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = None;
+    }
+    let mut executor_slot = SEQUENTIAL_EXECUTOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *executor_slot = None;
 }
 
 pub fn spawn_on_runtime(future: impl Future<Output = ()> + Send + 'static) {
-    if let Some(handle) = TOKIO_HANDLE.get() {
+    let installed = TOKIO_HANDLE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(handle) = installed {
         drop(handle.spawn(future));
     } else if let Ok(handle) = Handle::try_current() {
         drop(handle.spawn(future));
@@ -61,16 +93,30 @@ fn start_sequential_executor(handle: &Handle) -> SyncSender<SequentialFuture> {
     sender
 }
 
-fn sequential_executor() -> Option<&'static SyncSender<SequentialFuture>> {
-    if let Some(sender) = SEQUENTIAL_EXECUTOR.get() {
+fn sequential_executor() -> Option<SyncSender<SequentialFuture>> {
+    if let Some(sender) = SEQUENTIAL_EXECUTOR
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    {
         return Some(sender);
     }
 
     let handle = TOKIO_HANDLE
-        .get()
-        .cloned()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
         .or_else(|| Handle::try_current().ok())?;
-    Some(SEQUENTIAL_EXECUTOR.get_or_init(|| start_sequential_executor(&handle)))
+
+    let mut slot = SEQUENTIAL_EXECUTOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(sender) = slot.as_ref() {
+        return Some(sender.clone());
+    }
+    let sender = start_sequential_executor(&handle);
+    *slot = Some(sender.clone());
+    Some(sender)
 }
 
 fn run_sequential(handle: &Handle, receiver: Receiver<SequentialFuture>) {
@@ -989,7 +1035,7 @@ impl Env for DesktopEnv {
         let future: SequentialFuture = Box::pin(future);
         match sequential_executor() {
             Some(sender) => {
-                if let Err(future) = submit_sequential(sender, future) {
+                if let Err(future) = submit_sequential(&sender, future) {
                     tracing::error!(
                         "sequential core executor stopped; scheduling the pending effect directly"
                     );

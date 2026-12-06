@@ -39,6 +39,11 @@ impl AppPaths {
     }
 
     fn resolve() -> Result<Self> {
+        if let Some(override_root) =
+            std::env::var_os("STREMIO_DATA_DIR").filter(|value| !value.is_empty())
+        {
+            return Ok(Self::from_root(PathBuf::from(override_root)));
+        }
         let platform_root = dirs::data_local_dir().ok_or_else(|| {
             anyhow!("the operating system did not provide a local application-data directory")
         })?;
