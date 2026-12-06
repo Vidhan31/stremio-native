@@ -64,6 +64,87 @@ corrosion_add_cxxbridge(qt_bridge_cxx
     FILES lib.rs
 )
 
+target_include_directories(qt_bridge_cxx
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+set_target_properties(qt_bridge_cxx qt_bridge PROPERTIES
+    LINK_INTERFACE_MULTIPLICITY 2
+)
+
+# Corrosion propagates Rust std native-static-libs, but not native dependencies
+# emitted by workspace build scripts (libtorrent-sys/vcpkg, playback-mpv, rodio/alsa).
+set(STREMIO_RUST_NATIVE_LIBS "")
+if(UNIX AND NOT APPLE)
+    set(_stremio_vcpkg_triplet "$ENV{VCPKGRS_TRIPLET}")
+    if(_stremio_vcpkg_triplet STREQUAL "")
+        set(_stremio_vcpkg_triplet "x64-linux-release")
+    endif()
+    set(_stremio_vcpkg_lib_dir "")
+    if(DEFINED ENV{VCPKG_INSTALLED_DIR} AND EXISTS "$ENV{VCPKG_INSTALLED_DIR}/${_stremio_vcpkg_triplet}/lib")
+        set(_stremio_vcpkg_lib_dir "$ENV{VCPKG_INSTALLED_DIR}/${_stremio_vcpkg_triplet}/lib")
+    elseif(EXISTS "/opt/vcpkg/installed/${_stremio_vcpkg_triplet}/lib")
+        set(_stremio_vcpkg_lib_dir "/opt/vcpkg/installed/${_stremio_vcpkg_triplet}/lib")
+    endif()
+
+    find_library(STREMIO_MPV_LIBRARY
+        NAMES mpv
+        HINTS "$ENV{STREMIO_MPV_DIR}/lib" "/opt/stremio-mpv/lib"
+        REQUIRED
+    )
+    find_library(STREMIO_ASOUND_LIBRARY NAMES asound REQUIRED)
+
+    list(APPEND STREMIO_RUST_NATIVE_LIBS
+        "${STREMIO_MPV_LIBRARY}"
+        "${STREMIO_ASOUND_LIBRARY}"
+    )
+
+    if(NOT _stremio_vcpkg_lib_dir STREQUAL "")
+        foreach(_vcpkg_lib IN ITEMS
+            torrent-rasterbar
+            ssl
+            crypto
+            boost_random
+            boost_container
+            boost_date_time
+            boost_chrono
+            boost_context
+        )
+            find_library(_found_${_vcpkg_lib}
+                NAMES ${_vcpkg_lib}
+                PATHS "${_stremio_vcpkg_lib_dir}"
+                NO_DEFAULT_PATH
+                REQUIRED
+            )
+            list(APPEND STREMIO_RUST_NATIVE_LIBS "${_found_${_vcpkg_lib}}")
+        endforeach()
+    else()
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(STREMIO_LIBTORRENT REQUIRED IMPORTED_TARGET libtorrent-rasterbar)
+        list(APPEND STREMIO_RUST_NATIVE_LIBS PkgConfig::STREMIO_LIBTORRENT)
+    endif()
+elseif(WIN32)
+    set(_stremio_vcpkg_triplet "$ENV{VCPKGRS_TRIPLET}")
+    if(_stremio_vcpkg_triplet STREQUAL "")
+        set(_stremio_vcpkg_triplet "x64-windows-static-md")
+    endif()
+    if(DEFINED ENV{VCPKG_INSTALLED_DIR} AND EXISTS "$ENV{VCPKG_INSTALLED_DIR}/${_stremio_vcpkg_triplet}/lib")
+        set(_stremio_vcpkg_lib_dir "$ENV{VCPKG_INSTALLED_DIR}/${_stremio_vcpkg_triplet}/lib")
+        foreach(_vcpkg_lib IN ITEMS torrent-rasterbar libssl libcrypto)
+            find_library(_found_${_vcpkg_lib}
+                NAMES ${_vcpkg_lib}
+                PATHS "${_stremio_vcpkg_lib_dir}"
+                NO_DEFAULT_PATH
+            )
+            if(_found_${_vcpkg_lib})
+                list(APPEND STREMIO_RUST_NATIVE_LIBS "${_found_${_vcpkg_lib}}")
+            endif()
+        endforeach()
+    endif()
+    list(APPEND STREMIO_RUST_NATIVE_LIBS crypt32 user32 gdi32 advapi32 iphlpapi dbghelp)
+endif()
+
 if(ENABLE_CLANG_TIDY)
     find_program(CLANG_TIDY_EXE NAMES clang-tidy-22 clang-tidy-21 clang-tidy-20 clang-tidy-19 clang-tidy-18 clang-tidy)
     if(CLANG_TIDY_EXE)
@@ -96,6 +177,7 @@ qt_add_qml_module(stremio_qt_ui
         QtQuick.Layouts
         QtQuick.Templates
     SOURCES
+        src/BridgeCallbacks.h
         src/BridgeClient.h
         src/BridgeClient.cpp
     QML_FILES
@@ -116,6 +198,7 @@ target_link_libraries(stremio_qt_ui
         Qt6::QuickTemplates2
         qt_bridge_cxx
         qt_bridge
+        ${STREMIO_RUST_NATIVE_LIBS}
     PRIVATE
         stremio::compiler_flags
 )
@@ -211,6 +294,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_bridge
         PRIVATE
             stremio_qt_ui
+            stremio_qt_uiplugin
             stremio::compiler_flags
             Qt6::Test
     )
@@ -223,7 +307,7 @@ if(BUILD_TESTING)
     add_test(NAME BridgeSmokeTest COMMAND test_bridge)
     set_tests_properties(BridgeSmokeTest PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-        TIMEOUT 30
+        TIMEOUT 60
     )
 
     if(UNIX AND NOT APPLE)

@@ -419,7 +419,9 @@ impl ProfileController {
             }
             .await;
             match result {
-                Ok(false) => refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await,
+                Ok(false) => {
+                    refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await
+                }
                 Ok(true) => {
                     schedule_pending_credential_delete_retry();
                     refresh_profile_projection(
@@ -1562,6 +1564,7 @@ impl AppSession {
             updater_installer_request,
         } = options;
 
+        core_env::install_runtime_handle(tokio::runtime::Handle::current());
         lock_handler::init_db_with_lock_handling(paths::get().database()).await?;
         let credential_store: Arc<dyn credential_store::CredentialStore> =
             Arc::new(credential_store::PlatformCredentialStore::default());
@@ -2014,7 +2017,7 @@ impl AppSession {
         })
     }
 
-    /// Returns a clonable handle onto the native playback bridge when initialized.
+    /// Returns a cloneable handle onto the native playback bridge when initialized.
     #[must_use]
     pub fn playback_bridge(&self) -> Option<NativePlaybackBridge> {
         self.native_playback.as_ref().map(NativePlayback::bridge)

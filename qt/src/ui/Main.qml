@@ -8,12 +8,15 @@ T.ApplicationWindow {
     id: root
 
     width: 680
-    height: 440
+    height: 480
     minimumWidth: 520
-    minimumHeight: 360
+    minimumHeight: 380
     visible: true
-    title: qsTr("Stremio (Qt QML + CXX Smoke Test)")
+    title: qsTr("Stremio (Qt QML + CXX AppSession Verification)")
     color: "#0f1016"
+
+    Component.onCompleted: BridgeClient.startSession()
+    onClosing: BridgeClient.shutdownSession()
 
     ColumnLayout {
         anchors.fill: parent
@@ -21,7 +24,7 @@ T.ApplicationWindow {
         spacing: 18
 
         Text {
-            text: qsTr("Stremio Native — Qt 6.12 + Rust CXX")
+            text: qsTr("Stremio Native — Qt 6.12 + Rust CXX + AppSession")
             color: "#f4f5f8"
             font.pixelSize: 22
             font.weight: Font.DemiBold
@@ -51,14 +54,29 @@ T.ApplicationWindow {
                 }
 
                 Text {
-                    text: qsTr("Bridge Version: %1").arg(BridgeClient.bridgeVersion)
+                    text: qsTr("Bridge Version: %1 | Target: %2").arg(BridgeClient.bridgeVersion).arg(
+                              BridgeClient.rustTarget)
                     color: "#c8cbd6"
                     font.pixelSize: 13
                     Layout.fillWidth: true
                 }
 
                 Text {
-                    text: qsTr("Rust Target: %1").arg(BridgeClient.rustTarget)
+                    text: qsTr("Session Status: %1").arg(BridgeClient.sessionStatus)
+                    color: BridgeClient.sessionReady ? "#8ce99a" : (BridgeClient.sessionError !== "" ? "#ff8787" :
+                                                                                                       "#ffd43b")
+
+                    font.pixelSize: 13
+                    font.weight: Font.Medium
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                }
+
+                Text {
+                    text: qsTr("UiEvent::Loading: %1 (Qt UI thread verified: %2)").arg(BridgeClient.loading ? qsTr(
+                                                                                                                  "true") : qsTr(
+                                                                                                                  "false")).arg(
+                              BridgeClient.loadingUiThreadVerified ? qsTr("yes") : qsTr("pending"))
                     color: "#c8cbd6"
                     font.pixelSize: 13
                     Layout.fillWidth: true

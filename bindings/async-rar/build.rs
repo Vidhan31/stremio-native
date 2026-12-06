@@ -236,13 +236,11 @@ fn main() {
                 "rs16.cpp" |            // included by recvol5.cpp
                 "win32acl.cpp" |        // Windows-specific, included conditionally
                 "win32stm.cpp" |        // Windows-specific, included conditionally
-                "win32lnk.cpp" // Windows-specific, included conditionally
+                "win32lnk.cpp" |        // Windows-specific, included conditionally
+                "hardlinks.cpp" |       // included by extinfo.cpp
+                "ulinks.cpp" |          // included by extinfo.cpp on Unix, unused on Windows
+                "uowners.cpp" // included by extinfo.cpp on Unix, unused on Windows
             ) {
-                return false;
-            }
-
-            // Platform-specific exclusions
-            if is_windows && matches!(name, "ulinks.cpp" | "uowners.cpp") {
                 return false;
             }
 

@@ -5,6 +5,8 @@
 #include <QSGRendererInterface>
 #include <QtQml/QQmlExtensionPlugin>
 
+#include <clocale>
+
 Q_IMPORT_QML_PLUGIN(StremioPlugin)
 
 using namespace Qt::StringLiterals;
@@ -27,6 +29,7 @@ int main(int argc, char* argv[]) {
 #endif
 
     QGuiApplication app(argc, argv);
+    std::setlocale(LC_NUMERIC, "C");
     if (qEnvironmentVariableIsEmpty("QT_QUICK_CONTROLS_STYLE")) {
         QQuickStyle::setStyle(u"Fusion"_s);
         QQuickStyle::setFallbackStyle(u"Fusion"_s);

@@ -9,7 +9,9 @@ license = "GPL-3.0-only"
 crate-type = ["staticlib", "lib"]
 
 [dependencies]
+client-core = { path = "../client-core" }
 cxx.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 
 [lints]
 workspace = true
