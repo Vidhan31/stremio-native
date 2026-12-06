@@ -27,7 +27,7 @@ mod bridge_impl {
         media_session::MediaSession,
         navigation::NavigationController,
         paths,
-        single_instance::AppCommand,
+        single_instance::{self, InstanceStartup, PrimaryInstance},
         ui::{UiEvent, UiHandle, UiSink},
         ui_state::AppUiState,
         updater,
@@ -100,7 +100,6 @@ mod bridge_impl {
         runtime: Option<Runtime>,
         startup_task: Option<JoinHandle<Result<AppSession, String>>>,
         profile_selection_tx: Option<UnboundedSender<(String, String)>>,
-        command_tx: Option<UnboundedSender<AppCommand>>,
     }
 
     impl std::fmt::Debug for SessionHandle {
@@ -117,7 +116,6 @@ mod bridge_impl {
             // Drop input channels before awaiting startup so an active startup
             // profile prompt exits cleanly instead of blocking shutdown.
             drop(self.profile_selection_tx.take());
-            drop(self.command_tx.take());
 
             let Some(runtime) = self.runtime.take() else {
                 return Ok(());
@@ -299,7 +297,31 @@ mod bridge_impl {
 
     pub(super) fn start_session(receiver: usize) -> Result<Box<SessionHandle>, String> {
         let runtime = build_tokio_runtime()?;
-        paths::initialize().map_err(|error| format!("failed to initialize paths: {error}"))?;
+        let PrimaryInstance {
+            initial_command,
+            commands,
+            ..
+        } = match runtime.block_on(single_instance::acquire(std::env::args_os())) {
+            Ok(InstanceStartup::Primary(instance)) => instance,
+            Ok(InstanceStartup::Forwarded) => {
+                runtime.shutdown_timeout(Duration::from_secs(2));
+                dispatch_ui_quit(receiver);
+                return Ok(Box::new(SessionHandle {
+                    runtime: None,
+                    startup_task: None,
+                    profile_selection_tx: None,
+                }));
+            }
+            Err(error) => {
+                runtime.shutdown_timeout(Duration::from_secs(2));
+                return Err(format!("failed to acquire single instance: {error}"));
+            }
+        };
+
+        if let Err(error) = paths::initialize() {
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            return Err(format!("failed to initialize paths: {error}"));
+        }
 
         let ui = UiHandle::new(QtUiSink::new(
             move |event| dispatch_ui_event(receiver, event),
@@ -307,7 +329,6 @@ mod bridge_impl {
         ));
         ui.emit(UiEvent::Loading(true));
 
-        let (command_tx, commands) = mpsc::unbounded_channel::<AppCommand>();
         let (profile_selection_tx, profile_selection_rx) =
             mpsc::unbounded_channel::<(String, String)>();
         let (installer_request, _installer_launcher) = updater::installer_handoff();
@@ -321,7 +342,7 @@ mod bridge_impl {
                 ui,
                 navigation,
                 ui_state,
-                initial_command: None,
+                initial_command,
                 commands,
                 profile_selection_rx,
                 media_session,
@@ -352,7 +373,6 @@ mod bridge_impl {
             runtime: Some(runtime),
             startup_task: Some(startup_task),
             profile_selection_tx: Some(profile_selection_tx),
-            command_tx: Some(command_tx),
         }))
     }
 

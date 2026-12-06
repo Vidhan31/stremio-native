@@ -25,6 +25,18 @@ const LATEST_SCHEMA_VERSION: i64 = 2;
 #[tracing::instrument(skip(database_path))]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub async fn init_db(database_path: &Path) -> anyhow::Result<()> {
+    if lock_slot(DB.get_or_init(|| Mutex::new(None))).is_some() {
+        return Err(anyhow::anyhow!("DB already initialized"));
+    }
+    if DB_CONNECTION
+        .get_or_init(|| AsyncMutex::new(None))
+        .lock()
+        .await
+        .is_some()
+    {
+        return Err(anyhow::anyhow!("DB connection already initialized"));
+    }
+
     let start = std::time::Instant::now();
     create_pre_migration_backup(database_path)?;
     let db_path = database_path.to_string_lossy().into_owned();
@@ -98,11 +110,24 @@ pub async fn init_db(database_path: &Path) -> anyhow::Result<()> {
     mark_profile_migration_initialized(database_path)?;
 
     let core_database = db.clone();
-    DB.set(Mutex::new(Some(db)))
-        .map_err(|_| anyhow::anyhow!("DB already initialized"))?;
-    DB_CONNECTION
-        .set(AsyncMutex::new(Some(conn)))
-        .map_err(|_| anyhow::anyhow!("DB connection already initialized"))?;
+    {
+        let mut db_slot = lock_slot(DB.get_or_init(|| Mutex::new(None)));
+        if db_slot.is_some() {
+            return Err(anyhow::anyhow!("DB already initialized"));
+        }
+        *db_slot = Some(db);
+    }
+    {
+        let mut conn_slot = DB_CONNECTION
+            .get_or_init(|| AsyncMutex::new(None))
+            .lock()
+            .await;
+        if conn_slot.is_some() {
+            lock_slot(DB.get_or_init(|| Mutex::new(None))).take();
+            return Err(anyhow::anyhow!("DB connection already initialized"));
+        }
+        *conn_slot = Some(conn);
+    }
     if let Err(error) = core_env::install_database(core_database) {
         tracing::debug!(%error, "core storage database was initialized before app storage");
     }
@@ -659,5 +684,33 @@ mod tests {
         let (busy, _, _) = checkpoint_wal(&conn).await.expect("checkpoint WAL");
 
         assert_eq!(busy, 0);
+    }
+
+    #[tokio::test]
+    async fn db_slots_can_reinitialize_after_shutdown() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "stremio-db-reinit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("reinit.db");
+
+        init_db(&db_path).await.expect("first init_db");
+        close_and_checkpoint_db()
+            .await
+            .expect("first close_and_checkpoint_db");
+
+        init_db(&db_path)
+            .await
+            .expect("second init_db after shutdown");
+        close_and_checkpoint_db()
+            .await
+            .expect("second close_and_checkpoint_db");
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

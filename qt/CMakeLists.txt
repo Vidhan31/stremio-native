@@ -172,11 +172,18 @@ elseif(WIN32)
         NAMES "${_stremio_mpv_import_name}" "${_stremio_mpv_link_name}"
         HINTS ${_stremio_mpv_hints}
         NO_DEFAULT_PATH
-        REQUIRED
     )
 
+    if(STREMIO_MPV_LIBRARY)
+        list(APPEND STREMIO_RUST_NATIVE_LIBS "${STREMIO_MPV_LIBRARY}")
+    else()
+        # playback-mpv/build.rs downloads/caches the import library during cargo build;
+        # keep it on the link line and verify it exists before linking executables.
+        list(APPEND STREMIO_RUST_NATIVE_LIBS "${_stremio_mpv_import_name}")
+        set(_stremio_mpv_deferred_link_dirs ${_stremio_mpv_hints})
+    endif()
+
     list(APPEND STREMIO_RUST_NATIVE_LIBS
-        "${STREMIO_MPV_LIBRARY}"
         crypt32
         user32
         gdi32
@@ -244,6 +251,14 @@ target_link_libraries(stremio_qt_ui
         stremio::compiler_flags
 )
 
+if(_stremio_mpv_deferred_link_dirs)
+    target_link_directories(stremio_qt_ui
+        PUBLIC
+            ${_stremio_mpv_deferred_link_dirs}
+    )
+    string(JOIN "|" _stremio_mpv_hints_joined ${_stremio_mpv_deferred_link_dirs})
+endif()
+
 qt_add_executable(stremio-qt
     src/main.cpp
 )
@@ -259,6 +274,16 @@ target_link_libraries(stremio-qt
         stremio_qt_uiplugin
         stremio::compiler_flags
 )
+
+if(_stremio_mpv_deferred_link_dirs)
+    add_custom_command(TARGET stremio-qt PRE_LINK
+        COMMAND "${CMAKE_COMMAND}"
+            "-DMPV_IMPORT_NAME=${_stremio_mpv_import_name}"
+            "-DMPV_HINTS=${_stremio_mpv_hints_joined}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckMpvImportLib.cmake"
+        COMMENT "Verifying Windows mpv import library after playback-mpv build"
+    )
+endif()
 
 if(ENABLE_LTO)
     include(CheckIPOSupported)
@@ -344,6 +369,16 @@ if(BUILD_TESTING)
         CXX_CLANG_TIDY ""
         C_CLANG_TIDY ""
     )
+
+    if(_stremio_mpv_deferred_link_dirs)
+        add_custom_command(TARGET test_bridge PRE_LINK
+            COMMAND "${CMAKE_COMMAND}"
+                "-DMPV_IMPORT_NAME=${_stremio_mpv_import_name}"
+                "-DMPV_HINTS=${_stremio_mpv_hints_joined}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckMpvImportLib.cmake"
+            COMMENT "Verifying Windows mpv import library after playback-mpv build"
+        )
+    endif()
 
     add_test(NAME BridgeSmokeTest COMMAND test_bridge)
     set_tests_properties(BridgeSmokeTest PROPERTIES

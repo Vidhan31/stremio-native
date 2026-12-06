@@ -2079,17 +2079,20 @@ impl AppSession {
             tokio::runtime::Handle::current().block_on(db::close_and_checkpoint_db())
         });
         core_env::clear_runtime_handle();
-        if let Some(error) = first_error {
-            if let Err(checkpoint_error) = checkpoint_result {
+        match (first_error, checkpoint_result) {
+            (Some(error), Err(checkpoint_error)) => {
                 tracing::error!(
                     %checkpoint_error,
                     "database WAL checkpoint also failed during shutdown"
                 );
+                Err(anyhow::anyhow!(
+                    "{error} (database WAL checkpoint failed: {checkpoint_error})"
+                ))
             }
-            return Err(error);
+            (Some(error), Ok(())) => Err(error),
+            (None, Err(checkpoint_error)) => Err(checkpoint_error),
+            (None, Ok(())) => Ok(()),
         }
-        checkpoint_result?;
-        Ok(())
     }
 }
 

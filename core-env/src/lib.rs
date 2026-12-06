@@ -291,7 +291,7 @@ impl DesktopEnv {
     }
 }
 
-static DB: OnceLock<RwLock<Option<turso::Database>>> = OnceLock::new();
+static DB: LazyLock<RwLock<Option<turso::Database>>> = LazyLock::new(|| RwLock::new(None));
 static DB_CONNECTION: LazyLock<RwLock<Option<turso::Connection>>> =
     LazyLock::new(|| RwLock::new(None));
 static DB_CONNECTION_INIT: AsyncMutex<()> = AsyncMutex::const_new(());
@@ -923,8 +923,14 @@ impl std::error::Error for DatabaseAlreadyInstalled {}
 /// Shares the application's Turso database and its internal connection pool
 /// with the Stremio core storage environment.
 pub fn install_database(database: turso::Database) -> Result<(), DatabaseAlreadyInstalled> {
-    DB.set(RwLock::new(Some(database)))
-        .map_err(|_| DatabaseAlreadyInstalled)
+    let mut slot = DB
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some() {
+        return Err(DatabaseAlreadyInstalled);
+    }
+    *slot = Some(database);
+    Ok(())
 }
 
 pub(crate) async fn get_db_conn() -> Result<turso::Connection, EnvError> {
@@ -937,7 +943,7 @@ pub(crate) async fn get_db_conn() -> Result<turso::Connection, EnvError> {
         return Ok(conn);
     }
 
-    let db = DB.get().and_then(read_database_slot).ok_or_else(|| {
+    let db = read_database_slot(&DB).ok_or_else(|| {
         EnvError::Other(
             "application database must be installed before core storage is used".to_owned(),
         )
@@ -971,12 +977,9 @@ pub async fn shutdown_database() {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    if let Some(database) = DB.get() {
-        database
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-    }
+    DB.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
 }
 
 /// Runs bounded age/LRU maintenance for the shared HTTP response cache.
