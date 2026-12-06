@@ -37,7 +37,17 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
-find_package(Qt6 6.12 REQUIRED COMPONENTS Gui Qml Quick QuickControls2 QuickTemplates2)
+find_package(Qt6 6.12 REQUIRED COMPONENTS
+    Gui
+    Qml
+    QmlPrivate
+    Quick
+    QuickPrivate
+    QuickLayouts
+    QuickLayoutsPrivate
+    QuickTemplates2
+    QuickTemplates2Private
+)
 qt_standard_project_setup(REQUIRES 6.12)
 
 include(cmake/CompilerFlags.cmake)
@@ -219,9 +229,9 @@ qt_add_qml_module(stremio_qt_ui
     URI Stremio
     VERSION 1.0
     OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Stremio"
+    ENABLE_TYPE_COMPILER
     IMPORTS
         QtQuick
-        QtQuick.Controls
         QtQuick.Layouts
         QtQuick.Templates
     SOURCES
@@ -241,9 +251,13 @@ target_link_libraries(stremio_qt_ui
     PUBLIC
         Qt6::Gui
         Qt6::Qml
+        Qt6::QmlPrivate
         Qt6::Quick
-        Qt6::QuickControls2
+        Qt6::QuickPrivate
+        Qt6::QuickLayouts
+        Qt6::QuickLayoutsPrivate
         Qt6::QuickTemplates2
+        Qt6::QuickTemplates2Private
         qt_bridge_cxx
         qt_bridge
         ${STREMIO_RUST_NATIVE_LIBS}
@@ -282,6 +296,7 @@ if(_stremio_mpv_deferred_link_dirs)
             "-DMPV_HINTS=${_stremio_mpv_hints_joined}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckMpvImportLib.cmake"
         COMMENT "Verifying Windows mpv import library after playback-mpv build"
+        VERBATIM
     )
 endif()
 
@@ -377,6 +392,7 @@ if(BUILD_TESTING)
                 "-DMPV_HINTS=${_stremio_mpv_hints_joined}"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckMpvImportLib.cmake"
             COMMENT "Verifying Windows mpv import library after playback-mpv build"
+            VERBATIM
         )
     endif()
 

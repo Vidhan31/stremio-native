@@ -28,16 +28,46 @@ static IN_PROCESS_ROUTER: OnceLock<axum::Router> = OnceLock::new();
 type SequentialFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 const SEQUENTIAL_QUEUE_CAPACITY: usize = 64;
 const SEQUENTIAL_WORKER_STACK_BYTES: usize = 512 * 1024;
-static SEQUENTIAL_EXECUTOR: RwLock<Option<SyncSender<SequentialFuture>>> = RwLock::new(None);
+static SEQUENTIAL_EXECUTOR: RwLock<Option<SequentialExecutor>> = RwLock::new(None);
 static SEQUENTIAL_SATURATED: AtomicBool = AtomicBool::new(false);
+
+struct SequentialExecutor {
+    sender: SyncSender<SequentialFuture>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SequentialExecutor {
+    fn stop_and_join(mut self) {
+        let _ = self.cancel_tx.send(true);
+        let _ = self.sender.try_send(Box::pin(async {}));
+        drop(self.sender);
+        if let Some(worker) = self.worker.take()
+            && worker.thread().id() != std::thread::current().id()
+            && let Err(panic_payload) = worker.join()
+        {
+            tracing::error!(?panic_payload, "sequential core executor worker panicked");
+        }
+    }
+}
+
+fn take_sequential_executor() -> Option<SequentialExecutor> {
+    SEQUENTIAL_EXECUTOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
 
 /// Registers the application runtime so core work can be scheduled safely from
 /// native callback threads such as the libmpv actor.
 ///
 /// Replaces any previously installed runtime handle and sequential executor so
 /// restarting a session on a new Tokio runtime never schedules work on a
-/// stopped runtime.
+/// stopped runtime or leaks queued effects into a later session.
 pub fn install_runtime_handle(handle: Handle) {
+    if let Some(previous) = take_sequential_executor() {
+        previous.stop_and_join();
+    }
     {
         let mut slot = TOKIO_HANDLE
             .write()
@@ -45,14 +75,19 @@ pub fn install_runtime_handle(handle: Handle) {
         *slot = Some(handle.clone());
     }
     let next_executor = start_sequential_executor(&handle);
-    let mut executor_slot = SEQUENTIAL_EXECUTOR
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *executor_slot = Some(next_executor);
+    let previous = {
+        let mut executor_slot = SEQUENTIAL_EXECUTOR
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        executor_slot.replace(next_executor)
+    };
+    if let Some(previous) = previous {
+        previous.stop_and_join();
+    }
 }
 
-/// Clears the registered runtime handle and stops the sequential executor
-/// worker thread during session shutdown.
+/// Clears the registered runtime handle and cancels and joins the sequential
+/// executor worker thread during session shutdown.
 pub fn clear_runtime_handle() {
     {
         let mut slot = TOKIO_HANDLE
@@ -60,10 +95,9 @@ pub fn clear_runtime_handle() {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = None;
     }
-    let mut executor_slot = SEQUENTIAL_EXECUTOR
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *executor_slot = None;
+    if let Some(previous) = take_sequential_executor() {
+        previous.stop_and_join();
+    }
 }
 
 pub fn spawn_on_runtime(future: impl Future<Output = ()> + Send + 'static) {
@@ -80,24 +114,34 @@ pub fn spawn_on_runtime(future: impl Future<Output = ()> + Send + 'static) {
     }
 }
 
-fn start_sequential_executor(handle: &Handle) -> SyncSender<SequentialFuture> {
+fn start_sequential_executor(handle: &Handle) -> SequentialExecutor {
     let (sender, receiver) = std::sync::mpsc::sync_channel(SEQUENTIAL_QUEUE_CAPACITY);
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let handle = handle.clone();
-    if let Err(error) = std::thread::Builder::new()
+    let worker = match std::thread::Builder::new()
         .name("stremio-core-sequential".to_owned())
         .stack_size(SEQUENTIAL_WORKER_STACK_BYTES)
-        .spawn(move || run_sequential(&handle, receiver))
+        .spawn(move || run_sequential_until_cancelled(&handle, receiver, cancel_rx))
     {
-        tracing::error!(%error, "could not start sequential core executor");
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            tracing::error!(%error, "could not start sequential core executor");
+            None
+        }
+    };
+    SequentialExecutor {
+        sender,
+        cancel_tx,
+        worker,
     }
-    sender
 }
 
 fn sequential_executor() -> Option<SyncSender<SequentialFuture>> {
     if let Some(sender) = SEQUENTIAL_EXECUTOR
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+        .as_ref()
+        .map(|executor| executor.sender.clone())
     {
         return Some(sender);
     }
@@ -111,17 +155,42 @@ fn sequential_executor() -> Option<SyncSender<SequentialFuture>> {
     let mut slot = SEQUENTIAL_EXECUTOR
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(sender) = slot.as_ref() {
-        return Some(sender.clone());
+    if let Some(executor) = slot.as_ref() {
+        return Some(executor.sender.clone());
     }
-    let sender = start_sequential_executor(&handle);
-    *slot = Some(sender.clone());
+    let executor = start_sequential_executor(&handle);
+    let sender = executor.sender.clone();
+    *slot = Some(executor);
     Some(sender)
 }
 
+#[cfg(test)]
 fn run_sequential(handle: &Handle, receiver: Receiver<SequentialFuture>) {
-    while let Ok(future) = receiver.recv() {
-        handle.block_on(future);
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    run_sequential_until_cancelled(handle, receiver, cancel_rx);
+}
+
+fn run_sequential_until_cancelled(
+    handle: &Handle,
+    receiver: Receiver<SequentialFuture>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    while !*cancel_rx.borrow_and_update() {
+        let Ok(future) = receiver.recv() else {
+            break;
+        };
+        if *cancel_rx.borrow_and_update() {
+            break;
+        }
+        handle.block_on(async {
+            tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    let _ = changed;
+                }
+                () = future => {}
+            }
+        });
     }
 }
 
@@ -1178,6 +1247,136 @@ mod tests {
 
         future.await;
         assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    static TEST_RUNTIME_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn clear_runtime_handle_cancels_in_flight_and_queued_effects_and_joins_worker() {
+        let _guard = TEST_RUNTIME_LOCK.lock().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        super::install_runtime_handle(runtime.handle().clone());
+        let sender = super::sequential_executor().expect("installed sequential executor");
+
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let queued_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queued_ran_flag = Arc::clone(&queued_ran);
+
+        assert!(
+            submit_sequential(
+                &sender,
+                Box::pin(async move {
+                    let _ = started_tx.send(());
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .is_ok(),
+            "in-flight effect submitted"
+        );
+
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("in-flight effect started");
+
+        assert!(
+            submit_sequential(
+                &sender,
+                Box::pin(async move {
+                    queued_ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }),
+            )
+            .is_ok(),
+            "queued effect submitted"
+        );
+
+        super::clear_runtime_handle();
+
+        assert!(
+            !queued_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "queued effect from cleared session must not run"
+        );
+        assert!(
+            submit_sequential(&sender, Box::pin(async {})).is_err(),
+            "old sender must be disconnected after clear_runtime_handle"
+        );
+    }
+
+    #[test]
+    fn install_runtime_handle_stops_previous_worker_before_starting_next() {
+        let _guard = TEST_RUNTIME_LOCK.lock().unwrap();
+        let first_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("first runtime");
+        let second_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("second runtime");
+
+        super::install_runtime_handle(first_runtime.handle().clone());
+        let first_sender = super::sequential_executor().expect("first sequential executor");
+
+        let (started_tx, started_rx) = mpsc::sync_channel(0);
+        let stale_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stale_ran_flag = Arc::clone(&stale_ran);
+
+        assert!(
+            submit_sequential(
+                &first_sender,
+                Box::pin(async move {
+                    let _ = started_tx.send(());
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .is_ok(),
+            "first session in-flight effect"
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first session effect started");
+        assert!(
+            submit_sequential(
+                &first_sender,
+                Box::pin(async move {
+                    stale_ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }),
+            )
+            .is_ok(),
+            "first session queued effect"
+        );
+
+        super::install_runtime_handle(second_runtime.handle().clone());
+
+        assert!(
+            !stale_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "stale effect from replaced session must not run"
+        );
+        assert!(
+            submit_sequential(&first_sender, Box::pin(async {})).is_err(),
+            "replaced session sender must be disconnected"
+        );
+
+        let second_sender = super::sequential_executor().expect("second sequential executor");
+        let (done_tx, done_rx) = mpsc::sync_channel(0);
+        assert!(
+            submit_sequential(
+                &second_sender,
+                Box::pin(async move {
+                    let _ = done_tx.send(());
+                }),
+            )
+            .is_ok(),
+            "second session effect submitted"
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second session effect completed");
+
+        super::clear_runtime_handle();
     }
 
     #[test]
