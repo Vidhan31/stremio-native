@@ -23,8 +23,6 @@ Pass custom Cargo flags to `just lint`, `just check`, and `just test` as a quote
 
 Run `./scripts/devbox.sh create` to provision `stremio-dev` with `scripts/init-devbox.sh`. That script installs MPV, Wayland, `libtorrent` via `vcpkg` at `/opt/vcpkg`, and Qt `6.12.1` at `/opt/qt/6.12.1/gcc_64`.
 
-Run `./scripts/dev-docker.sh` for an isolated headless Docker build without Distrobox.
-
 ## Cargo profiles
 
 `Cargo.toml` defines `profiling` and `debugging` profiles in addition to `dev` and `release`.

@@ -89,7 +89,7 @@ repos:
       - id: qt-qml-aot-check
         name: Qt QML AOT compilation check (local build)
         description: Check that Qt QML files maintain 100% AOT compilation when a local build exists
-        entry: env STRICT_AOT=1 bash qt/scripts/check-aot-stats.sh
+        entry: bash -c 'BUILD_DIR=""; for candidate in qt/build qt/build-release qt/build-relwithdebinfo; do if [ -f "$candidate/CMakeCache.txt" ]; then BUILD_DIR="$candidate"; break; fi; done; if [ -z "$BUILD_DIR" ]; then exit 0; fi; if [ -f /run/.containerenv ] || { [ -n "${QT_DIR:-}" ] && [ -x "${QT_DIR}/bin/qmake" ]; } || [ -x "/opt/qt/6.12.1/gcc_64/bin/qmake" ]; then exec env STRICT_AOT=1 cmake --build "$BUILD_DIR" --target check-aot; elif command -v distrobox >/dev/null 2>&1 && distrobox enter stremio-dev -- test -x /opt/qt/6.12.1/gcc_64/bin/qmake >/dev/null 2>&1; then exec distrobox enter stremio-dev -- env STRICT_AOT=1 cmake --build "$BUILD_DIR" --target check-aot; else exec env STRICT_AOT=1 cmake --build "$BUILD_DIR" --target check-aot; fi'
         language: system
         files: ^qt/src/ui/.*\.qml$
         pass_filenames: false

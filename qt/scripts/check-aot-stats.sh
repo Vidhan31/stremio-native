@@ -42,11 +42,11 @@ if [ -n "$SUMMARY" ]; then
 fi
 
 INTERPRETED_COUNT=$(grep -c "result: Interpreted" "$STATS_FILE" || true)
-FAILURE_COUNT=$(grep -c "result: Failure" "$STATS_FILE" || true)
+FAILURE_COUNT=$(grep -cE "result: (Failure|Error:)" "$STATS_FILE" || true)
 
 if [ "$INTERPRETED_COUNT" -gt 0 ] || [ "$FAILURE_COUNT" -gt 0 ]; then
     echo "WARNING: Detected $INTERPRETED_COUNT interpreted and $FAILURE_COUNT failed QML bindings in $STATS_FILE." >&2
-    grep -B 2 -E "result: (Interpreted|Failure)" "$STATS_FILE" >&2 || true
+    grep -B 2 -E "result: (Interpreted|Failure|Error:)" "$STATS_FILE" >&2 || true
     if [ "${STRICT_AOT:-1}" = "1" ]; then
         exit 1
     fi

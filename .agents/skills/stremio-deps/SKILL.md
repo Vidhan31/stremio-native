@@ -7,15 +7,14 @@ description: Use when working on dependencies.
 
 Instructions for managing dependency forks, version pins, and local vendor patches.
 
-## Repository forks
+## Repository forks and workspace crates
 
-Stremio Native relies on forks for two core dependencies.
+Stremio Native relies on one forked repository dependency (`stremio-core`) and maintains the streaming server locally in the workspace.
 
 ### Stream Server
 
-Stremio Native pins `server` to `Vidhan31/stream-server` at commit `4bdf3de220f56f0a2d6d1442df73ab0ff364f348`.
-This fork adapts Stream Server for desktop use.
-Keep the Cargo pin and the vcpkg overlays compatible when updating.
+`server/` is a local workspace crate exposed to `Cargo.toml` under the `stream-server` dependency alias (`path = "server", package = "server"`).
+It pairs with the repository's `triplets/` and `vcpkg-overlays/` (specifically `vcpkg-overlays/libtorrent`) for native `libtorrent` builds; keep `server/`, `enginefs/`, `bindings/`, and those vcpkg overlays compatible when updating.
 
 ### Stremio Core
 
