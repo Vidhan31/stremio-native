@@ -47,6 +47,7 @@ find_package(Qt6 6.12 REQUIRED COMPONENTS
     QuickLayoutsPrivate
     QuickTemplates2
     QuickTemplates2Private
+    Svg
 )
 qt_standard_project_setup(REQUIRES 6.12)
 
@@ -224,22 +225,112 @@ set_target_properties(qt_bridge_cxx PROPERTIES
     C_CLANG_TIDY ""
 )
 
+set(STREMIO_QML_FILES
+    src/ui/Main.qml
+    src/ui/theme/Theme.qml
+    src/ui/components/AppAvatar.qml
+    src/ui/components/AppBanner.qml
+    src/ui/components/AppButton.qml
+    src/ui/components/AppCheckBox.qml
+    src/ui/components/AppChip.qml
+    src/ui/components/AppComboBox.qml
+    src/ui/components/AppIcon.qml
+    src/ui/components/AppIconButton.qml
+    src/ui/components/AppScrollBar.qml
+    src/ui/components/AppTextField.qml
+    src/ui/components/CatalogShelf.qml
+    src/ui/components/MediaCard.qml
+    src/ui/components/MetaPreviewPane.qml
+    src/ui/components/NavRail.qml
+    src/ui/components/NavRailButton.qml
+    src/ui/components/PasswordResetDialog.qml
+    src/ui/components/ProfilePickerView.qml
+    src/ui/components/TopBar.qml
+    src/ui/pages/AuthPage.qml
+    src/ui/pages/BoardPage.qml
+    src/ui/pages/DetailsPage.qml
+    src/ui/pages/DiscoverPage.qml
+    src/ui/pages/PlaceholderTabPage.qml
+    src/ui/pages/PlayerPlaceholderPage.qml
+    src/ui/pages/SearchPage.qml
+    src/ui/pages/StartupSplashPage.qml
+)
+
+set_source_files_properties(src/ui/theme/Theme.qml PROPERTIES
+    QT_QML_SINGLETON_TYPE TRUE
+    QT_RESOURCE_ALIAS Theme.qml
+)
+
+foreach(_qml_file IN LISTS STREMIO_QML_FILES)
+    if(NOT _qml_file STREQUAL "src/ui/Main.qml" AND NOT _qml_file STREQUAL "src/ui/theme/Theme.qml")
+        get_filename_component(_qml_name "${_qml_file}" NAME)
+        set_source_files_properties("${_qml_file}" PROPERTIES
+            QT_RESOURCE_ALIAS "${_qml_name}"
+        )
+    endif()
+endforeach()
+
+file(GLOB STREMIO_ICON_ASSETS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS "assets/icons/*.svg")
+file(GLOB STREMIO_IMAGE_ASSETS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS "assets/images/*")
+file(GLOB STREMIO_FONT_ASSETS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS "assets/fonts/*")
+
 qt_add_library(stremio_qt_ui STATIC)
 qt_add_qml_module(stremio_qt_ui
     URI Stremio
     VERSION 1.0
     OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Stremio"
     ENABLE_TYPE_COMPILER
+    NO_GENERATE_EXTRA_QMLDIRS
     IMPORTS
         QtQuick
         QtQuick.Layouts
         QtQuick.Templates
     SOURCES
+        src/AuthController.cpp
+        src/AuthController.h
+        src/BoardController.cpp
+        src/BoardController.h
+        src/BoardSectionModel.cpp
+        src/BoardSectionModel.h
         src/BridgeCallbacks.h
-        src/BridgeClient.h
         src/BridgeClient.cpp
+        src/BridgeClient.h
+        src/BridgeTypes.h
+        src/ControllerUtils.h
+        src/DetailsController.cpp
+        src/DetailsController.h
+        src/DiscoverController.cpp
+        src/DiscoverController.h
+        src/DiscoverFilterModel.cpp
+        src/DiscoverFilterModel.h
+        src/EpisodeListModel.cpp
+        src/EpisodeListModel.h
+        src/MediaCardListModel.cpp
+        src/MediaCardListModel.h
+        src/NavigationState.cpp
+        src/NavigationState.h
+        src/ProfileListModel.cpp
+        src/ProfileListModel.h
+        src/ProfilePickerController.cpp
+        src/ProfilePickerController.h
+        src/SearchController.cpp
+        src/SearchController.h
+        src/SearchSuggestionModel.cpp
+        src/SearchSuggestionModel.h
+        src/StreamListModel.cpp
+        src/StreamListModel.h
+        src/StremioIconProvider.cpp
+        src/StremioIconProvider.h
+        src/StremioImageProvider.cpp
+        src/StremioImageProvider.h
+        src/ThemeHelper.cpp
+        src/ThemeHelper.h
     QML_FILES
-        src/ui/Main.qml
+        ${STREMIO_QML_FILES}
+    RESOURCES
+        ${STREMIO_ICON_ASSETS}
+        ${STREMIO_IMAGE_ASSETS}
+        ${STREMIO_FONT_ASSETS}
 )
 
 target_include_directories(stremio_qt_ui
@@ -258,6 +349,7 @@ target_link_libraries(stremio_qt_ui
         Qt6::QuickLayoutsPrivate
         Qt6::QuickTemplates2
         Qt6::QuickTemplates2Private
+        Qt6::Svg
         qt_bridge_cxx
         qt_bridge
         ${STREMIO_RUST_NATIVE_LIBS}

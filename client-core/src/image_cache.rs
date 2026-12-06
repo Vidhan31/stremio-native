@@ -1,7 +1,7 @@
 use futures::StreamExt;
 use moka::sync::Cache;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{
@@ -10,7 +10,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use url::Url;
 
 use crate::ui::{RgbaImage, UiEvent, UiHandle};
@@ -35,6 +35,9 @@ static DECODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static REFRESH_CALLBACK: OnceLock<RefreshFn> = OnceLock::new();
 static UI_HANDLE: OnceLock<Mutex<Option<UiHandle>>> = OnceLock::new();
 static REFRESH_URLS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static PENDING_IMAGE_WAITERS: OnceLock<
+    Mutex<HashMap<String, Vec<oneshot::Sender<Result<ImageEntry, String>>>>>,
+> = OnceLock::new();
 static READY_CACHE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static MAINTENANCE_STARTED: AtomicBool = AtomicBool::new(false);
@@ -96,6 +99,38 @@ pub fn get_cached_image_url(url: &str) -> Option<RgbaImage> {
 pub fn request_image(url: &str) {
     if !url.is_empty() {
         let _ = get_image(url, true);
+    }
+}
+
+/// Loads `url` from the shared decoded/disk cache or fetches it asynchronously.
+pub async fn request_image_async(url: String) -> Result<RgbaImage, String> {
+    if url.is_empty() {
+        return Err("empty image URL".to_owned());
+    }
+    if let Some(buffer) = get_image(&url, false) {
+        return Ok(buffer);
+    }
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut waiters = PENDING_IMAGE_WAITERS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(buffer) = get_image(&url, false) {
+            return Ok(buffer);
+        }
+        if let Some(DownloadState::Failed { retry_at, .. }) = download_state().get(&url)
+            && retry_at > Instant::now()
+        {
+            return Err("image request failed recently".to_owned());
+        }
+        waiters.entry(url.clone()).or_default().push(tx);
+    }
+    schedule_fetch(url.clone());
+
+    match rx.await {
+        Ok(result) => result,
+        Err(_) => get_image(&url, false).ok_or_else(|| "image request cancelled".to_owned()),
     }
 }
 
@@ -259,8 +294,9 @@ async fn process_fetch(job: FetchJob) {
     match result {
         Ok(buffer) => {
             required_image_cache().insert(job.url.clone(), buffer.clone());
-            image_cache().insert(job.url.clone(), buffer);
+            image_cache().insert(job.url.clone(), buffer.clone());
             download_state().invalidate(&job.url);
+            resolve_pending_waiters(&job.url, Ok(buffer));
             notify_ui_refresh(job.url);
         }
         Err(error) => {
@@ -274,6 +310,7 @@ async fn process_fetch(job: FetchJob) {
                     retry_at: Instant::now() + Duration::from_secs(backoff_seconds),
                 },
             );
+            resolve_pending_waiters(&job.url, Err(error.clone()));
             tracing::warn!(
                 url = %sanitized_url_for_log(&job.url),
                 %error,
@@ -651,6 +688,19 @@ fn maintain_disk_cache() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn resolve_pending_waiters(url: &str, result: Result<ImageEntry, String>) {
+    let waiters = PENDING_IMAGE_WAITERS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(url);
+    if let Some(waiters) = waiters {
+        for waiter in waiters {
+            let _ = waiter.send(result.clone());
+        }
+    }
 }
 
 fn notify_ui_refresh(url: String) {

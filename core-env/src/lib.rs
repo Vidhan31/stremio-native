@@ -3,6 +3,7 @@ use futures::{FutureExt, future};
 use http::Request;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::{
     Arc, LazyLock, OnceLock, RwLock,
@@ -361,9 +362,8 @@ impl DesktopEnv {
 }
 
 static DB: LazyLock<RwLock<Option<turso::Database>>> = LazyLock::new(|| RwLock::new(None));
-static DB_CONNECTION: LazyLock<RwLock<Option<turso::Connection>>> =
-    LazyLock::new(|| RwLock::new(None));
-static DB_CONNECTION_INIT: AsyncMutex<()> = AsyncMutex::const_new(());
+static DB_CONNECTION: RwLock<Option<turso::Connection>> = RwLock::new(None);
+static DB_CONNECTION_OP: AsyncMutex<()> = AsyncMutex::const_new(());
 static CREDENTIAL_STORE: OnceLock<Arc<dyn credential_store::CredentialStore>> = OnceLock::new();
 static ACTIVE_PROFILE_ID: LazyLock<RwLock<String>> =
     LazyLock::new(|| RwLock::new("default".to_owned()));
@@ -654,12 +654,11 @@ async fn write_pending_credential_deletes(
     Ok(())
 }
 
-async fn queue_profile_credential_delete_with(
+async fn queue_profile_credential_delete_locked(
     conn: &turso::Connection,
     profile_id: &str,
     extra_refs: &[credential_store::CredentialRef],
 ) -> Result<bool, EnvError> {
-    let _guard = pending_credential_delete_lock().lock().await;
     let mut pending = read_pending_credential_deletes(conn).await?;
     let account_ref = vault_reference(profile_id)?;
     if let Some(entry) = pending
@@ -690,15 +689,26 @@ async fn queue_profile_credential_delete_with(
     }
 }
 
+#[cfg(test)]
+async fn queue_profile_credential_delete_with(
+    conn: &turso::Connection,
+    profile_id: &str,
+    extra_refs: &[credential_store::CredentialRef],
+) -> Result<bool, EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
+    queue_profile_credential_delete_locked(conn, profile_id, extra_refs).await
+}
+
 pub async fn queue_profile_credential_delete(
     profile_id: &str,
     extra_refs: &[credential_store::CredentialRef],
 ) -> Result<bool, EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
     let conn = get_db_conn().await?;
-    queue_profile_credential_delete_with(&conn, profile_id, extra_refs).await
+    queue_profile_credential_delete_locked(&conn, profile_id, extra_refs).await
 }
 
-async fn resolve_pending_credential_refs_with(
+async fn resolve_pending_credential_refs_locked(
     conn: &turso::Connection,
     profile_id: &str,
     resolved: &[credential_store::CredentialRef],
@@ -706,7 +716,6 @@ async fn resolve_pending_credential_refs_with(
     if resolved.is_empty() {
         return Ok(());
     }
-    let _guard = pending_credential_delete_lock().lock().await;
     let mut pending = read_pending_credential_deletes(conn).await?;
     let mut changed = false;
     pending.retain_mut(|entry| {
@@ -728,12 +737,23 @@ async fn resolve_pending_credential_refs_with(
     Ok(())
 }
 
+#[cfg(test)]
+async fn resolve_pending_credential_refs_with(
+    conn: &turso::Connection,
+    profile_id: &str,
+    resolved: &[credential_store::CredentialRef],
+) -> Result<(), EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
+    resolve_pending_credential_refs_locked(conn, profile_id, resolved).await
+}
+
 pub async fn resolve_pending_credential_refs(
     profile_id: &str,
     resolved: &[credential_store::CredentialRef],
 ) -> Result<(), EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
     let conn = get_db_conn().await?;
-    resolve_pending_credential_refs_with(&conn, profile_id, resolved).await
+    resolve_pending_credential_refs_locked(&conn, profile_id, resolved).await
 }
 
 pub async fn dequeue_profile_credential_delete(profile_id: &str) -> Result<(), EnvError> {
@@ -748,39 +768,36 @@ pub async fn dequeue_profile_credential_delete(profile_id: &str) -> Result<(), E
     Ok(())
 }
 
-async fn flush_pending_credential_deletes_with(
+async fn filter_orphaned_pending_entries(
     conn: &turso::Connection,
-    store: &dyn credential_store::CredentialStore,
-) -> bool {
-    let _delete_guard = profile_delete_lock().lock().await;
-    let pending = {
-        let _guard = pending_credential_delete_lock().lock().await;
-        let Ok(pending) = read_pending_credential_deletes(conn).await else {
-            return true;
-        };
-        pending
-    };
-    if pending.is_empty() {
-        return false;
-    }
-    let mut resolved_by_profile: Vec<(String, Vec<credential_store::CredentialRef>)> = Vec::new();
+    pending: Vec<PendingCredentialDelete>,
+) -> Vec<PendingCredentialDelete> {
+    let mut orphaned = Vec::new();
     for entry in pending {
         match profile_exists_in_db(conn, &entry.profile_id).await {
             Ok(true) => {
                 // Keep the pending entry when the profile exists (e.g. after a restore)
                 // so a later restore that omits the profile still cleans up the vault.
-                continue;
             }
-            Ok(false) => {}
+            Ok(false) => orphaned.push(entry),
             Err(error) => {
                 tracing::warn!(
                     %error,
                     profile_id = entry.profile_id.as_str(),
                     "skipping pending credential cleanup because profile existence could not be verified"
                 );
-                continue;
             }
         }
+    }
+    orphaned
+}
+
+async fn delete_orphaned_credentials(
+    orphaned: Vec<PendingCredentialDelete>,
+    store: &dyn credential_store::CredentialStore,
+) -> Vec<(String, Vec<credential_store::CredentialRef>)> {
+    let mut resolved_by_profile = Vec::new();
+    for entry in orphaned {
         let mut resolved_refs = Vec::new();
         for reference in entry.references {
             match store.delete(&reference).await {
@@ -794,10 +811,13 @@ async fn flush_pending_credential_deletes_with(
             resolved_by_profile.push((entry.profile_id, resolved_refs));
         }
     }
-    if resolved_by_profile.is_empty() {
-        return true;
-    }
-    let _guard = pending_credential_delete_lock().lock().await;
+    resolved_by_profile
+}
+
+async fn commit_resolved_pending_deletes(
+    conn: &turso::Connection,
+    resolved_by_profile: &[(String, Vec<credential_store::CredentialRef>)],
+) -> bool {
     if let Ok(mut current) = read_pending_credential_deletes(conn).await {
         let mut changed = false;
         current.retain_mut(|entry| {
@@ -833,12 +853,37 @@ async fn flush_pending_credential_deletes_with(
     }
 }
 
+#[cfg(test)]
+async fn flush_pending_credential_deletes_with(
+    conn: &turso::Connection,
+    store: &dyn credential_store::CredentialStore,
+) -> bool {
+    let _delete_guard = profile_delete_lock().lock().await;
+    let pending = {
+        let _guard = pending_credential_delete_lock().lock().await;
+        let Ok(pending) = read_pending_credential_deletes(conn).await else {
+            return true;
+        };
+        pending
+    };
+    if pending.is_empty() {
+        return false;
+    }
+    let orphaned = filter_orphaned_pending_entries(conn, pending).await;
+    let resolved_by_profile = delete_orphaned_credentials(orphaned, store).await;
+    if resolved_by_profile.is_empty() {
+        return true;
+    }
+    let _guard = pending_credential_delete_lock().lock().await;
+    commit_resolved_pending_deletes(conn, &resolved_by_profile).await
+}
+
 /// Returns whether any pending profile credential deletions remain in storage.
 pub async fn has_pending_credential_deletes() -> bool {
+    let _guard = pending_credential_delete_lock().lock().await;
     let Ok(conn) = get_db_conn().await else {
         return true;
     };
-    let _guard = pending_credential_delete_lock().lock().await;
     match read_pending_credential_deletes(&conn).await {
         Ok(pending) => !pending.is_empty(),
         Err(_) => true,
@@ -847,10 +892,30 @@ pub async fn has_pending_credential_deletes() -> bool {
 
 /// Attempts to delete any queued profile credentials and returns whether pending entries remain.
 pub async fn flush_pending_credential_deletes() -> bool {
+    let _delete_guard = profile_delete_lock().lock().await;
+    let orphaned = {
+        let _guard = pending_credential_delete_lock().lock().await;
+        let Ok(conn) = get_db_conn().await else {
+            return true;
+        };
+        let Ok(pending) = read_pending_credential_deletes(&conn).await else {
+            return true;
+        };
+        if pending.is_empty() {
+            return false;
+        }
+        filter_orphaned_pending_entries(&conn, pending).await
+    };
+    let resolved_by_profile =
+        delete_orphaned_credentials(orphaned, credential_store().as_ref()).await;
+    if resolved_by_profile.is_empty() {
+        return true;
+    }
+    let _guard = pending_credential_delete_lock().lock().await;
     let Ok(conn) = get_db_conn().await else {
         return true;
     };
-    flush_pending_credential_deletes_with(&conn, credential_store().as_ref()).await
+    commit_resolved_pending_deletes(&conn, &resolved_by_profile).await
 }
 
 pub async fn delete_profile_credential(profile_id: &str) -> Result<(), EnvError> {
@@ -1002,14 +1067,34 @@ pub fn install_database(database: turso::Database) -> Result<(), DatabaseAlready
     Ok(())
 }
 
-pub(crate) async fn get_db_conn() -> Result<turso::Connection, EnvError> {
-    if let Some(conn) = read_database_slot(&DB_CONNECTION) {
-        return Ok(conn);
-    }
+pub(crate) struct DbConnectionGuard {
+    // Serialize operations on the shared Turso connection; cloned Connection handles fail
+    // concurrently with "concurrent use forbidden".
+    _op_guard: tokio::sync::MutexGuard<'static, ()>,
+    conn: turso::Connection,
+}
 
-    let _initializing = DB_CONNECTION_INIT.lock().await;
+impl Deref for DbConnectionGuard {
+    type Target = turso::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl DerefMut for DbConnectionGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+pub(crate) async fn get_db_conn() -> Result<DbConnectionGuard, EnvError> {
+    let op_guard = DB_CONNECTION_OP.lock().await;
     if let Some(conn) = read_database_slot(&DB_CONNECTION) {
-        return Ok(conn);
+        return Ok(DbConnectionGuard {
+            _op_guard: op_guard,
+            conn,
+        });
     }
 
     let db = read_database_slot(&DB).ok_or_else(|| {
@@ -1030,7 +1115,10 @@ pub(crate) async fn get_db_conn() -> Result<turso::Connection, EnvError> {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
 
-    Ok(conn)
+    Ok(DbConnectionGuard {
+        _op_guard: op_guard,
+        conn,
+    })
 }
 
 fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
@@ -1041,7 +1129,7 @@ fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
 
 /// Prevents new core-storage database work and releases its retained handles.
 pub async fn shutdown_database() {
-    let _initializing = DB_CONNECTION_INIT.lock().await;
+    let _op_guard = DB_CONNECTION_OP.lock().await;
     DB_CONNECTION
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1838,5 +1926,40 @@ mod tests {
                 .expect("read pending after trigger removal")
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_db_connection_guards_serialize_cleanly() {
+        let db = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("build db");
+        let _ = super::install_database(db);
+        {
+            let conn = super::get_db_conn().await.expect("initial db guard");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+            )
+            .await
+            .expect("create table");
+        }
+
+        let mut tasks = Vec::new();
+        for idx in 0..8 {
+            tasks.push(tokio::spawn(async move {
+                let conn = super::get_db_conn().await.expect("db guard");
+                conn.execute(
+                    "INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)",
+                    (format!("k{idx}"), format!("v{idx}")),
+                )
+                .await
+                .expect("concurrent write should serialize instead of failing");
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task joined");
+        }
+
+        super::shutdown_database().await;
     }
 }

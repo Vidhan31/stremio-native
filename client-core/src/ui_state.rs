@@ -16,6 +16,7 @@ pub struct AppUiState {
     pending_continue_watching_entry: AtomicBool,
     addon_details_open: AtomicBool,
     guest_mode: AtomicBool,
+    auth_cancelled: AtomicBool,
     addons_search_query: Mutex<String>,
     event_modal_addon_manifest_url: Mutex<String>,
 }
@@ -35,6 +36,7 @@ impl AppUiState {
             pending_continue_watching_entry: AtomicBool::new(false),
             addon_details_open: AtomicBool::new(false),
             guest_mode: AtomicBool::new(false),
+            auth_cancelled: AtomicBool::new(false),
             addons_search_query: Mutex::new(String::new()),
             event_modal_addon_manifest_url: Mutex::new(String::new()),
         }
@@ -89,6 +91,20 @@ impl AppUiState {
     #[must_use]
     pub fn guest_mode(&self) -> bool {
         self.guest_mode.load(Ordering::Acquire)
+    }
+
+    pub fn set_auth_cancelled(&self, cancelled: bool) {
+        self.auth_cancelled.store(cancelled, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn auth_cancelled(&self) -> bool {
+        self.auth_cancelled.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn take_auth_cancelled(&self) -> bool {
+        self.auth_cancelled.swap(false, Ordering::AcqRel)
     }
 
     pub fn set_addons_search_query(&self, query: String) {

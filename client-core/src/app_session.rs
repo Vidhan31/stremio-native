@@ -254,6 +254,8 @@ impl ProfileController {
                     metadata_enrichment::clear();
                     community_addons.reset_for_profile_switch();
                     crate::models::addons::clear_pending_order();
+                    ui_state.set_guest_mode(false);
+                    ui_state.set_auth_cancelled(false);
                     ui.emit(UiEvent::ProfileSwitchedCleanup);
                     let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
                     ui.emit(UiEvent::NavigationChanged(transition.after));
@@ -1460,12 +1462,20 @@ pub struct WindowController {
 impl WindowController {
     /// Synchronizes library, addons, profile, and notifications when the window regains focus.
     pub fn dispatch_focus_sync(&self) {
+        let has_auth = self
+            .runtime
+            .model()
+            .ok()
+            .is_some_and(|model| model.ctx.profile.auth.is_some());
         for action in [
-            ActionCtx::PullAddonsFromAPI,
-            ActionCtx::PullUserFromAPI { token: None },
-            ActionCtx::SyncLibraryWithAPI,
-            ActionCtx::PullNotifications,
-        ] {
+            Some(ActionCtx::PullAddonsFromAPI),
+            has_auth.then_some(ActionCtx::PullUserFromAPI { token: None }),
+            has_auth.then_some(ActionCtx::SyncLibraryWithAPI),
+            has_auth.then_some(ActionCtx::PullNotifications),
+        ]
+        .into_iter()
+        .flatten()
+        {
             self.runtime.dispatch(RuntimeAction {
                 field: Some(AppModelField::Ctx),
                 action: Action::Ctx(action),

@@ -1,0 +1,185 @@
+#pragma once
+
+#include <QImage>
+#include <QMetaType>
+#include <QString>
+#include <QStringList>
+#include <QVector>
+
+#include <cstdint>
+
+namespace stremio::qt {
+
+struct ProfileEntry {
+    QString id;
+    QString name;
+    QString avatar;
+    QString role;
+    bool hasPin = false;
+};
+
+struct AuthState {
+    bool authenticated = false;
+    bool guest = false;
+    QString email;
+    QString avatarLetter;
+    QString avatarUrl;
+    QImage avatarImage;
+};
+
+struct NavigationSnapshotState {
+    int activeTab = 0;
+    bool showDetails = false;
+    bool showPlayer = false;
+    bool showAddonDetails = false;
+    bool canGoBack = false;
+    bool canGoForward = false;
+    QString searchQuery;
+    QString discoverPreviewId;
+    QString detailsMediaId;
+};
+
+struct MediaCardEntry {
+    QString mediaId;
+    QString mediaType;
+    QString videoId;
+    QString title;
+    QString posterUrl;
+    QString description;
+    bool showCheckmark = false;
+    bool showProgress = false;
+    float progressValue = 0.0F;
+    int newVideos = 0;
+    bool canPlay = false;
+};
+
+struct BoardSectionEntry {
+    QString title;
+    QString rType;
+    QString catalogId;
+    QString addonBase;
+    int catalogIndex = 0;
+    bool loading = false;
+    QString errorMessage;
+    QVector<MediaCardEntry> items;
+    bool isContinueWatching = false;
+    QString posterShape;
+};
+
+struct BoardSyncState {
+    bool showServerWarning = false;
+    QVector<MediaCardEntry> continueWatching;
+    QVector<BoardSectionEntry> sections;
+};
+
+struct DiscoverExtraOptionEntry {
+    QString extraName;
+    QString extraLabel;
+    QString value;
+    QString label;
+    bool selected = false;
+};
+
+struct DiscoverSyncState {
+    bool hasNextPage = false;
+    QStringList types;
+    QString activeType;
+    QStringList catalogs;
+    QString activeCatalog;
+    QStringList genres;
+    QString activeGenre;
+    QVector<DiscoverExtraOptionEntry> extraOptions;
+    bool selectedAddonInstalled = false;
+    QString selectedAddonName;
+    int columnCount = 5;
+    QVector<MediaCardEntry> items;
+};
+
+struct EpisodeEntry {
+    QString episodeId;
+    QString title;
+    QString released;
+    QString thumbnailUrl;
+    int season = 0;
+    int episodeNum = 0;
+    bool isUpcoming = false;
+    bool isWatched = false;
+    bool isScheduled = false;
+    float progress = 0.0F;
+    bool canPlay = false;
+};
+
+struct DetailsSyncState {
+    QString mediaId;
+    bool isPreview = false;
+    QString shareUrl;
+    QString title;
+    QString description;
+    QString year;
+    QString runtime;
+    QString rating;
+    QString posterUrl;
+    QString logoUrl;
+    QString backgroundUrl;
+    bool hasTrailer = false;
+    QStringList genres;
+    QStringList cast;
+    QStringList directors;
+    bool isInLibrary = false;
+    bool isWatched = false;
+    bool notificationsEnabled = false;
+    bool isSeries = false;
+    bool routeReset = false;
+    QVector<int> seasons;
+    int activeSeason = -1;
+    int activeEpisodeIdx = -1;
+    bool hasEpisodes = false;
+    QVector<EpisodeEntry> episodes;
+    std::uint64_t filterRevision = 0;
+    std::uint64_t routeRevision = 0;
+};
+
+struct StreamEntry {
+    QString streamId;
+    QString name;
+    QString description;
+    QString provider;
+    QString thumbnailUrl;
+    float progress = 0.0F;
+    int score = 0;
+    QStringList scoreReasons;
+    QString scoreSummary;
+    bool filtered = false;
+};
+
+struct RatingsEntry {
+    QString mediaId;
+    QString rottenTomatoes;
+    QString metacritic;
+    QString letterboxd;
+    QString anilist;
+    QString kitsu;
+};
+
+struct PlayerOpeningEntry {
+    QString title;
+    QString streamName;
+    bool isSeries = false;
+    QString activeVideoId;
+};
+
+struct SearchSuggestionEntry {
+    QString mediaId;
+    QString mediaType;
+    QString title;
+    QString releaseInfo;
+    QString posterUrl;
+};
+
+struct SearchResultsSyncState {
+    int catalogCount = 0;
+    bool loading = false;
+    QVector<BoardSectionEntry> sections;
+};
+
+} // namespace stremio::qt

@@ -10,3 +10,7 @@ extend-exclude = [
   "vcpkg_installed/**",
   "Cargo.lock",
 ]
+
+[default.extend-words]
+# Qt's Q_INVOKABLE macro; without this the hook rewrites it to Q_INVOCABLE.
+invokable = "invokable"

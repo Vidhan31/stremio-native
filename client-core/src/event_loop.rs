@@ -3,7 +3,10 @@ use std::sync::{Arc, Mutex};
 use core_env::DesktopEnv;
 use futures::StreamExt;
 use stremio_core::{
-    models::common::Loadable,
+    models::{
+        common::Loadable,
+        ctx::{CtxError, OtherError},
+    },
     runtime::{
         Runtime, RuntimeAction, RuntimeEvent,
         msg::{Action, ActionCtx, Event},
@@ -271,7 +274,7 @@ pub fn start_event_loop(
                                 }
                             }
                             Ok(RuntimeEvent::CoreEvent(event)) => {
-                                handle_core_event(event, &ui);
+                                handle_core_event(event, &runtime, &ui, &ui_state);
                             }
                             Err(_) => break,
                         }
@@ -873,17 +876,268 @@ pub fn start_event_loop(
                         "core state projected and emitted"
                     );
                 }
-                RuntimeEvent::CoreEvent(event) => handle_core_event(event, &ui),
+                RuntimeEvent::CoreEvent(event) => {
+                    handle_core_event(event, &runtime, &ui, &ui_state)
+                }
             }
         }
     })
 }
 
-fn handle_core_event(event: Event, ui: &UiHandle) {
-    if let Event::Error { error, .. } = &event {
-        tracing::warn!("core error event received");
-        ui.emit(UiEvent::CoreError(format!("{error:?}")));
-    } else {
-        tracing::debug!("core event received");
+fn format_ctx_error(error: &CtxError) -> String {
+    match error {
+        CtxError::API(api) => {
+            if api.message.trim().is_empty() {
+                format!("Request failed (error code {})", api.code)
+            } else {
+                api.message.clone()
+            }
+        }
+        CtxError::Env(env) => env.message(),
+        CtxError::Other(other) => other.message(),
+    }
+}
+
+fn handle_core_event(
+    event: Event,
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: &UiHandle,
+    ui_state: &AppUiState,
+) {
+    match &event {
+        Event::UserAuthenticated { .. } => {
+            if ui_state.take_auth_cancelled() {
+                tracing::info!("ignoring late authentication completion after user cancellation");
+                runtime.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::Ctx(ActionCtx::Logout),
+                });
+                ui.emit(UiEvent::AuthLoading(false));
+            }
+        }
+        Event::Error { error, source } => match source.as_ref() {
+            Event::UserAuthenticated { .. } => {
+                if ui_state.take_auth_cancelled() {
+                    tracing::debug!("ignoring authentication error after cancellation");
+                    ui.emit(UiEvent::AuthLoading(false));
+                    return;
+                }
+                let message = format_ctx_error(error);
+                tracing::warn!(%message, "authentication error received");
+                ui.emit(UiEvent::AuthError(message));
+            }
+            Event::SessionDeleted { .. } => {
+                tracing::warn!(
+                    error = %format_ctx_error(error),
+                    "remote session deletion failed during logout; local session cleared"
+                );
+            }
+            Event::UserPulledFromAPI { .. } => {
+                if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) {
+                    tracing::debug!("ignored user pull while logged out");
+                    return;
+                }
+                let message = format_ctx_error(error);
+                tracing::warn!(%message, "user pull failed");
+                if matches!(error, CtxError::API(api) if api.code == 1) {
+                    ui.emit(UiEvent::AuthError(
+                        "Your session has expired. Please log in again.".to_owned(),
+                    ));
+                } else {
+                    ui.emit(UiEvent::CoreError(message));
+                }
+            }
+            Event::UserPushedToAPI { .. }
+                if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) =>
+            {
+                tracing::debug!("ignored user push while logged out");
+            }
+            _ => {
+                let message = format_ctx_error(error);
+                tracing::warn!(%message, "core error event received");
+                ui.emit(UiEvent::CoreError(message));
+            }
+        },
+        _ => {
+            tracing::debug!("core event received");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use stremio_core::{
+        models::ctx::{CtxError, OtherError},
+        runtime::{EnvError, Runtime, msg::Event},
+        types::{
+            api::{APIError, AuthRequest},
+            profile::AuthKey,
+        },
+    };
+
+    use super::{format_ctx_error, handle_core_event};
+    use crate::{
+        app_model::AppModel,
+        ui::{UiEvent, UiHandle, UiSink},
+        ui_state::AppUiState,
+    };
+
+    struct RecordingSink(Arc<Mutex<Vec<UiEvent>>>);
+
+    impl UiSink for RecordingSink {
+        fn send(&self, event: UiEvent) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+        }
+
+        fn quit(&self) {}
+    }
+
+    fn test_runtime() -> Arc<Runtime<core_env::DesktopEnv, AppModel>> {
+        use stremio_core::{
+            models::{ctx::Ctx, streaming_server::StreamingServer},
+            types::{
+                events::DismissedEventsBucket, library::LibraryBucket,
+                notifications::NotificationsBucket, profile::Profile,
+                search_history::SearchHistoryBucket, server_urls::ServerUrlsBucket,
+                streams::StreamsBucket,
+            },
+        };
+        let profile = Profile::default();
+        let uid = profile.uid();
+        let (streaming_server, _) = StreamingServer::new::<core_env::DesktopEnv>(&profile);
+        let model = AppModel {
+            ctx: Ctx::new(
+                profile,
+                LibraryBucket::new(uid.clone(), vec![]),
+                StreamsBucket::new(uid.clone()),
+                ServerUrlsBucket::new::<core_env::DesktopEnv>(uid.clone()),
+                NotificationsBucket::new::<core_env::DesktopEnv>(uid.clone(), vec![]),
+                SearchHistoryBucket::new(uid.clone()),
+                DismissedEventsBucket::new(uid),
+            ),
+            auth_link: Default::default(),
+            data_export: Default::default(),
+            continue_watching_preview: Default::default(),
+            board: Default::default(),
+            discover: Default::default(),
+            library: Default::default(),
+            continue_watching: Default::default(),
+            search: Default::default(),
+            local_search: Default::default(),
+            calendar: Default::default(),
+            meta_details: Default::default(),
+            player: Default::default(),
+            remote_addons: Default::default(),
+            installed_addons: Default::default(),
+            addon_details: Default::default(),
+            streaming_server,
+        };
+        let (runtime, _rx) = Runtime::<core_env::DesktopEnv, _>::new(model, vec![], 16);
+        Arc::new(runtime)
+    }
+
+    #[test]
+    fn formats_ctx_errors_without_rust_debug_syntax() {
+        let api_error = CtxError::API(APIError {
+            code: 2,
+            message: "Invalid password".to_owned(),
+        });
+        let env_error = CtxError::Env(EnvError::StorageUnavailable);
+        let other_error = CtxError::Other(OtherError::UserNotLoggedIn);
+
+        assert_eq!(format_ctx_error(&api_error), "Invalid password");
+        assert_eq!(format_ctx_error(&env_error), "Storage is not available");
+        assert_eq!(format_ctx_error(&other_error), "User is not logged in");
+    }
+
+    #[test]
+    fn routes_auth_errors_to_auth_error_and_ignores_offline_logout() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = AppUiState::new();
+        let runtime = test_runtime();
+
+        handle_core_event(
+            Event::Error {
+                error: CtxError::API(APIError {
+                    code: 2,
+                    message: "Wrong password".to_owned(),
+                }),
+                source: Box::new(Event::UserAuthenticated {
+                    auth_request: AuthRequest::Login {
+                        email: "viewer@example.com".to_owned(),
+                        password: String::new(),
+                        facebook: false,
+                    },
+                }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        handle_core_event(
+            Event::Error {
+                error: CtxError::Env(EnvError::Fetch("offline".to_owned())),
+                source: Box::new(Event::SessionDeleted {
+                    auth_key: AuthKey("expired".to_owned()),
+                }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        handle_core_event(
+            Event::Error {
+                error: CtxError::Other(OtherError::UserNotLoggedIn),
+                source: Box::new(Event::UserPulledFromAPI { uid: None }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 1);
+        assert!(matches!(&recorded[0], UiEvent::AuthError(msg) if msg == "Wrong password"));
+    }
+
+    #[test]
+    fn suppresses_stale_auth_error_after_cancellation() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = AppUiState::new();
+        ui_state.set_auth_cancelled(true);
+        let runtime = test_runtime();
+
+        handle_core_event(
+            Event::Error {
+                error: CtxError::Env(EnvError::Fetch("timed out".to_owned())),
+                source: Box::new(Event::UserAuthenticated {
+                    auth_request: AuthRequest::Login {
+                        email: "viewer@example.com".to_owned(),
+                        password: String::new(),
+                        facebook: false,
+                    },
+                }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 1);
+        assert!(matches!(recorded[0], UiEvent::AuthLoading(false)));
     }
 }

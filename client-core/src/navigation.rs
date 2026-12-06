@@ -144,6 +144,10 @@ impl NavigationSnapshot {
         matches!(self.routes.last(), Some(Route::AddonDetails { .. }))
     }
 
+    pub fn can_go_back(&self) -> bool {
+        self.routes.len() > 1
+    }
+
     pub fn details_presentation(&self, media_id: &str) -> Option<DetailsPresentation> {
         if self.routes.iter().rev().any(
             |route| matches!(route, Route::Details { media_id: expected } if expected == media_id),
@@ -204,6 +208,10 @@ impl NavigationController {
 
     pub fn is_player_visible(&self) -> bool {
         self.read_state().show_player()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.lock_forward_history().is_empty()
     }
 
     pub fn details_presentation(&self, media_id: &str) -> Option<DetailsPresentation> {

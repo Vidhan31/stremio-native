@@ -1,138 +1,342 @@
 #include "BridgeClient.h"
 
 #include "BridgeCallbacks.h"
+#include "StremioImageProvider.h"
 #include "qt_bridge_cxx/lib.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QMetaObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QThread>
-#include <QVariantMap>
 
 #include <atomic>
-#include <cstddef>
-#include <exception>
-#include <mutex>
+#include <cstdint>
 #include <optional>
-#include <unordered_map>
 #include <utility>
 
 namespace stremio::qt {
 
-struct CallbackAccess {
-    static void invokeLoading(BridgeClient* client, std::size_t receiver, bool loading) {
-        client->handleRustLoading(receiver, loading);
-    }
-
-    static void invokeSessionStarted(BridgeClient* client, std::size_t receiver, bool ok, const QString& error) {
-        client->handleRustSessionStarted(receiver, ok, error);
-    }
-
-    static void invokeLocalProfilesUpdated(BridgeClient* client, std::size_t receiver, const QVariantList& profiles,
-                                           const QString& selectedId) {
-        client->handleRustLocalProfilesUpdated(receiver, profiles, selectedId);
-    }
-
-    static void invokeProfilePickerState(BridgeClient* client, std::size_t receiver, bool open, const QString& error) {
-        client->handleRustProfilePickerState(receiver, open, error);
-    }
-
-    static void invokeQuit(BridgeClient* client) { client->handleRustQuit(); }
-};
-
 namespace {
 
-struct ReceiverEntry {
-    std::mutex mutex;
-    BridgeClient* client = nullptr;
+struct CallbackGate {
+    explicit CallbackGate(BridgeClient* target)
+        : receiver(target) { }
+
+    BridgeClient* receiver = nullptr;
+    std::atomic<bool> alive {true};
+    QMutex imageProviderMutex;
+    StremioImageProvider* imageProvider = nullptr;
 };
 
-std::mutex& registryMutex() {
-    static std::mutex mutex;
-    return mutex;
+QString toQString(rust::Str value) {
+    return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
 }
 
-std::unordered_map<std::size_t, std::shared_ptr<ReceiverEntry>>& receiverRegistry() {
-    static std::unordered_map<std::size_t, std::shared_ptr<ReceiverEntry>> registry;
-    return registry;
+QString toQString(const rust::String& value) {
+    return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
 }
 
-std::size_t registerReceiver(BridgeClient* client) {
-    static std::atomic<std::size_t> nextToken {1};
-    const std::size_t token = nextToken.fetch_add(1, std::memory_order_relaxed);
-    auto entry = std::make_shared<ReceiverEntry>();
-    entry->client = client;
-
-    std::lock_guard<std::mutex> lock(registryMutex());
-    receiverRegistry().emplace(token, std::move(entry));
-    return token;
+QStringList toStringList(const rust::Vec<rust::String>& items) {
+    QStringList out;
+    out.reserve(static_cast<qsizetype>(items.size()));
+    for (const auto& item : items) {
+        out.append(toQString(item));
+    }
+    return out;
 }
 
-void unregisterReceiver(std::size_t token) {
-    if (token == 0) {
+QStringList toStringList(rust::Slice<const rust::String> items) {
+    QStringList out;
+    out.reserve(static_cast<qsizetype>(items.size()));
+    for (const auto& item : items) {
+        out.append(toQString(item));
+    }
+    return out;
+}
+
+QVector<MediaCardEntry> convertMediaCards(const rust::Vec<stremio::bridge::MediaCardData>& cards) {
+    QVector<MediaCardEntry> out;
+    out.reserve(static_cast<qsizetype>(cards.size()));
+    for (const auto& card : cards) {
+        out.append(MediaCardEntry {
+            .mediaId = toQString(card.id),
+            .mediaType = toQString(card.media_type),
+            .videoId = toQString(card.video_id),
+            .title = toQString(card.title),
+            .posterUrl = toQString(card.poster_url),
+            .description = toQString(card.description),
+            .showCheckmark = card.show_checkmark,
+            .showProgress = card.show_progress,
+            .progressValue = card.progress_value,
+            .newVideos = card.new_videos,
+            .canPlay = card.can_play,
+        });
+    }
+    return out;
+}
+
+QVector<BoardSectionEntry> convertBoardSections(const rust::Vec<stremio::bridge::BoardSectionData>& sections) {
+    QVector<BoardSectionEntry> out;
+    out.reserve(static_cast<qsizetype>(sections.size()));
+    for (const auto& sec : sections) {
+        out.append(BoardSectionEntry {
+            .title = toQString(sec.title),
+            .rType = toQString(sec.r_type),
+            .catalogId = toQString(sec.catalog_id),
+            .addonBase = toQString(sec.addon_base),
+            .catalogIndex = sec.catalog_index,
+            .loading = sec.loading,
+            .errorMessage = toQString(sec.error_message),
+            .items = convertMediaCards(sec.items),
+            .isContinueWatching = sec.is_continue_watching,
+            .posterShape = toQString(sec.poster_shape),
+        });
+    }
+    return out;
+}
+
+CallbackGate* fromReceiverToken(std::size_t token) {
+    return reinterpret_cast<CallbackGate*>(token);
+}
+
+template <typename Callback> void postToReceiver(std::size_t receiverToken, Callback&& callback) {
+    auto* gate = fromReceiverToken(receiverToken);
+    if (gate == nullptr || !gate->alive.load(std::memory_order_acquire)) {
         return;
     }
 
-    std::shared_ptr<ReceiverEntry> entry;
-    {
-        std::lock_guard<std::mutex> lock(registryMutex());
-        auto& registry = receiverRegistry();
-        if (const auto it = registry.find(token); it != registry.end()) {
-            entry = std::move(it->second);
-            registry.erase(it);
-        }
+    auto* client = gate->receiver;
+    if (client == nullptr) {
+        return;
     }
 
-    if (entry) {
-        std::lock_guard<std::mutex> entryLock(entry->mutex);
-        entry->client = nullptr;
-    }
-}
-
-std::shared_ptr<ReceiverEntry> lookupReceiver(std::size_t token) {
-    if (token == 0) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(registryMutex());
-    const auto& registry = receiverRegistry();
-    if (const auto it = registry.find(token); it != registry.end()) {
-        return it->second;
-    }
-    return nullptr;
-}
-
-QString fromRustString(const rust::String& value) {
-    return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
-}
-
-QString fromRustStr(rust::Str value) {
-    return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+    QMetaObject::invokeMethod(
+        client,
+        [gate, client, fn = std::forward<Callback>(callback)]() mutable {
+            if (!gate->alive.load(std::memory_order_acquire)) {
+                return;
+            }
+            fn(client);
+        },
+        Qt::QueuedConnection);
 }
 
 } // namespace
 
+struct CallbackAccess {
+    static void onLoading(std::size_t receiver, bool loading) {
+        postToReceiver(receiver, [loading](BridgeClient* client) { client->handleRustLoading(loading); });
+    }
+
+    static void onSessionStarted(std::size_t receiver, bool ok, const QString& error) {
+        postToReceiver(receiver, [ok, error](BridgeClient* client) { client->handleRustSessionStarted(ok, error); });
+    }
+
+    static void onQuit(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustQuit(); });
+    }
+
+    static void onShowWindow(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustShowWindow(); });
+    }
+
+    static void onErrorMessage(std::size_t receiver, const QString& message, bool isCoreError) {
+        postToReceiver(receiver, [message, isCoreError](BridgeClient* client) {
+            client->handleRustErrorMessage(message, isCoreError);
+        });
+    }
+
+    static void onServerStatus(std::size_t receiver, const QString& url, const QString& status) {
+        postToReceiver(receiver, [url, status](BridgeClient* client) { client->handleRustServerStatus(url, status); });
+    }
+
+    static void onProfileSwitchedCleanup(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustProfileSwitchedCleanup(); });
+    }
+
+    static void onSelectTab(std::size_t receiver, int tab) {
+        postToReceiver(receiver, [tab](BridgeClient* client) { client->handleRustSelectTab(tab); });
+    }
+
+    static void onLocalProfiles(std::size_t receiver, const QVector<ProfileEntry>& profiles,
+                                const QString& selectedId) {
+        postToReceiver(receiver, [profiles, selectedId](BridgeClient* client) {
+            client->handleRustLocalProfilesUpdated(profiles, selectedId);
+        });
+    }
+
+    static void onProfilePickerState(std::size_t receiver, bool open, const QString& error) {
+        postToReceiver(receiver,
+                       [open, error](BridgeClient* client) { client->handleRustProfilePickerState(open, error); });
+    }
+
+    static void onAuthUpdated(std::size_t receiver, const AuthState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustAuthUpdated(state); });
+    }
+
+    static void onAuthLoading(std::size_t receiver, bool loading) {
+        postToReceiver(receiver, [loading](BridgeClient* client) { client->handleRustAuthLoading(loading); });
+    }
+
+    static void onAuthError(std::size_t receiver, const QString& error) {
+        postToReceiver(receiver, [error](BridgeClient* client) { client->handleRustAuthError(error); });
+    }
+
+    static void onGuestLogin(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustGuestLogin(); });
+    }
+
+    static void onLoggedOut(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustLoggedOut(); });
+    }
+
+    static void onNavigationChanged(std::size_t receiver, const NavigationSnapshotState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustNavigationChanged(state); });
+    }
+
+    static void onBoardSynced(std::size_t receiver, const BoardSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustBoardSynced(state); });
+    }
+
+    static void onDiscoverSynced(std::size_t receiver, const DiscoverSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustDiscoverSynced(state); });
+    }
+
+    static void onDiscoverHasNextPage(std::size_t receiver, bool hasNextPage) {
+        postToReceiver(receiver,
+                       [hasNextPage](BridgeClient* client) { client->handleRustDiscoverHasNextPage(hasNextPage); });
+    }
+
+    static void onDiscoverResetScroll(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustDiscoverResetScroll(); });
+    }
+
+    static void onDetailsLoading(std::size_t receiver, bool loading) {
+        postToReceiver(receiver, [loading](BridgeClient* client) { client->handleRustDetailsLoading(loading); });
+    }
+
+    static void onDetailsSynced(std::size_t receiver, const DetailsSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustDetailsSynced(state); });
+    }
+
+    static void onDetailsLibraryFlags(std::size_t receiver, bool isInLibrary, bool isWatched,
+                                      bool notificationsEnabled) {
+        postToReceiver(receiver, [isInLibrary, isWatched, notificationsEnabled](BridgeClient* client) {
+            client->handleRustDetailsLibraryFlags(isInLibrary, isWatched, notificationsEnabled);
+        });
+    }
+
+    static void onDetailsActiveSeason(std::size_t receiver, int season) {
+        postToReceiver(receiver, [season](BridgeClient* client) { client->handleRustDetailsActiveSeason(season); });
+    }
+
+    static void onDetailsTrailerId(std::size_t receiver, const QString& id) {
+        postToReceiver(receiver, [id](BridgeClient* client) { client->handleRustDetailsTrailerId(id); });
+    }
+
+    static void onStreamsSynced(std::size_t receiver, const QVector<StreamEntry>& streams,
+                                const QStringList& providers) {
+        postToReceiver(receiver, [streams, providers](BridgeClient* client) {
+            client->handleRustStreamsSynced(streams, providers);
+        });
+    }
+
+    static void onDetailsStreamLoadingCount(std::size_t receiver, int count) {
+        postToReceiver(receiver, [count](BridgeClient* client) { client->handleRustDetailsStreamLoadingCount(count); });
+    }
+
+    static void onRankingSettings(std::size_t receiver, const QString& mode, bool showFiltered) {
+        postToReceiver(receiver, [mode, showFiltered](BridgeClient* client) {
+            client->handleRustRankingSettings(mode, showFiltered);
+        });
+    }
+
+    static void onRatingsCleared(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustRatingsCleared(); });
+    }
+
+    static void onRatingsUpdated(std::size_t receiver, const RatingsEntry& ratings) {
+        postToReceiver(receiver, [ratings](BridgeClient* client) { client->handleRustRatingsUpdated(ratings); });
+    }
+
+    static void onPlayerOpening(std::size_t receiver, const PlayerOpeningEntry& data) {
+        postToReceiver(receiver, [data](BridgeClient* client) { client->handleRustPlayerOpening(data); });
+    }
+
+    static void onSearchLocalSynced(std::size_t receiver, const QVector<SearchSuggestionEntry>& suggestions) {
+        postToReceiver(receiver,
+                       [suggestions](BridgeClient* client) { client->handleRustSearchLocalSynced(suggestions); });
+    }
+
+    static void onSearchSubmitted(std::size_t receiver, const QString& query) {
+        postToReceiver(receiver, [query](BridgeClient* client) { client->handleRustSearchSubmitted(query); });
+    }
+
+    static void onSearchResultsSynced(std::size_t receiver, const SearchResultsSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustSearchResultsSynced(state); });
+    }
+
+    static void onImageFetched(std::size_t receiver, std::uint64_t requestId, bool ok, std::uint32_t width,
+                               std::uint32_t height, const QByteArray& rgba, const QString& error) {
+        auto* gate = fromReceiverToken(receiver);
+        if (gate == nullptr || !gate->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+        {
+            const QMutexLocker lock(&gate->imageProviderMutex);
+            if (gate->imageProvider != nullptr) {
+                gate->imageProvider->deliverResult(requestId, ok, width, height, rgba, error);
+                return;
+            }
+        }
+        postToReceiver(receiver, [requestId, ok, width, height, rgba, error](BridgeClient* client) {
+            client->handleRustImageFetched(requestId, ok, width, height, rgba, error);
+        });
+    }
+};
+
 struct BridgeClient::Impl {
+    explicit Impl(BridgeClient* owner)
+        : callbackGate(std::make_unique<CallbackGate>(owner)) { }
+
+    std::unique_ptr<CallbackGate> callbackGate;
+    mutable QMutex sessionMutex;
     std::optional<rust::Box<stremio::bridge::SessionHandle>> session;
-    std::size_t receiverToken = 0;
-    bool shuttingDown = false;
+    std::optional<float> pendingLogicalWidth;
+
+    std::optional<QVector<ProfileEntry>> lastProfiles;
+    QString lastSelectedProfileId;
+    std::optional<std::pair<bool, QString>> lastPickerState;
+    std::optional<AuthState> lastAuth;
+    std::optional<NavigationSnapshotState> lastNav;
+    std::optional<BoardSyncState> lastBoard;
+    std::optional<DiscoverSyncState> lastDiscover;
+    std::optional<DetailsSyncState> lastDetails;
+    std::optional<QVector<StreamEntry>> lastStreams;
+    QStringList lastProviders;
+    std::optional<SearchResultsSyncState> lastSearchResults;
 };
 
 BridgeClient::BridgeClient(QObject* parent)
     : QObject(parent)
-    , m_impl(std::make_unique<Impl>())
-    , m_sessionStatus(QStringLiteral("Session not started")) {
+    , m_impl(std::make_unique<Impl>(this))
+    , m_sessionStatus(QStringLiteral("Idle")) {
     const auto info = stremio::bridge::bridge_info();
-    m_bridgeVersion = fromRustString(info.version);
-    m_rustTarget = fromRustString(info.target);
-    m_greeting = fromRustString(info.greeting);
-    m_lastPong = ping(QStringLiteral("Qt 6.12 ready"));
-
-    if (QCoreApplication* app = QCoreApplication::instance()) {
-        connect(app, &QCoreApplication::aboutToQuit, this, [this]() { shutdownSession(); }, Qt::DirectConnection);
-    }
+    m_bridgeVersion = toQString(info.version);
+    m_rustTarget = toQString(info.target);
+    m_greeting = toQString(info.greeting);
+    m_lastPong = ping(QStringLiteral("Qt 6.12"));
 }
 
 BridgeClient::~BridgeClient() {
+    m_sessionReady = false;
+    m_impl->callbackGate->alive.store(false, std::memory_order_release);
+    {
+        const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
+        m_impl->callbackGate->imageProvider = nullptr;
+    }
     shutdownSession();
 }
 
@@ -176,166 +380,445 @@ QString BridgeClient::sessionError() const {
     return m_sessionError;
 }
 
-bool BridgeClient::profilePickerOpen() const {
-    return m_profilePickerOpen;
+QString BridgeClient::globalError() const {
+    return m_globalError;
 }
 
-QString BridgeClient::profilePickerError() const {
-    return m_profilePickerError;
+QString BridgeClient::serverUrl() const {
+    return m_serverUrl;
 }
 
-QVariantList BridgeClient::localProfiles() const {
-    return m_localProfiles;
-}
-
-QString BridgeClient::selectedProfileId() const {
-    return m_selectedProfileId;
+QString BridgeClient::serverStatus() const {
+    return m_serverStatus;
 }
 
 QString BridgeClient::ping(const QString& message) {
-    const QByteArray utf8 = message.toUtf8();
-    const rust::Str rustStr(utf8.constData(), static_cast<std::size_t>(utf8.size()));
-    const QString reply = fromRustString(stremio::bridge::ping(rustStr));
-    if (reply != m_lastPong) {
-        m_lastPong = reply;
-        emit lastPongChanged();
-    }
-    return reply;
+    const std::string utf8 = message.toStdString();
+    const rust::String reply = stremio::bridge::ping(utf8);
+    m_lastPong = toQString(reply);
+    emit lastPongChanged();
+    return m_lastPong;
 }
 
 void BridgeClient::startSession() {
-    if (m_impl->session.has_value() || m_impl->shuttingDown) {
-        return;
+    {
+        const QMutexLocker lock(&m_impl->sessionMutex);
+        if (m_impl->session.has_value()) {
+            return;
+        }
     }
 
-    m_sessionShutDown = false;
+    m_loading = true;
+    m_loadingUiThreadVerified = false;
     m_sessionReady = false;
-    m_sessionError.clear();
-    m_profilePickerOpen = false;
-    m_profilePickerError.clear();
+    m_sessionShutDown = false;
     m_sessionStatus = QStringLiteral("Starting AppSession...");
-    emit profilePickerChanged();
+    m_sessionError.clear();
+    m_impl->callbackGate->alive.store(true, std::memory_order_release);
+    emit loadingChanged();
     emit sessionStateChanged();
 
-    const std::size_t token = registerReceiver(this);
-    m_impl->receiverToken = token;
-
     try {
-        m_impl->session.emplace(stremio::bridge::start_session(token));
+        const auto receiverToken = reinterpret_cast<std::size_t>(m_impl->callbackGate.get());
+        auto started = stremio::bridge::start_session(receiverToken);
+        const std::optional<float> widthToSync = m_impl->pendingLogicalWidth;
+        {
+            const QMutexLocker lock(&m_impl->sessionMutex);
+            m_impl->session.emplace(std::move(started));
+        }
+        if (widthToSync.has_value()) {
+            withSession([width = *widthToSync](const auto& session) { session.set_logical_width(width); });
+        }
     } catch (const std::exception& error) {
-        unregisterReceiver(token);
-        m_impl->receiverToken = 0;
+        m_loading = false;
+        m_sessionReady = false;
+        m_sessionShutDown = true;
+        m_sessionStatus = QStringLiteral("Session startup failed");
         m_sessionError = QString::fromUtf8(error.what());
-        m_sessionStatus = QStringLiteral("Session failed to start: %1").arg(m_sessionError);
+        emit loadingChanged();
         emit sessionStateChanged();
     }
 }
 
-void BridgeClient::selectProfile(const QString& profileId, const QString& pin) {
-    if (!m_impl->session.has_value()) {
-        m_profilePickerError = QStringLiteral("Session is not active");
-        emit profilePickerChanged();
-        return;
-    }
-
-    const QByteArray profileUtf8 = profileId.toUtf8();
-    const QByteArray pinUtf8 = pin.toUtf8();
-    const rust::Str rustProfile(profileUtf8.constData(), static_cast<std::size_t>(profileUtf8.size()));
-    const rust::Str rustPin(pinUtf8.constData(), static_cast<std::size_t>(pinUtf8.size()));
-    try {
-        (*m_impl->session)->select_profile(rustProfile, rustPin);
-    } catch (const std::exception& error) {
-        m_profilePickerError = QString::fromUtf8(error.what());
-        emit profilePickerChanged();
-    }
-}
-
 void BridgeClient::shutdownSession() {
-    if (m_impl->shuttingDown) {
-        return;
+    std::optional<rust::Box<stremio::bridge::SessionHandle>> handleToShutdown;
+    {
+        const QMutexLocker lock(&m_impl->sessionMutex);
+        if (!m_impl->session.has_value()) {
+            if (!m_sessionShutDown) {
+                m_sessionReady = false;
+                m_sessionShutDown = true;
+                emit sessionStateChanged();
+            }
+            return;
+        }
+        handleToShutdown = std::move(m_impl->session);
+        m_impl->session.reset();
     }
-    m_impl->shuttingDown = true;
 
-    const std::size_t token = std::exchange(m_impl->receiverToken, 0);
-    unregisterReceiver(token);
+    m_sessionReady = false;
+    m_impl->callbackGate->alive.store(false, std::memory_order_release);
 
-    if (!m_impl->session.has_value()) {
-        m_impl->shuttingDown = false;
-        return;
-    }
-
-    auto session = std::move(*m_impl->session);
-    m_impl->session.reset();
-
+    QString shutdownError;
     try {
-        stremio::bridge::shutdown_session(std::move(session));
-        m_sessionReady = false;
-        m_sessionShutDown = true;
-        m_sessionStatus = QStringLiteral("AppSession shut down cleanly");
+        stremio::bridge::shutdown_session(std::move(*handleToShutdown));
     } catch (const std::exception& error) {
-        m_sessionReady = false;
-        m_sessionShutDown = true;
-        m_sessionError = QString::fromUtf8(error.what());
-        m_sessionStatus = QStringLiteral("Session shutdown reported error: %1").arg(m_sessionError);
+        shutdownError = QString::fromUtf8(error.what());
     }
 
-    m_impl->shuttingDown = false;
-    if (m_profilePickerOpen || !m_profilePickerError.isEmpty()) {
-        m_profilePickerOpen = false;
-        m_profilePickerError.clear();
-        emit profilePickerChanged();
+    m_loading = false;
+    m_sessionReady = false;
+    m_sessionShutDown = true;
+    m_sessionStatus = shutdownError.isEmpty() ? QStringLiteral("Session stopped") : QStringLiteral("Shutdown failed");
+    if (!shutdownError.isEmpty()) {
+        m_sessionError = shutdownError;
     }
+    emit loadingChanged();
     emit sessionStateChanged();
 }
 
-void BridgeClient::handleRustLoading(std::size_t receiver, bool loading) {
-    if (receiver != m_impl->receiverToken) {
-        return;
+void BridgeClient::clearGlobalError() {
+    if (!m_globalError.isEmpty()) {
+        m_globalError.clear();
+        emit globalErrorChanged();
     }
-    const bool onUiThread = (QThread::currentThread() == thread());
+}
+
+void BridgeClient::openExternalUrl(const QString& url) {
+    const QByteArray utf8 = url.toUtf8();
+    withActiveSession([&utf8](const auto& session) {
+        session.open_external_url(rust::Str(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+    });
+}
+
+void BridgeClient::playClipboardUrl() {
+    withActiveSession([](const auto& session) { session.play_clipboard_url(); });
+}
+
+void BridgeClient::dispatchFocusSync() {
+    withActiveSession([](const auto& session) { session.dispatch_focus_sync(); });
+}
+
+void BridgeClient::setLogicalWidth(float width) {
+    m_impl->pendingLogicalWidth = width;
+    withSession([width](const auto& session) { session.set_logical_width(width); });
+}
+
+void BridgeClient::setImageProvider(StremioImageProvider* provider) {
+    const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
+    m_impl->callbackGate->imageProvider = provider;
+    if (provider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {
+        provider->setAvatarImage(m_impl->lastAuth->avatarImage);
+    }
+}
+
+bool BridgeClient::requestImageAsync(std::uint64_t requestId, const QString& url) {
+    const QMutexLocker lock(&m_impl->sessionMutex);
+    if (!m_impl->session.has_value()) {
+        return false;
+    }
+    try {
+        const auto receiverToken = reinterpret_cast<std::size_t>(m_impl->callbackGate.get());
+        const QByteArray utf8 = url.toUtf8();
+        (*m_impl->session)
+            ->fetch_image(receiverToken, requestId, rust::Str(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool BridgeClient::withSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const {
+    const QMutexLocker lock(&m_impl->sessionMutex);
+    if (!m_impl->session.has_value()) {
+        return false;
+    }
+    try {
+        action(**m_impl->session);
+        return true;
+    } catch (const std::exception& error) {
+        const QString err = QString::fromUtf8(error.what());
+        auto* mutableThis = const_cast<BridgeClient*>(this);
+        QMetaObject::invokeMethod(
+            mutableThis,
+            [mutableThis, err]() {
+                mutableThis->m_globalError = err;
+                emit mutableThis->globalErrorChanged();
+            },
+            Qt::QueuedConnection);
+        return false;
+    }
+}
+
+bool BridgeClient::withActiveSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const {
+    if (!m_sessionReady) {
+        return false;
+    }
+    return withSession(action);
+}
+
+void BridgeClient::replayProfilesState() const {
+    if (m_impl->lastProfiles.has_value()) {
+        emit const_cast<BridgeClient*>(this)->localProfilesUpdated(*m_impl->lastProfiles,
+                                                                   m_impl->lastSelectedProfileId);
+    }
+    if (m_impl->lastPickerState.has_value()) {
+        emit const_cast<BridgeClient*>(this)->profilePickerStateUpdated(m_impl->lastPickerState->first,
+                                                                        m_impl->lastPickerState->second);
+    }
+}
+
+void BridgeClient::replayAuthState() const {
+    if (m_impl->lastAuth.has_value()) {
+        emit const_cast<BridgeClient*>(this)->authUpdated(*m_impl->lastAuth);
+    }
+}
+
+void BridgeClient::replayNavigationState() const {
+    if (m_impl->lastNav.has_value()) {
+        emit const_cast<BridgeClient*>(this)->navigationChanged(*m_impl->lastNav);
+    }
+}
+
+void BridgeClient::replayBoardState() const {
+    if (m_impl->lastBoard.has_value()) {
+        emit const_cast<BridgeClient*>(this)->boardSynced(*m_impl->lastBoard);
+    }
+}
+
+void BridgeClient::replayDiscoverState() const {
+    if (m_impl->lastDiscover.has_value()) {
+        emit const_cast<BridgeClient*>(this)->discoverSynced(*m_impl->lastDiscover);
+    }
+}
+
+void BridgeClient::replayDetailsState() const {
+    if (m_impl->lastDetails.has_value()) {
+        emit const_cast<BridgeClient*>(this)->detailsSynced(*m_impl->lastDetails);
+    }
+    if (m_impl->lastStreams.has_value()) {
+        emit const_cast<BridgeClient*>(this)->streamsSynced(*m_impl->lastStreams, m_impl->lastProviders);
+    }
+}
+
+void BridgeClient::replaySearchState() const {
+    if (m_impl->lastSearchResults.has_value()) {
+        emit const_cast<BridgeClient*>(this)->searchResultsSynced(*m_impl->lastSearchResults);
+    }
+}
+
+void BridgeClient::handleRustLoading(bool loading) {
     m_loading = loading;
-    m_loadingUiThreadVerified = onUiThread;
+    if (auto* app = QCoreApplication::instance()) {
+        m_loadingUiThreadVerified = QThread::currentThread() == app->thread();
+    } else {
+        m_loadingUiThreadVerified = QThread::currentThread() == thread();
+    }
     emit loadingChanged();
 }
 
-void BridgeClient::handleRustSessionStarted(std::size_t receiver, bool ok, const QString& error) {
-    if (receiver != m_impl->receiverToken) {
-        return;
+void BridgeClient::handleRustSessionStarted(bool ok, const QString& error) {
+    if (!ok) {
+        shutdownSession();
     }
-    if (ok) {
-        m_sessionReady = true;
-        m_sessionError.clear();
-        m_sessionStatus = QStringLiteral("AppSession running (Tokio + Turso + stream-server)");
-    } else {
-        m_sessionReady = false;
-        m_sessionError = error;
-        m_sessionStatus = QStringLiteral("AppSession startup failed: %1").arg(error);
+    m_loading = false;
+    m_sessionReady = ok;
+    m_sessionShutDown = !ok;
+    m_sessionStatus = ok ? QStringLiteral("AppSession ready") : QStringLiteral("AppSession failed");
+    m_sessionError = error;
+    if (ok && m_impl->pendingLogicalWidth.has_value()) {
+        withSession([width = *m_impl->pendingLogicalWidth](const auto& session) { session.set_logical_width(width); });
     }
+    emit loadingChanged();
     emit sessionStateChanged();
 }
 
-void BridgeClient::handleRustLocalProfilesUpdated(std::size_t receiver, const QVariantList& profiles,
-                                                  const QString& selectedId) {
-    if (receiver != m_impl->receiverToken) {
-        return;
-    }
-    m_localProfiles = profiles;
-    m_selectedProfileId = selectedId;
-    emit localProfilesChanged();
-}
-
-void BridgeClient::handleRustProfilePickerState(std::size_t receiver, bool open, const QString& error) {
-    if (receiver != m_impl->receiverToken) {
-        return;
-    }
-    m_profilePickerOpen = open;
-    m_profilePickerError = error;
-    emit profilePickerChanged();
-}
-
 void BridgeClient::handleRustQuit() {
-    shutdownSession();
     QCoreApplication::quit();
+}
+
+void BridgeClient::handleRustShowWindow() {
+    emit showWindowRequested();
+}
+
+void BridgeClient::handleRustErrorMessage(const QString& message, bool isCoreError) {
+    if (isCoreError && m_loading) {
+        m_loading = false;
+        emit loadingChanged();
+    }
+    m_globalError = message;
+    emit globalErrorChanged();
+}
+
+void BridgeClient::handleRustServerStatus(const QString& url, const QString& status) {
+    m_serverUrl = url;
+    m_serverStatus = status;
+    emit serverStatusChanged();
+}
+
+void BridgeClient::handleRustProfileSwitchedCleanup() {
+    m_impl->lastBoard.reset();
+    m_impl->lastDiscover.reset();
+    m_impl->lastDetails.reset();
+    m_impl->lastStreams.reset();
+    m_impl->lastProviders.clear();
+    m_impl->lastSearchResults.reset();
+    emit profileSwitchedCleanup();
+}
+
+void BridgeClient::handleRustSelectTab(int tab) {
+    emit selectTabRequested(tab);
+}
+
+void BridgeClient::handleRustLocalProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId) {
+    m_impl->lastProfiles = profiles;
+    m_impl->lastSelectedProfileId = selectedId;
+    emit localProfilesUpdated(profiles, selectedId);
+}
+
+void BridgeClient::handleRustProfilePickerState(bool open, const QString& error) {
+    m_impl->lastPickerState = std::make_pair(open, error);
+    emit profilePickerStateUpdated(open, error);
+}
+
+void BridgeClient::handleRustAuthUpdated(const AuthState& state) {
+    m_impl->lastAuth = state;
+    {
+        const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
+        if (m_impl->callbackGate->imageProvider != nullptr) {
+            m_impl->callbackGate->imageProvider->setAvatarImage(state.avatarImage);
+        }
+    }
+    emit authUpdated(state);
+}
+
+void BridgeClient::handleRustAuthLoading(bool loading) {
+    emit authLoadingChanged(loading);
+}
+
+void BridgeClient::handleRustAuthError(const QString& error) {
+    emit authErrorReceived(error);
+}
+
+void BridgeClient::handleRustGuestLogin() {
+    if (m_impl->lastAuth.has_value()) {
+        m_impl->lastAuth->guest = true;
+        m_impl->lastAuth->authenticated = false;
+    }
+    emit guestLoginActivated();
+}
+
+void BridgeClient::handleRustLoggedOut() {
+    m_impl->lastAuth = AuthState {};
+    {
+        const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
+        if (m_impl->callbackGate->imageProvider != nullptr) {
+            m_impl->callbackGate->imageProvider->setAvatarImage({});
+        }
+    }
+    emit loggedOut();
+}
+
+void BridgeClient::handleRustNavigationChanged(const NavigationSnapshotState& state) {
+    m_impl->lastNav = state;
+    emit navigationChanged(state);
+}
+
+void BridgeClient::handleRustBoardSynced(const BoardSyncState& state) {
+    m_impl->lastBoard = state;
+    emit boardSynced(state);
+}
+
+void BridgeClient::handleRustDiscoverSynced(const DiscoverSyncState& state) {
+    m_impl->lastDiscover = state;
+    emit discoverSynced(state);
+}
+
+void BridgeClient::handleRustDiscoverHasNextPage(bool hasNextPage) {
+    if (m_impl->lastDiscover.has_value()) {
+        m_impl->lastDiscover->hasNextPage = hasNextPage;
+    }
+    emit discoverHasNextPageChanged(hasNextPage);
+}
+
+void BridgeClient::handleRustDiscoverResetScroll() {
+    emit discoverResetScroll();
+}
+
+void BridgeClient::handleRustDetailsLoading(bool loading) {
+    emit detailsLoadingChanged(loading);
+}
+
+void BridgeClient::handleRustDetailsSynced(const DetailsSyncState& state) {
+    m_impl->lastDetails = state;
+    emit detailsSynced(state);
+}
+
+void BridgeClient::handleRustDetailsLibraryFlags(bool isInLibrary, bool isWatched, bool notificationsEnabled) {
+    if (m_impl->lastDetails.has_value()) {
+        m_impl->lastDetails->isInLibrary = isInLibrary;
+        m_impl->lastDetails->isWatched = isWatched;
+        m_impl->lastDetails->notificationsEnabled = notificationsEnabled;
+    }
+    emit detailsLibraryFlagsUpdated(isInLibrary, isWatched, notificationsEnabled);
+}
+
+void BridgeClient::handleRustDetailsActiveSeason(int season) {
+    if (m_impl->lastDetails.has_value()) {
+        m_impl->lastDetails->activeSeason = season;
+    }
+    emit detailsActiveSeasonChanged(season);
+}
+
+void BridgeClient::handleRustDetailsTrailerId(const QString& selectionId) {
+    emit detailsTrailerIdUpdated(selectionId);
+}
+
+void BridgeClient::handleRustStreamsSynced(const QVector<StreamEntry>& streams, const QStringList& providers) {
+    m_impl->lastStreams = streams;
+    m_impl->lastProviders = providers;
+    emit streamsSynced(streams, providers);
+}
+
+void BridgeClient::handleRustDetailsStreamLoadingCount(int count) {
+    emit detailsStreamLoadingCountChanged(count);
+}
+
+void BridgeClient::handleRustRankingSettings(const QString& mode, bool showFiltered) {
+    emit rankingSettingsUpdated(mode, showFiltered);
+}
+
+void BridgeClient::handleRustRatingsCleared() {
+    emit ratingsCleared();
+}
+
+void BridgeClient::handleRustRatingsUpdated(const RatingsEntry& ratings) {
+    emit ratingsUpdated(ratings);
+}
+
+void BridgeClient::handleRustPlayerOpening(const PlayerOpeningEntry& data) {
+    emit playerOpening(data);
+}
+
+void BridgeClient::handleRustSearchLocalSynced(const QVector<SearchSuggestionEntry>& suggestions) {
+    emit searchLocalSynced(suggestions);
+}
+
+void BridgeClient::handleRustSearchSubmitted(const QString& query) {
+    emit searchSubmitted(query);
+}
+
+void BridgeClient::handleRustSearchResultsSynced(const SearchResultsSyncState& state) {
+    m_impl->lastSearchResults = state;
+    emit searchResultsSynced(state);
+}
+
+void BridgeClient::handleRustImageFetched(std::uint64_t requestId, bool ok, std::uint32_t width, std::uint32_t height,
+                                          const QByteArray& rgba, const QString& error) {
+    const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
+    if (m_impl->callbackGate->imageProvider != nullptr) {
+        m_impl->callbackGate->imageProvider->deliverResult(requestId, ok, width, height, rgba, error);
+    }
 }
 
 } // namespace stremio::qt
@@ -343,101 +826,324 @@ void BridgeClient::handleRustQuit() {
 namespace stremio::bridge {
 
 void on_ui_loading(std::size_t receiver, bool loading) {
-    const auto entry = stremio::qt::lookupReceiver(receiver);
-    if (!entry) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(entry->mutex);
-    if (entry->client == nullptr) {
-        return;
-    }
-    auto* client = entry->client;
-    QMetaObject::invokeMethod(
-        client,
-        [client, receiver, loading]() { stremio::qt::CallbackAccess::invokeLoading(client, receiver, loading); },
-        Qt::QueuedConnection);
+    stremio::qt::CallbackAccess::onLoading(receiver, loading);
 }
 
 void on_session_started(std::size_t receiver, bool ok, rust::Str error) {
-    const auto entry = stremio::qt::lookupReceiver(receiver);
-    if (!entry) {
-        return;
-    }
-    const QString errorMessage = stremio::qt::fromRustStr(error);
-    std::lock_guard<std::mutex> lock(entry->mutex);
-    if (entry->client == nullptr) {
-        return;
-    }
-    auto* client = entry->client;
-    QMetaObject::invokeMethod(
-        client,
-        [client, receiver, ok, errorMessage]() {
-            stremio::qt::CallbackAccess::invokeSessionStarted(client, receiver, ok, errorMessage);
-        },
-        Qt::QueuedConnection);
-}
-
-void on_local_profiles_updated(std::size_t receiver, rust::Slice<const ProfileItem> profiles, rust::Str selected_id) {
-    const auto entry = stremio::qt::lookupReceiver(receiver);
-    if (!entry) {
-        return;
-    }
-    QVariantList profileList;
-    profileList.reserve(static_cast<qsizetype>(profiles.size()));
-    for (const auto& item : profiles) {
-        QVariantMap map;
-        map.insert(QStringLiteral("id"), stremio::qt::fromRustString(item.id));
-        map.insert(QStringLiteral("name"), stremio::qt::fromRustString(item.name));
-        map.insert(QStringLiteral("avatar"), stremio::qt::fromRustString(item.avatar));
-        map.insert(QStringLiteral("role"), stremio::qt::fromRustString(item.role));
-        map.insert(QStringLiteral("hasPin"), item.has_pin);
-        profileList.append(std::move(map));
-    }
-    const QString selectedId = stremio::qt::fromRustStr(selected_id);
-    std::lock_guard<std::mutex> lock(entry->mutex);
-    if (entry->client == nullptr) {
-        return;
-    }
-    auto* client = entry->client;
-    QMetaObject::invokeMethod(
-        client,
-        [client, receiver, profileList = std::move(profileList), selectedId]() {
-            stremio::qt::CallbackAccess::invokeLocalProfilesUpdated(client, receiver, profileList, selectedId);
-        },
-        Qt::QueuedConnection);
-}
-
-void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error) {
-    const auto entry = stremio::qt::lookupReceiver(receiver);
-    if (!entry) {
-        return;
-    }
-    const QString errorMessage = stremio::qt::fromRustStr(error);
-    std::lock_guard<std::mutex> lock(entry->mutex);
-    if (entry->client == nullptr) {
-        return;
-    }
-    auto* client = entry->client;
-    QMetaObject::invokeMethod(
-        client,
-        [client, receiver, open, errorMessage]() {
-            stremio::qt::CallbackAccess::invokeProfilePickerState(client, receiver, open, errorMessage);
-        },
-        Qt::QueuedConnection);
+    stremio::qt::CallbackAccess::onSessionStarted(receiver, ok, stremio::qt::toQString(error));
 }
 
 void on_ui_quit(std::size_t receiver) {
-    const auto entry = stremio::qt::lookupReceiver(receiver);
-    if (!entry) {
-        return;
+    stremio::qt::CallbackAccess::onQuit(receiver);
+}
+
+void on_show_window(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onShowWindow(receiver);
+}
+
+void on_error_message(std::size_t receiver, rust::Str message, bool is_core_error) {
+    stremio::qt::CallbackAccess::onErrorMessage(receiver, stremio::qt::toQString(message), is_core_error);
+}
+
+void on_server_status(std::size_t receiver, rust::Str url, rust::Str status) {
+    stremio::qt::CallbackAccess::onServerStatus(receiver, stremio::qt::toQString(url), stremio::qt::toQString(status));
+}
+
+void on_profile_switched_cleanup(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onProfileSwitchedCleanup(receiver);
+}
+
+void on_images_refreshed(std::size_t receiver, rust::Slice<const rust::String> urls) {
+    Q_UNUSED(receiver);
+    Q_UNUSED(urls);
+}
+
+void on_select_tab(std::size_t receiver, std::int32_t tab) {
+    stremio::qt::CallbackAccess::onSelectTab(receiver, tab);
+}
+
+void on_local_profiles_updated(std::size_t receiver, rust::Slice<const ProfileItem> profiles, rust::Str selected_id) {
+    QVector<stremio::qt::ProfileEntry> converted;
+    converted.reserve(static_cast<qsizetype>(profiles.size()));
+    for (const auto& item : profiles) {
+        converted.append(stremio::qt::ProfileEntry {
+            .id = stremio::qt::toQString(item.id),
+            .name = stremio::qt::toQString(item.name),
+            .avatar = stremio::qt::toQString(item.avatar),
+            .role = stremio::qt::toQString(item.role),
+            .hasPin = item.has_pin,
+        });
     }
-    std::lock_guard<std::mutex> lock(entry->mutex);
-    if (entry->client == nullptr) {
-        return;
+    stremio::qt::CallbackAccess::onLocalProfiles(receiver, converted, stremio::qt::toQString(selected_id));
+}
+
+void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error) {
+    stremio::qt::CallbackAccess::onProfilePickerState(receiver, open, stremio::qt::toQString(error));
+}
+
+void on_auth_updated(std::size_t receiver, const AuthStateData& state) {
+    QImage avatarImg;
+    if (state.has_avatar_rgba && state.avatar_width > 0 && state.avatar_height > 0) {
+        const std::size_t expectedBytes =
+            static_cast<std::size_t>(state.avatar_width) * static_cast<std::size_t>(state.avatar_height) * 4U;
+        if (state.avatar_rgba.size() >= expectedBytes) {
+            const QImage view(state.avatar_rgba.data(), static_cast<int>(state.avatar_width),
+                              static_cast<int>(state.avatar_height), static_cast<int>(state.avatar_width * 4U),
+                              QImage::Format_RGBA8888);
+            avatarImg = view.copy();
+        }
     }
-    auto* client = entry->client;
-    QMetaObject::invokeMethod(
-        client, [client]() { stremio::qt::CallbackAccess::invokeQuit(client); }, Qt::QueuedConnection);
+
+    stremio::qt::CallbackAccess::onAuthUpdated(receiver,
+                                               stremio::qt::AuthState {
+                                                   .authenticated = state.authenticated,
+                                                   .guest = state.guest,
+                                                   .email = stremio::qt::toQString(state.email),
+                                                   .avatarLetter = stremio::qt::toQString(state.avatar_letter),
+                                                   .avatarUrl = stremio::qt::toQString(state.avatar_url),
+                                                   .avatarImage = std::move(avatarImg),
+                                               });
+}
+
+void on_auth_loading(std::size_t receiver, bool loading) {
+    stremio::qt::CallbackAccess::onAuthLoading(receiver, loading);
+}
+
+void on_auth_error(std::size_t receiver, rust::Str error) {
+    stremio::qt::CallbackAccess::onAuthError(receiver, stremio::qt::toQString(error));
+}
+
+void on_guest_login(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onGuestLogin(receiver);
+}
+
+void on_logged_out(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onLoggedOut(receiver);
+}
+
+void on_navigation_changed(std::size_t receiver, const NavigationStateData& state) {
+    stremio::qt::CallbackAccess::onNavigationChanged(
+        receiver, stremio::qt::NavigationSnapshotState {
+                      .activeTab = state.active_tab,
+                      .showDetails = state.show_details,
+                      .showPlayer = state.show_player,
+                      .showAddonDetails = state.show_addon_details,
+                      .canGoBack = state.can_go_back,
+                      .canGoForward = state.can_go_forward,
+                      .searchQuery = stremio::qt::toQString(state.search_query),
+                      .discoverPreviewId = stremio::qt::toQString(state.discover_preview_id),
+                      .detailsMediaId = stremio::qt::toQString(state.details_media_id),
+                  });
+}
+
+void on_board_synced(std::size_t receiver, const BoardSyncData& data) {
+    stremio::qt::CallbackAccess::onBoardSynced(
+        receiver, stremio::qt::BoardSyncState {
+                      .showServerWarning = data.show_server_warning,
+                      .continueWatching = stremio::qt::convertMediaCards(data.continue_watching),
+                      .sections = stremio::qt::convertBoardSections(data.sections),
+                  });
+}
+
+void on_discover_synced(std::size_t receiver, const DiscoverSyncData& data) {
+    QVector<stremio::qt::DiscoverExtraOptionEntry> extra;
+    extra.reserve(static_cast<qsizetype>(data.extra_options.size()));
+    for (const auto& opt : data.extra_options) {
+        extra.append(stremio::qt::DiscoverExtraOptionEntry {
+            .extraName = stremio::qt::toQString(opt.extra_name),
+            .extraLabel = stremio::qt::toQString(opt.extra_label),
+            .value = stremio::qt::toQString(opt.value),
+            .label = stremio::qt::toQString(opt.label),
+            .selected = opt.selected,
+        });
+    }
+
+    stremio::qt::CallbackAccess::onDiscoverSynced(
+        receiver, stremio::qt::DiscoverSyncState {
+                      .hasNextPage = data.has_next_page,
+                      .types = stremio::qt::toStringList(data.types),
+                      .activeType = stremio::qt::toQString(data.active_type),
+                      .catalogs = stremio::qt::toStringList(data.catalogs),
+                      .activeCatalog = stremio::qt::toQString(data.active_catalog),
+                      .genres = stremio::qt::toStringList(data.genres),
+                      .activeGenre = stremio::qt::toQString(data.active_genre),
+                      .extraOptions = std::move(extra),
+                      .selectedAddonInstalled = data.selected_addon_installed,
+                      .selectedAddonName = stremio::qt::toQString(data.selected_addon_name),
+                      .columnCount = static_cast<int>(data.column_count),
+                      .items = stremio::qt::convertMediaCards(data.items),
+                  });
+}
+
+void on_discover_has_next_page(std::size_t receiver, bool has_next_page) {
+    stremio::qt::CallbackAccess::onDiscoverHasNextPage(receiver, has_next_page);
+}
+
+void on_discover_reset_scroll(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onDiscoverResetScroll(receiver);
+}
+
+void on_details_loading(std::size_t receiver, bool loading) {
+    stremio::qt::CallbackAccess::onDetailsLoading(receiver, loading);
+}
+
+void on_details_synced(std::size_t receiver, const DetailsSyncData& data) {
+    QVector<int> seasons;
+    seasons.reserve(static_cast<qsizetype>(data.seasons.size()));
+    for (const auto season : data.seasons) {
+        seasons.append(season);
+    }
+
+    QVector<stremio::qt::EpisodeEntry> episodes;
+    episodes.reserve(static_cast<qsizetype>(data.episodes.size()));
+    for (const auto& ep : data.episodes) {
+        episodes.append(stremio::qt::EpisodeEntry {
+            .episodeId = stremio::qt::toQString(ep.id),
+            .title = stremio::qt::toQString(ep.title),
+            .released = stremio::qt::toQString(ep.released),
+            .thumbnailUrl = stremio::qt::toQString(ep.thumbnail_url),
+            .season = ep.season,
+            .episodeNum = ep.episode_num,
+            .isUpcoming = ep.is_upcoming,
+            .isWatched = ep.is_watched,
+            .isScheduled = ep.is_scheduled,
+            .progress = ep.progress,
+            .canPlay = ep.can_play,
+        });
+    }
+
+    stremio::qt::CallbackAccess::onDetailsSynced(receiver,
+                                                 stremio::qt::DetailsSyncState {
+                                                     .mediaId = stremio::qt::toQString(data.media_id),
+                                                     .isPreview = data.is_preview,
+                                                     .shareUrl = stremio::qt::toQString(data.share_url),
+                                                     .title = stremio::qt::toQString(data.title),
+                                                     .description = stremio::qt::toQString(data.description),
+                                                     .year = stremio::qt::toQString(data.year),
+                                                     .runtime = stremio::qt::toQString(data.runtime),
+                                                     .rating = stremio::qt::toQString(data.rating),
+                                                     .posterUrl = stremio::qt::toQString(data.poster_url),
+                                                     .logoUrl = stremio::qt::toQString(data.logo_url),
+                                                     .backgroundUrl = stremio::qt::toQString(data.background_url),
+                                                     .hasTrailer = data.has_trailer,
+                                                     .genres = stremio::qt::toStringList(data.genres),
+                                                     .cast = stremio::qt::toStringList(data.cast),
+                                                     .directors = stremio::qt::toStringList(data.directors),
+                                                     .isInLibrary = data.is_in_library,
+                                                     .isWatched = data.is_watched,
+                                                     .notificationsEnabled = data.notifications_enabled,
+                                                     .isSeries = data.is_series,
+                                                     .routeReset = data.route_reset,
+                                                     .seasons = std::move(seasons),
+                                                     .activeSeason = data.active_season,
+                                                     .activeEpisodeIdx = data.active_episode_idx,
+                                                     .hasEpisodes = data.has_episodes,
+                                                     .episodes = std::move(episodes),
+                                                     .filterRevision = data.filter_revision,
+                                                     .routeRevision = data.route_revision,
+                                                 });
+}
+
+void on_details_library_flags(std::size_t receiver, bool is_in_library, bool is_watched, bool notifications_enabled) {
+    stremio::qt::CallbackAccess::onDetailsLibraryFlags(receiver, is_in_library, is_watched, notifications_enabled);
+}
+
+void on_details_active_season(std::size_t receiver, std::int32_t season) {
+    stremio::qt::CallbackAccess::onDetailsActiveSeason(receiver, season);
+}
+
+void on_details_trailer_id(std::size_t receiver, rust::Str selection_id) {
+    stremio::qt::CallbackAccess::onDetailsTrailerId(receiver, stremio::qt::toQString(selection_id));
+}
+
+void on_streams_synced(std::size_t receiver, rust::Slice<const StreamLinkData> streams,
+                       rust::Slice<const rust::String> providers) {
+    QVector<stremio::qt::StreamEntry> converted;
+    converted.reserve(static_cast<qsizetype>(streams.size()));
+    for (const auto& s : streams) {
+        converted.append(stremio::qt::StreamEntry {
+            .streamId = stremio::qt::toQString(s.id),
+            .name = stremio::qt::toQString(s.name),
+            .description = stremio::qt::toQString(s.description),
+            .provider = stremio::qt::toQString(s.provider),
+            .thumbnailUrl = stremio::qt::toQString(s.thumbnail_url),
+            .progress = s.progress,
+            .score = s.score,
+            .scoreReasons = stremio::qt::toStringList(s.score_reasons),
+            .scoreSummary = stremio::qt::toQString(s.score_summary),
+            .filtered = s.filtered,
+        });
+    }
+    stremio::qt::CallbackAccess::onStreamsSynced(receiver, converted, stremio::qt::toStringList(providers));
+}
+
+void on_details_stream_loading_count(std::size_t receiver, std::int32_t count) {
+    stremio::qt::CallbackAccess::onDetailsStreamLoadingCount(receiver, count);
+}
+
+void on_ranking_settings(std::size_t receiver, rust::Str mode, bool show_filtered) {
+    stremio::qt::CallbackAccess::onRankingSettings(receiver, stremio::qt::toQString(mode), show_filtered);
+}
+
+void on_ratings_cleared(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onRatingsCleared(receiver);
+}
+
+void on_ratings_updated(std::size_t receiver, const RatingsData& ratings) {
+    stremio::qt::CallbackAccess::onRatingsUpdated(receiver,
+                                                  stremio::qt::RatingsEntry {
+                                                      .mediaId = stremio::qt::toQString(ratings.media_id),
+                                                      .rottenTomatoes = stremio::qt::toQString(ratings.rotten_tomatoes),
+                                                      .metacritic = stremio::qt::toQString(ratings.metacritic),
+                                                      .letterboxd = stremio::qt::toQString(ratings.letterboxd),
+                                                      .anilist = stremio::qt::toQString(ratings.anilist),
+                                                      .kitsu = stremio::qt::toQString(ratings.kitsu),
+                                                  });
+}
+
+void on_player_opening(std::size_t receiver, const PlayerOpeningData& data) {
+    stremio::qt::CallbackAccess::onPlayerOpening(receiver,
+                                                 stremio::qt::PlayerOpeningEntry {
+                                                     .title = stremio::qt::toQString(data.title),
+                                                     .streamName = stremio::qt::toQString(data.stream_name),
+                                                     .isSeries = data.is_series,
+                                                     .activeVideoId = stremio::qt::toQString(data.active_video_id),
+                                                 });
+}
+
+void on_search_local_synced(std::size_t receiver, rust::Slice<const SearchSuggestionData> suggestions) {
+    QVector<stremio::qt::SearchSuggestionEntry> converted;
+    converted.reserve(static_cast<qsizetype>(suggestions.size()));
+    for (const auto& s : suggestions) {
+        converted.append(stremio::qt::SearchSuggestionEntry {
+            .mediaId = stremio::qt::toQString(s.id),
+            .mediaType = stremio::qt::toQString(s.media_type),
+            .title = stremio::qt::toQString(s.title),
+            .releaseInfo = stremio::qt::toQString(s.release_info),
+            .posterUrl = stremio::qt::toQString(s.poster_url),
+        });
+    }
+    stremio::qt::CallbackAccess::onSearchLocalSynced(receiver, converted);
+}
+
+void on_search_submitted(std::size_t receiver, rust::Str query) {
+    stremio::qt::CallbackAccess::onSearchSubmitted(receiver, stremio::qt::toQString(query));
+}
+
+void on_search_results_synced(std::size_t receiver, const SearchResultsSyncData& data) {
+    stremio::qt::CallbackAccess::onSearchResultsSynced(receiver,
+                                                       stremio::qt::SearchResultsSyncState {
+                                                           .catalogCount = data.catalog_count,
+                                                           .loading = data.loading,
+                                                           .sections = stremio::qt::convertBoardSections(data.sections),
+                                                       });
+}
+
+void on_image_fetched(std::size_t receiver, const ImageResultData& result) {
+    const QByteArray rgba(reinterpret_cast<const char*>(result.rgba.data()),
+                          static_cast<qsizetype>(result.rgba.size()));
+    stremio::qt::CallbackAccess::onImageFetched(receiver, result.request_id, result.ok, result.width, result.height,
+                                                rgba, stremio::qt::toQString(result.error));
 }
 
 } // namespace stremio::bridge

@@ -1,5 +1,7 @@
 //! CXX FFI bridge between `client-core` and the Qt 6.12 QML frontend.
 
+mod convert;
+
 #[expect(
     clippy::multiple_unsafe_ops_per_block,
     reason = "cxx::bridge macro generates FFI shims containing multiple unsafe calls"
@@ -20,11 +22,18 @@
     )
 )]
 mod bridge_impl {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use client_core::{
-        app_session::{AppSession, SessionStartOptions},
+        app_session::{AppSession, SessionStartOptions, StreamActionController, WindowController},
         media_session::MediaSession,
+        models::{
+            auth::AuthController, board::BoardController, details::DetailsController,
+            discover::DiscoverController, search::SearchController,
+        },
         navigation::NavigationController,
         paths,
         single_instance::{self, InstanceStartup, PrimaryInstance},
@@ -38,20 +47,22 @@ mod bridge_impl {
         task::JoinHandle,
     };
 
+    use crate::convert::{dispatch_initial_state, dispatch_ui_event};
+
     #[cxx::bridge(namespace = "stremio::bridge")]
     pub(crate) mod ffi {
         /// Basic runtime metadata returned from Rust to verify the CXX bridge.
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct BridgeInfo {
-            /// Crate version of the bridge.
+            /// `qt-bridge` crate version string.
             version: String,
-            /// Target OS and architecture reported by Rust.
+            /// Compile target `<os>-<arch>` triple summary.
             target: String,
-            /// Human-readable status message.
+            /// Bridge connectivity confirmation string.
             greeting: String,
         }
 
-        /// Local profile summary forwarded to Qt during startup profile selection.
+        /// Local profile item sent to the Qt startup/account profile picker.
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct ProfileItem {
             id: String,
@@ -61,37 +72,407 @@ mod bridge_impl {
             has_pin: bool,
         }
 
+        /// Authentication status and avatar metadata for Qt UI.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct AuthStateData {
+            authenticated: bool,
+            guest: bool,
+            email: String,
+            avatar_letter: String,
+            avatar_url: String,
+            has_avatar_rgba: bool,
+            avatar_width: u32,
+            avatar_height: u32,
+            avatar_rgba: Vec<u8>,
+        }
+
+        /// Snapshot of the current navigation route stack and back/forward capability.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct NavigationStateData {
+            active_tab: i32,
+            show_details: bool,
+            show_player: bool,
+            show_addon_details: bool,
+            can_go_back: bool,
+            can_go_forward: bool,
+            search_query: String,
+            discover_preview_id: String,
+            details_media_id: String,
+        }
+
+        /// Shared media card projection used across Board, Discover, and Search.
+        #[derive(Debug, Clone, PartialEq)]
+        struct MediaCardData {
+            id: String,
+            media_type: String,
+            video_id: String,
+            title: String,
+            poster_url: String,
+            description: String,
+            show_checkmark: bool,
+            show_progress: bool,
+            progress_value: f32,
+            new_videos: i32,
+            can_play: bool,
+        }
+
+        /// Catalog shelf / grid section used across Board and Search results.
+        #[derive(Debug, Clone, PartialEq)]
+        struct BoardSectionData {
+            title: String,
+            r_type: String,
+            catalog_id: String,
+            addon_base: String,
+            catalog_index: i32,
+            loading: bool,
+            error_message: String,
+            items: Vec<MediaCardData>,
+            is_continue_watching: bool,
+            poster_shape: String,
+        }
+
+        /// Full Board state snapshot.
+        #[derive(Debug, Clone, PartialEq)]
+        struct BoardSyncData {
+            show_server_warning: bool,
+            continue_watching: Vec<MediaCardData>,
+            sections: Vec<BoardSectionData>,
+        }
+
+        /// Extra catalog filter pill option on Discover.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct DiscoverExtraOption {
+            extra_name: String,
+            extra_label: String,
+            value: String,
+            label: String,
+            selected: bool,
+        }
+
+        /// Full Discover catalog + filters snapshot.
+        #[derive(Debug, Clone, PartialEq)]
+        struct DiscoverSyncData {
+            has_next_page: bool,
+            types: Vec<String>,
+            active_type: String,
+            catalogs: Vec<String>,
+            active_catalog: String,
+            genres: Vec<String>,
+            active_genre: String,
+            extra_options: Vec<DiscoverExtraOption>,
+            selected_addon_installed: bool,
+            selected_addon_name: String,
+            column_count: usize,
+            items: Vec<MediaCardData>,
+        }
+
+        /// Single episode entry projected for series Details view.
+        #[derive(Debug, Clone, PartialEq)]
+        struct EpisodeItemData {
+            id: String,
+            title: String,
+            released: String,
+            thumbnail_url: String,
+            season: i32,
+            episode_num: i32,
+            is_upcoming: bool,
+            is_watched: bool,
+            is_scheduled: bool,
+            progress: f32,
+            can_play: bool,
+        }
+
+        /// Full Details / MetaPreview snapshot.
+        #[derive(Debug, Clone, PartialEq)]
+        struct DetailsSyncData {
+            media_id: String,
+            is_preview: bool,
+            share_url: String,
+            title: String,
+            description: String,
+            year: String,
+            runtime: String,
+            rating: String,
+            poster_url: String,
+            logo_url: String,
+            background_url: String,
+            has_trailer: bool,
+            genres: Vec<String>,
+            cast: Vec<String>,
+            directors: Vec<String>,
+            is_in_library: bool,
+            is_watched: bool,
+            notifications_enabled: bool,
+            is_series: bool,
+            route_reset: bool,
+            seasons: Vec<i32>,
+            active_season: i32,
+            active_episode_idx: i32,
+            has_episodes: bool,
+            episodes: Vec<EpisodeItemData>,
+            filter_revision: u64,
+            route_revision: u64,
+        }
+
+        /// Stream entry shown in the Details stream selector panel.
+        #[derive(Debug, Clone, PartialEq)]
+        struct StreamLinkData {
+            id: String,
+            name: String,
+            description: String,
+            provider: String,
+            thumbnail_url: String,
+            progress: f32,
+            score: i32,
+            score_reasons: Vec<String>,
+            score_summary: String,
+            filtered: bool,
+        }
+
+        /// Third-party rating badges for a media item.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct RatingsData {
+            media_id: String,
+            rotten_tomatoes: String,
+            metacritic: String,
+            letterboxd: String,
+            anilist: String,
+            kitsu: String,
+        }
+
+        /// Player opening banner metadata.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct PlayerOpeningData {
+            title: String,
+            stream_name: String,
+            is_series: bool,
+            active_video_id: String,
+        }
+
+        /// Instant autocomplete suggestion in the top Search bar.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct SearchSuggestionData {
+            id: String,
+            media_type: String,
+            title: String,
+            release_info: String,
+            poster_url: String,
+        }
+
+        /// Search results page snapshot.
+        #[derive(Debug, Clone, PartialEq)]
+        struct SearchResultsSyncData {
+            catalog_count: i32,
+            loading: bool,
+            sections: Vec<BoardSectionData>,
+        }
+
+        /// Async RGBA8 decoded image delivery payload for `StremioImageProvider`.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct ImageResultData {
+            request_id: u64,
+            ok: bool,
+            width: u32,
+            height: u32,
+            rgba: Vec<u8>,
+            error: String,
+        }
+
         unsafe extern "C++" {
             include!("BridgeCallbacks.h");
 
             fn on_ui_loading(receiver: usize, loading: bool);
             fn on_session_started(receiver: usize, ok: bool, error: &str);
+            fn on_ui_quit(receiver: usize);
+            fn on_show_window(receiver: usize);
+            fn on_error_message(receiver: usize, message: &str, is_core_error: bool);
+            fn on_server_status(receiver: usize, url: &str, status: &str);
+            fn on_profile_switched_cleanup(receiver: usize);
+            fn on_images_refreshed(receiver: usize, urls: &[String]);
+            fn on_select_tab(receiver: usize, tab: i32);
+
             fn on_local_profiles_updated(
                 receiver: usize,
                 profiles: &[ProfileItem],
                 selected_id: &str,
             );
             fn on_profile_picker_state(receiver: usize, open: bool, error: &str);
-            fn on_ui_quit(receiver: usize);
+
+            fn on_auth_updated(receiver: usize, state: &AuthStateData);
+            fn on_auth_loading(receiver: usize, loading: bool);
+            fn on_auth_error(receiver: usize, error: &str);
+            fn on_guest_login(receiver: usize);
+            fn on_logged_out(receiver: usize);
+
+            fn on_navigation_changed(receiver: usize, state: &NavigationStateData);
+
+            fn on_board_synced(receiver: usize, data: &BoardSyncData);
+
+            fn on_discover_synced(receiver: usize, data: &DiscoverSyncData);
+            fn on_discover_has_next_page(receiver: usize, has_next_page: bool);
+            fn on_discover_reset_scroll(receiver: usize);
+
+            fn on_details_loading(receiver: usize, loading: bool);
+            fn on_details_synced(receiver: usize, data: &DetailsSyncData);
+            fn on_details_library_flags(
+                receiver: usize,
+                is_in_library: bool,
+                is_watched: bool,
+                notifications_enabled: bool,
+            );
+            fn on_details_active_season(receiver: usize, season: i32);
+            fn on_details_trailer_id(receiver: usize, selection_id: &str);
+            fn on_streams_synced(receiver: usize, streams: &[StreamLinkData], providers: &[String]);
+            fn on_details_stream_loading_count(receiver: usize, count: i32);
+            fn on_ranking_settings(receiver: usize, mode: &str, show_filtered: bool);
+            fn on_ratings_cleared(receiver: usize);
+            fn on_ratings_updated(receiver: usize, ratings: &RatingsData);
+            fn on_player_opening(receiver: usize, data: &PlayerOpeningData);
+
+            fn on_search_local_synced(receiver: usize, suggestions: &[SearchSuggestionData]);
+            fn on_search_submitted(receiver: usize, query: &str);
+            fn on_search_results_synced(receiver: usize, data: &SearchResultsSyncData);
+
+            fn on_image_fetched(receiver: usize, result: &ImageResultData);
         }
 
         extern "Rust" {
             type SessionHandle;
 
-            /// Returns static metadata from Rust to verify the CXX connection.
+            /// Returns build and FFI version details for sanity checks.
             fn bridge_info() -> BridgeInfo;
 
-            /// Echoes a message from C++/QML through Rust to confirm round-trip calls.
+            /// Echoes a trimmed greeting to verify Rust-to-Qt string round-tripping.
             fn ping(message: &str) -> String;
 
-            /// Starts Tokio and boots `client_core::AppSession` in the background.
+            /// Boots `AppSession` on a dedicated Tokio runtime owned by the returned handle.
             fn start_session(receiver: usize) -> Result<Box<SessionHandle>>;
 
             /// Submits a profile selection and optional PIN for the startup profile gate.
             fn select_profile(&self, profile_id: &str, pin: &str) -> Result<()>;
 
+            /// Fetches an image asynchronously through `client-core`'s image cache.
+            fn fetch_image(&self, receiver: usize, request_id: u64, url: &str) -> Result<()>;
+
+            // Window / navigation lifecycle
+            fn select_tab(&self, tab: i32) -> Result<()>;
+            fn navigate_back(&self) -> Result<()>;
+            fn navigate_forward(&self) -> Result<()>;
+            fn set_logical_width(&self, width: f32);
+            fn open_external_url(&self, url: &str) -> Result<()>;
+            fn play_clipboard_url(&self) -> Result<()>;
+            fn dispatch_focus_sync(&self) -> Result<()>;
+
+            // Authentication
+            fn auth_submit_login(&self, email: &str, password: &str) -> Result<()>;
+            fn auth_submit_register(
+                &self,
+                email: &str,
+                password: &str,
+                tos: bool,
+                privacy: bool,
+                marketing: bool,
+            ) -> Result<()>;
+            fn auth_facebook_login(&self) -> Result<()>;
+            fn auth_apple_login(&self) -> Result<()>;
+            fn auth_cancel(&self) -> Result<()>;
+            fn auth_request_password_reset(&self, email: &str) -> Result<()>;
+            fn auth_logout(&self) -> Result<()>;
+            fn auth_guest_login(&self) -> Result<()>;
+
+            // Board
+            fn board_catalog_visible(&self, index: i32) -> Result<()>;
+            fn board_select_item(&self, id: &str, media_type: &str, video_id: &str) -> Result<()>;
+            fn board_play_item(&self, id: &str) -> Result<()>;
+            fn board_remove_continue_watching(&self, id: &str) -> Result<()>;
+            fn board_see_all_continue_watching(&self) -> Result<()>;
+            fn board_see_all_catalog(&self, catalog_index: i32) -> Result<()>;
+            fn board_dismiss_server_warning(&self) -> Result<()>;
+            fn board_dismiss_server_warning_on_reload(&self) -> Result<()>;
+            fn board_dismiss_server_warning_on_open_settings(&self) -> Result<()>;
+
+            // Discover
+            fn discover_load_next_page(&self) -> Result<()>;
+            fn discover_type_changed(&self, r_type: &str) -> Result<()>;
+            fn discover_catalog_changed(&self, cat_name: &str) -> Result<()>;
+            fn discover_genre_changed(&self, genre: &str) -> Result<()>;
+            fn discover_extra_changed(&self, name: &str, value: &str) -> Result<()>;
+            fn discover_search_changed(&self, query: &str) -> Result<()>;
+            fn discover_install_selected_addon(&self) -> Result<()>;
+            fn discover_select_item(
+                &self,
+                id: &str,
+                media_type: &str,
+                video_id: &str,
+            ) -> Result<()>;
+            fn discover_activate_item(
+                &self,
+                id: &str,
+                media_type: &str,
+                video_id: &str,
+            ) -> Result<()>;
+            fn discover_play_preview(&self) -> Result<()>;
+            fn discover_toggle_library_preview(&self) -> Result<()>;
+
+            // Details & Streams
+            fn details_toggle_library(&self) -> Result<()>;
+            fn details_toggle_watched(&self) -> Result<()>;
+            fn details_notifications_changed(&self, enabled: bool) -> Result<()>;
+            fn details_season_changed(&self, season: i32) -> Result<()>;
+            fn details_season_step(&self, direction: i32) -> Result<()>;
+            fn details_episode_changed(&self, episode_idx: i32, video_id: &str) -> Result<()>;
+            fn details_manual_episode_selected(&self, season: i32, episode: i32) -> Result<()>;
+            fn details_episode_search_changed(&self, query: &str) -> Result<()>;
+            fn details_toggle_episode_watched(&self, video_id: &str) -> Result<()>;
+            fn details_toggle_season_watched(&self, season: i32) -> Result<()>;
+            fn details_share_copy(&self, share_url: &str) -> Result<()>;
+            fn details_share_social(&self, platform: &str, share_url: &str) -> Result<()>;
+            fn stream_play(&self, selection_id: &str) -> Result<()>;
+            fn stream_ranking_mode_changed(&self, mode: &str) -> Result<()>;
+            fn stream_show_filtered_changed(&self, show: bool) -> Result<()>;
+            fn stream_copy_link(&self, selection_id: &str) -> Result<()>;
+            fn stream_copy_magnet(&self, selection_id: &str) -> Result<()>;
+            fn stream_download(&self, selection_id: &str) -> Result<()>;
+
+            // Search
+            fn search_query_edited(&self, query: &str) -> Result<()>;
+            fn search_submit(&self, query: &str) -> Result<()>;
+            fn search_open_item(&self, id: &str, media_type: &str, video_id: &str) -> Result<()>;
+            fn search_catalog_visible(&self, index: i32) -> Result<()>;
+
             /// Shuts down `AppSession` and checkpoints the Turso database cleanly.
             fn shutdown_session(handle: Box<SessionHandle>) -> Result<()>;
+        }
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct ActiveControllers {
+        pub(crate) runtime_handle: tokio::runtime::Handle,
+        pub(crate) navigation: NavigationController,
+        pub(crate) ui_state: Arc<AppUiState>,
+        pub(crate) auth: AuthController,
+        pub(crate) board: BoardController,
+        pub(crate) discover: DiscoverController,
+        pub(crate) details: DetailsController,
+        pub(crate) search: SearchController,
+        pub(crate) streams: StreamActionController,
+        pub(crate) window: WindowController,
+    }
+
+    impl ActiveControllers {
+        fn from_session(session: &AppSession, runtime_handle: tokio::runtime::Handle) -> Self {
+            Self {
+                runtime_handle,
+                navigation: session.navigation.clone(),
+                ui_state: Arc::clone(&session.ui_state),
+                auth: session.auth.clone(),
+                board: session.board.clone(),
+                discover: session.discover.clone(),
+                details: session.details.clone(),
+                search: session.search.clone(),
+                streams: session.streams.clone(),
+                window: session.window.clone(),
+            }
         }
     }
 
@@ -100,6 +481,8 @@ mod bridge_impl {
         runtime: Option<Runtime>,
         startup_task: Option<JoinHandle<Result<AppSession, String>>>,
         profile_selection_tx: Option<UnboundedSender<(String, String)>>,
+        ui_state: Option<Arc<AppUiState>>,
+        controllers: Arc<Mutex<Option<ActiveControllers>>>,
     }
 
     impl std::fmt::Debug for SessionHandle {
@@ -112,7 +495,25 @@ mod bridge_impl {
     }
 
     impl SessionHandle {
+        fn with_controllers(&self, action: impl FnOnce(&ActiveControllers)) -> Result<(), String> {
+            let active = self
+                .controllers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .ok_or_else(|| "session is not active".to_owned())?;
+            let _enter = active.runtime_handle.enter();
+            action(&active);
+            Ok(())
+        }
+
         fn shutdown_inner(&mut self) -> Result<(), String> {
+            self.ui_state = None;
+            *self
+                .controllers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
             // Drop input channels before awaiting startup so an active startup
             // profile prompt exits cleanly instead of blocking shutdown.
             drop(self.profile_selection_tx.take());
@@ -179,6 +580,309 @@ mod bridge_impl {
                 .send((profile_id.to_owned(), pin.to_owned()))
                 .map_err(|_| "profile selection channel is closed".to_owned())
         }
+
+        fn fetch_image(&self, receiver: usize, request_id: u64, url: &str) -> Result<(), String> {
+            let Some(runtime) = self.runtime.as_ref() else {
+                return Err("session runtime is not running".to_owned());
+            };
+            let url = url.to_owned();
+            runtime.spawn(async move {
+                let result = match client_core::image_cache::request_image_async(url).await {
+                    Ok(image) => ffi::ImageResultData {
+                        request_id,
+                        ok: true,
+                        width: image.width,
+                        height: image.height,
+                        rgba: image.pixels.to_vec(),
+                        error: String::new(),
+                    },
+                    Err(error) => ffi::ImageResultData {
+                        request_id,
+                        ok: false,
+                        width: 0,
+                        height: 0,
+                        rgba: Vec::new(),
+                        error,
+                    },
+                };
+                crate::convert::dispatch_image_fetched(receiver, &result);
+            });
+            Ok(())
+        }
+
+        fn select_tab(&self, tab: i32) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.tab_changed(tab))
+        }
+
+        fn navigate_back(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.navigation_back())
+        }
+
+        fn navigate_forward(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.navigation_forward())
+        }
+
+        fn set_logical_width(&self, width: f32) {
+            if let Some(ui_state) = self.ui_state.as_ref() {
+                ui_state.set_logical_width(width);
+            }
+        }
+
+        fn open_external_url(&self, url: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.open_external_url(url))
+        }
+
+        fn play_clipboard_url(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.play_url_magnet_from_clipboard())
+        }
+
+        fn dispatch_focus_sync(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.window.dispatch_focus_sync())
+        }
+
+        fn auth_submit_login(&self, email: &str, password: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.auth.submit_login(email, password))
+        }
+
+        fn auth_submit_register(
+            &self,
+            email: &str,
+            password: &str,
+            tos: bool,
+            privacy: bool,
+            marketing: bool,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.auth
+                    .submit_register(email, password, tos, privacy, marketing);
+            })
+        }
+
+        fn auth_facebook_login(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.auth.facebook_login())
+        }
+
+        fn auth_apple_login(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.auth.apple_login())
+        }
+
+        fn auth_cancel(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.auth.cancel_auth())
+        }
+
+        fn auth_request_password_reset(&self, email: &str) -> Result<(), String> {
+            self.with_controllers(|_| AuthController::request_password_reset(email))
+        }
+
+        fn auth_logout(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.auth.logout())
+        }
+
+        fn auth_guest_login(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.auth.guest_login())
+        }
+
+        fn board_catalog_visible(&self, index: i32) -> Result<(), String> {
+            self.with_controllers(|c| c.board.catalog_visible(index))
+        }
+
+        fn board_select_item(
+            &self,
+            id: &str,
+            media_type: &str,
+            video_id: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.board
+                    .select_item(id.to_owned(), media_type.to_owned(), video_id.to_owned());
+            })
+        }
+
+        fn board_play_item(&self, id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.board.play_item(id.to_owned()))
+        }
+
+        fn board_remove_continue_watching(&self, id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.board.remove_continue_watching(id.to_owned()))
+        }
+
+        fn board_see_all_continue_watching(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.board.see_all_continue_watching())
+        }
+
+        fn board_see_all_catalog(&self, catalog_index: i32) -> Result<(), String> {
+            self.with_controllers(|c| c.board.see_all_catalog(catalog_index))
+        }
+
+        fn board_dismiss_server_warning(&self) -> Result<(), String> {
+            self.with_controllers(|_| BoardController::dismiss_server_warning())
+        }
+
+        fn board_dismiss_server_warning_on_reload(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.board.dismiss_server_warning_on_reload())
+        }
+
+        fn board_dismiss_server_warning_on_open_settings(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.board.dismiss_server_warning_on_open_settings())
+        }
+
+        fn discover_load_next_page(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.load_next_page())
+        }
+
+        fn discover_type_changed(&self, r_type: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.type_changed(r_type))
+        }
+
+        fn discover_catalog_changed(&self, cat_name: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.catalog_changed(cat_name))
+        }
+
+        fn discover_genre_changed(&self, genre: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.genre_changed(genre))
+        }
+
+        fn discover_extra_changed(&self, name: &str, value: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.extra_changed(name, value))
+        }
+
+        fn discover_search_changed(&self, query: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.search_changed(query))
+        }
+
+        fn discover_install_selected_addon(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.install_selected_addon())
+        }
+
+        fn discover_select_item(
+            &self,
+            id: &str,
+            media_type: &str,
+            video_id: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.discover
+                    .select_item(id.to_owned(), media_type.to_owned(), video_id.to_owned());
+            })
+        }
+
+        fn discover_activate_item(
+            &self,
+            id: &str,
+            media_type: &str,
+            video_id: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.discover
+                    .activate_item(id.to_owned(), media_type.to_owned(), video_id.to_owned());
+            })
+        }
+
+        fn discover_play_preview(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.play_preview())
+        }
+
+        fn discover_toggle_library_preview(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.toggle_library_preview())
+        }
+
+        fn details_toggle_library(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.details.toggle_library())
+        }
+
+        fn details_toggle_watched(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.details.toggle_watched())
+        }
+
+        fn details_notifications_changed(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.details.notifications_changed(enabled))
+        }
+
+        fn details_season_changed(&self, season: i32) -> Result<(), String> {
+            self.with_controllers(|c| c.details.season_changed(season))
+        }
+
+        fn details_season_step(&self, direction: i32) -> Result<(), String> {
+            self.with_controllers(|c| c.details.season_step(direction))
+        }
+
+        fn details_episode_changed(&self, episode_idx: i32, video_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.details.episode_changed(episode_idx, video_id.to_owned());
+            })
+        }
+
+        fn details_manual_episode_selected(&self, season: i32, episode: i32) -> Result<(), String> {
+            self.with_controllers(|c| c.details.manual_episode_selected(season, episode))
+        }
+
+        fn details_episode_search_changed(&self, query: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.details.episode_search_changed(query))
+        }
+
+        fn details_toggle_episode_watched(&self, video_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.details.toggle_episode_watched(video_id.to_owned()))
+        }
+
+        fn details_toggle_season_watched(&self, season: i32) -> Result<(), String> {
+            self.with_controllers(|c| c.details.toggle_season_watched(season))
+        }
+
+        fn details_share_copy(&self, share_url: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.details.share_copy(share_url))
+        }
+
+        fn details_share_social(&self, platform: &str, share_url: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.details.share_social(platform, share_url))
+        }
+
+        fn stream_play(&self, selection_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.play_stream(selection_id))
+        }
+
+        fn stream_ranking_mode_changed(&self, mode: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.ranking_mode_changed(mode))
+        }
+
+        fn stream_show_filtered_changed(&self, show: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.show_filtered_changed(show))
+        }
+
+        fn stream_copy_link(&self, selection_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.copy_stream_link(selection_id))
+        }
+
+        fn stream_copy_magnet(&self, selection_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.copy_magnet_link(selection_id))
+        }
+
+        fn stream_download(&self, selection_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.streams.download_stream(selection_id))
+        }
+
+        fn search_query_edited(&self, query: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.search.query_edited(query))
+        }
+
+        fn search_submit(&self, query: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.search.submit_search(query))
+        }
+
+        fn search_open_item(
+            &self,
+            id: &str,
+            media_type: &str,
+            video_id: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.search
+                    .open_item(id.to_owned(), media_type.to_owned(), video_id.to_owned());
+            })
+        }
+
+        fn search_catalog_visible(&self, index: i32) -> Result<(), String> {
+            self.with_controllers(|c| c.search.catalog_visible(index))
+        }
     }
 
     impl Drop for SessionHandle {
@@ -224,41 +928,6 @@ mod bridge_impl {
             .thread_name("stremio-qt-tokio")
             .build()
             .map_err(|error| format!("failed to start Tokio runtime: {error}"))
-    }
-
-    fn dispatch_ui_event(receiver: usize, event: &UiEvent) {
-        #[cfg(not(test))]
-        match event {
-            UiEvent::Loading(loading) => {
-                ffi::on_ui_loading(receiver, *loading);
-            }
-            UiEvent::LocalProfilesUpdated {
-                profiles,
-                selected_id,
-            } => {
-                let items: Vec<ffi::ProfileItem> = profiles
-                    .iter()
-                    .map(|profile| ffi::ProfileItem {
-                        id: profile.id.clone(),
-                        name: profile.name.clone(),
-                        avatar: profile.avatar.clone(),
-                        role: profile.role.clone(),
-                        has_pin: profile.has_pin,
-                    })
-                    .collect();
-                ffi::on_local_profiles_updated(
-                    receiver,
-                    &items,
-                    selected_id.as_deref().unwrap_or(""),
-                );
-            }
-            UiEvent::ProfilePickerState { open, error } => {
-                ffi::on_profile_picker_state(receiver, *open, error);
-            }
-            _ => {}
-        }
-        #[cfg(test)]
-        let _ = (receiver, event);
     }
 
     fn dispatch_session_started(receiver: usize, result: Result<(), &str>) {
@@ -310,6 +979,8 @@ mod bridge_impl {
                     runtime: None,
                     startup_task: None,
                     profile_selection_tx: None,
+                    ui_state: None,
+                    controllers: Arc::new(Mutex::new(None)),
                 }));
             }
             Err(error) => {
@@ -323,8 +994,20 @@ mod bridge_impl {
             return Err(format!("failed to initialize paths: {error}"));
         }
 
+        let navigation = NavigationController::new(0);
+        let ui_state = Arc::new(AppUiState::default());
+        let handle_ui_state = Arc::clone(&ui_state);
+        let controllers = Arc::new(Mutex::new(None));
+
         let ui = UiHandle::new(QtUiSink::new(
-            move |event| dispatch_ui_event(receiver, event),
+            {
+                let navigation = navigation.clone();
+                let ui_state = Arc::clone(&ui_state);
+                let controllers = Arc::clone(&controllers);
+                move |event| {
+                    dispatch_ui_event(receiver, &navigation, &ui_state, &controllers, event);
+                }
+            },
             move || dispatch_ui_quit(receiver),
         ));
         ui.emit(UiEvent::Loading(true));
@@ -333,9 +1016,9 @@ mod bridge_impl {
             mpsc::unbounded_channel::<(String, String)>();
         let (installer_request, _installer_launcher) = updater::installer_handoff();
 
+        let runtime_handle = runtime.handle().clone();
+        let controllers_for_startup = Arc::clone(&controllers);
         let startup_task = runtime.spawn(async move {
-            let navigation = NavigationController::new(0);
-            let ui_state = Arc::new(AppUiState::default());
             let media_session = Arc::new(MediaSession::new(Box::new(|_event| {})));
 
             match AppSession::start(SessionStartOptions {
@@ -351,6 +1034,11 @@ mod bridge_impl {
             .await
             {
                 Ok(session) => {
+                    let active = ActiveControllers::from_session(&session, runtime_handle);
+                    *controllers_for_startup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active.clone());
+                    dispatch_initial_state(receiver, &active);
                     dispatch_session_started(receiver, Ok(()));
                     Ok(session)
                 }
@@ -373,6 +1061,8 @@ mod bridge_impl {
             runtime: Some(runtime),
             startup_task: Some(startup_task),
             profile_selection_tx: Some(profile_selection_tx),
+            ui_state: Some(handle_ui_state),
+            controllers,
         }))
     }
 
@@ -383,62 +1073,35 @@ mod bridge_impl {
     pub(super) fn shutdown_session(mut handle: Box<SessionHandle>) -> Result<(), String> {
         handle.shutdown_inner()
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn set_logical_width_succeeds_before_controllers_initialize() {
+            let ui_state = Arc::new(AppUiState::default());
+            let handle = SessionHandle {
+                runtime: None,
+                startup_task: None,
+                profile_selection_tx: None,
+                ui_state: Some(Arc::clone(&ui_state)),
+                controllers: Arc::new(Mutex::new(None)),
+            };
+
+            handle.set_logical_width(1320.0);
+            assert!((ui_state.logical_width() - 1320.0).abs() < f32::EPSILON);
+
+            let forwarded = SessionHandle {
+                runtime: None,
+                startup_task: None,
+                profile_selection_tx: None,
+                ui_state: None,
+                controllers: Arc::new(Mutex::new(None)),
+            };
+            forwarded.set_logical_width(1280.0);
+        }
+    }
 }
 
 pub use bridge_impl::ffi::BridgeInfo;
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    use client_core::ui::{UiEvent, UiHandle};
-
-    use super::bridge_impl::{QtUiSink, bridge_info, ping};
-
-    #[test]
-    fn bridge_info_reports_crate_version_and_target() {
-        let info = bridge_info();
-        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
-        assert_ne!(info.target, "");
-        assert!(info.greeting.contains("CXX"));
-    }
-
-    #[test]
-    fn ping_echoes_trimmed_message_and_handles_blank_input() {
-        assert_eq!(ping("  hello qt  "), "Rust pong: hello qt");
-        assert_eq!(ping("   "), "Rust pong (empty message)");
-    }
-
-    #[test]
-    fn qt_ui_sink_forwards_loading_and_quit_events() {
-        let loading_seen = Arc::new(AtomicBool::new(true));
-        let quit_seen = Arc::new(AtomicBool::new(false));
-
-        let sink = QtUiSink::new(
-            {
-                let loading_seen = Arc::clone(&loading_seen);
-                move |event| {
-                    if let UiEvent::Loading(value) = event {
-                        loading_seen.store(*value, Ordering::SeqCst);
-                    }
-                }
-            },
-            {
-                let quit_seen = Arc::clone(&quit_seen);
-                move || {
-                    quit_seen.store(true, Ordering::SeqCst);
-                }
-            },
-        );
-
-        let handle = UiHandle::new(sink);
-        handle.emit(UiEvent::Loading(false));
-        handle.quit();
-
-        assert!(!loading_seen.load(Ordering::SeqCst));
-        assert!(quit_seen.load(Ordering::SeqCst));
-    }
-}

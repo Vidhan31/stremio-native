@@ -1,0 +1,101 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Layouts
+import QtQuick.Templates as T
+import Stremio
+
+Item {
+    id: searchPageRoot
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.leftMargin: Theme.spaceXl
+        anchors.rightMargin: Theme.spaceXl
+        anchors.topMargin: Theme.spaceSm
+        anchors.bottomMargin: Theme.spaceLg
+        spacing: Theme.spaceLg
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: Theme.spaceMd
+
+            Text {
+                text: SearchController.query.length > 0 ? qsTr("Search results for \"%1\"").arg(SearchController.query) :
+                                                          qsTr("Search")
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontH1
+                font.weight: Font.Bold
+            }
+
+            T.BusyIndicator {
+                visible: SearchController.loading
+                running: SearchController.loading
+                implicitWidth: 20
+                implicitHeight: 20
+
+                contentItem: Rectangle {
+                    radius: width / 2
+                    color: "transparent"
+                    border.color: Theme.accent
+                    border.width: 2
+
+                    RotationAnimator on rotation {
+                        from: 0
+                        to: 360
+                        duration: 900
+                        loops: Animation.Infinite
+                        running: SearchController.loading && !Theme.reducedMotion
+                    }
+                }
+            }
+        }
+
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            ListView {
+                id: searchResultsList
+
+                anchors.fill: parent
+                spacing: Theme.space2xl
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                model: SearchController.resultsModel
+
+                T.ScrollBar.vertical: AppScrollBar {}
+
+                delegate: CatalogShelf {
+                    width: searchResultsList.width
+                    showSeeAll: false
+                    onVisibleTriggered: idx => SearchController.catalogVisible(idx)
+                    onItemSelected: (mediaId, mediaType, videoId) => SearchController.openItem(mediaId, mediaType,
+                                                                                               videoId)
+                }
+            }
+
+            ColumnLayout {
+                anchors.centerIn: parent
+                visible: SearchController.resultsModel.count === 0 && !SearchController.loading
+                spacing: Theme.spaceMd
+
+                AppIcon {
+                    Layout.alignment: Qt.AlignHCenter
+                    iconName: "search"
+                    iconSize: 38
+                    tintColor: Theme.textMuted
+                }
+
+                Text {
+                    text: SearchController.query.length > 0 ? qsTr("No matching titles found") : qsTr(
+                                                                  "Type a movie, show, or magnet link above")
+                    color: Theme.textSecondary
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontBody
+                }
+            }
+        }
+    }
+}

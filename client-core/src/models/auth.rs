@@ -63,6 +63,19 @@ struct AppleLoginUser {
     name: String,
 }
 
+/// Snapshot of the active profile's authentication state and avatar URL.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AuthSnapshot {
+    /// Whether the active profile has an authenticated Stremio account.
+    pub authenticated: bool,
+    /// Authenticated user email address, or empty when signed out.
+    pub email: String,
+    /// Uppercase fallback avatar letter derived from the email address.
+    pub avatar_letter: String,
+    /// Profile avatar URL when configured.
+    pub avatar_url: Option<String>,
+}
+
 /// UI-agnostic controller for Stremio account login, registration, OAuth, and guest mode.
 #[derive(Clone)]
 pub struct AuthController {
@@ -89,15 +102,58 @@ impl AuthController {
         }
     }
 
+    /// Reads the current authentication state and cached avatar image for initial UI sync.
+    #[must_use]
+    pub fn current_snapshot(&self) -> (AuthSnapshot, Option<crate::ui::RgbaImage>) {
+        let (email, avatar_url) = self
+            .runtime
+            .model()
+            .ok()
+            .and_then(|model| {
+                model
+                    .ctx
+                    .profile
+                    .auth
+                    .as_ref()
+                    .map(|auth| (auth.user.email.clone(), auth.user.avatar.clone()))
+            })
+            .unwrap_or_default();
+        let authenticated = !email.is_empty();
+        let avatar_letter = email
+            .chars()
+            .next()
+            .map(|ch| ch.to_uppercase().to_string())
+            .unwrap_or_default();
+        let avatar_image = avatar_url
+            .as_deref()
+            .and_then(|raw| url::Url::parse(raw).ok())
+            .and_then(|parsed| crate::image_cache::get_poster_image(Some(&parsed)));
+        (
+            AuthSnapshot {
+                authenticated,
+                email,
+                avatar_letter,
+                avatar_url,
+            },
+            avatar_image,
+        )
+    }
+
     pub fn submit_login(&self, email: &str, password: &str) {
         let email = email.trim();
         if !is_valid_email(email) {
-            self.ui.emit(UiEvent::ErrorMessage(
+            self.ui.emit(UiEvent::AuthError(
                 "Please enter a valid email address".to_owned(),
             ));
             return;
         }
+        if password.is_empty() {
+            self.ui
+                .emit(UiEvent::AuthError("Please enter your password".to_owned()));
+            return;
+        }
         self.ui_state.set_guest_mode(false);
+        self.ui_state.set_auth_cancelled(false);
         self.ui.emit(UiEvent::AuthLoading(true));
         let rt = Arc::clone(&self.runtime);
         let email = email.to_owned();
@@ -124,12 +180,31 @@ impl AuthController {
     ) {
         let email = email.trim();
         if !is_valid_email(email) {
-            self.ui.emit(UiEvent::ErrorMessage(
+            self.ui.emit(UiEvent::AuthError(
                 "Please enter a valid email address".to_owned(),
             ));
             return;
         }
+        if password.is_empty() {
+            self.ui.emit(UiEvent::AuthError(
+                "Please enter a valid password".to_owned(),
+            ));
+            return;
+        }
+        if !tos {
+            self.ui.emit(UiEvent::AuthError(
+                "You must accept the Terms and Conditions".to_owned(),
+            ));
+            return;
+        }
+        if !privacy {
+            self.ui.emit(UiEvent::AuthError(
+                "You must accept the Privacy Policy".to_owned(),
+            ));
+            return;
+        }
         self.ui_state.set_guest_mode(false);
+        self.ui_state.set_auth_cancelled(false);
         self.ui.emit(UiEvent::AuthLoading(true));
         let rt = Arc::clone(&self.runtime);
         let email = email.to_owned();
@@ -158,6 +233,7 @@ impl AuthController {
         let login_url = format!("{STREMIO_URL}/login-fb/{state}");
 
         self.ui_state.set_guest_mode(false);
+        self.ui_state.set_auth_cancelled(false);
         self.ui.emit(UiEvent::AuthLoading(true));
 
         if let Err(error) = open::that(&login_url) {
@@ -219,6 +295,7 @@ impl AuthController {
         let login_url = format!("{STREMIO_URL}/login-apple/{state}");
 
         self.ui_state.set_guest_mode(false);
+        self.ui_state.set_auth_cancelled(false);
         self.ui.emit(UiEvent::AuthLoading(true));
 
         if let Err(error) = open::that(&login_url) {
@@ -277,6 +354,8 @@ impl AuthController {
 
     pub fn cancel_auth(&self) {
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
+        self.ui_state.set_auth_cancelled(true);
+        self.ui.emit(UiEvent::AuthLoading(false));
         self.ui.emit(UiEvent::Loading(false));
     }
 
@@ -304,7 +383,9 @@ impl AuthController {
     pub fn logout(&self) {
         let rt = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
+        self.social_login_generation.fetch_add(1, Ordering::SeqCst);
         self.ui_state.set_guest_mode(false);
+        self.ui_state.set_auth_cancelled(false);
         tokio::spawn(async move {
             rt.dispatch(RuntimeAction {
                 field: None,
@@ -316,6 +397,7 @@ impl AuthController {
 
     pub fn guest_login(&self) {
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
+        self.ui_state.set_auth_cancelled(true);
         self.ui_state.set_guest_mode(true);
         self.ui.emit(UiEvent::GuestLogin);
     }
@@ -323,7 +405,78 @@ impl AuthController {
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_email;
+    use std::sync::{Arc, Mutex};
+
+    use core_env::DesktopEnv;
+    use stremio_core::{
+        models::{ctx::Ctx, streaming_server::StreamingServer},
+        runtime::Runtime,
+        types::{
+            events::DismissedEventsBucket, library::LibraryBucket,
+            notifications::NotificationsBucket, profile::Profile,
+            search_history::SearchHistoryBucket, server_urls::ServerUrlsBucket,
+            streams::StreamsBucket,
+        },
+    };
+
+    use super::{AuthController, is_valid_email};
+    use crate::{
+        app_model::AppModel,
+        ui::{UiEvent, UiHandle, UiSink},
+        ui_state::AppUiState,
+    };
+
+    struct RecordingSink(Arc<Mutex<Vec<UiEvent>>>);
+
+    impl UiSink for RecordingSink {
+        fn send(&self, event: UiEvent) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+        }
+
+        fn quit(&self) {}
+    }
+
+    fn make_controller() -> (AuthController, Arc<Mutex<Vec<UiEvent>>>, Arc<AppUiState>) {
+        let profile = Profile::default();
+        let uid = profile.uid();
+        let (streaming_server, _) = StreamingServer::new::<DesktopEnv>(&profile);
+        let model = AppModel {
+            ctx: Ctx::new(
+                profile,
+                LibraryBucket::new(uid.clone(), vec![]),
+                StreamsBucket::new(uid.clone()),
+                ServerUrlsBucket::new::<DesktopEnv>(uid.clone()),
+                NotificationsBucket::new::<DesktopEnv>(uid.clone(), vec![]),
+                SearchHistoryBucket::new(uid.clone()),
+                DismissedEventsBucket::new(uid),
+            ),
+            auth_link: Default::default(),
+            data_export: Default::default(),
+            continue_watching_preview: Default::default(),
+            board: Default::default(),
+            discover: Default::default(),
+            library: Default::default(),
+            continue_watching: Default::default(),
+            search: Default::default(),
+            local_search: Default::default(),
+            calendar: Default::default(),
+            meta_details: Default::default(),
+            player: Default::default(),
+            remote_addons: Default::default(),
+            installed_addons: Default::default(),
+            addon_details: Default::default(),
+            streaming_server,
+        };
+        let (runtime, _rx) = Runtime::<DesktopEnv, _>::new(model, vec![], 16);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        let controller = AuthController::new(Arc::new(runtime), ui, Arc::clone(&ui_state));
+        (controller, events, ui_state)
+    }
 
     #[test]
     fn validates_email_shape_before_authentication() {
@@ -332,5 +485,42 @@ mod tests {
         assert!(!is_valid_email("viewer"));
         assert!(!is_valid_email("@example.com"));
         assert!(!is_valid_email("viewer @example.com"));
+    }
+
+    #[test]
+    fn rejects_invalid_login_and_register_inputs_via_auth_error() {
+        let (controller, events, _) = make_controller();
+        controller.submit_login("invalid-email", "secret");
+        controller.submit_login("viewer@example.com", "");
+        controller.submit_register("viewer@example.com", "secret", false, true, false);
+        controller.submit_register("viewer@example.com", "secret", true, false, false);
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 4);
+        assert!(
+            recorded
+                .iter()
+                .all(|event| matches!(event, UiEvent::AuthError(_)))
+        );
+    }
+
+    #[test]
+    fn cancel_and_guest_update_cancellation_and_guest_flags() {
+        let (controller, events, ui_state) = make_controller();
+        controller.cancel_auth();
+        assert!(ui_state.auth_cancelled());
+
+        controller.guest_login();
+        assert!(ui_state.guest_mode());
+        assert!(ui_state.auth_cancelled());
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(matches!(recorded[0], UiEvent::AuthLoading(false)));
+        assert!(matches!(recorded[1], UiEvent::Loading(false)));
+        assert!(matches!(recorded[2], UiEvent::GuestLogin));
     }
 }
