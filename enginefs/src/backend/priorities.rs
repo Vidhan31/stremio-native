@@ -4,15 +4,22 @@ use serde::{Deserialize, Serialize};
 /// near MPV's 4 MiB network buffer so rare seek/Cues pieces are not starved by
 /// a large urgent head window.
 pub const MIN_STARTUP_BYTES: u64 = 4 * 1024 * 1024;
+/// Minimum startup window size in bytes.
 pub const MAX_STARTUP_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum hot read-ahead window size during seeks or sequential playback.
 pub const MAX_SEEK_HOT_WINDOW_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum warm read-ahead window size.
 pub const MAX_WARM_WINDOW_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum window size for container metadata (MKV Cues / MP4 moov) reads.
 pub const MAX_CONTAINER_METADATA_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum window size for explicit download-range requests.
 pub const MAX_DOWNLOAD_RANGE_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
+/// Threshold below which a file is treated as small for startup sizing.
 pub const SMALL_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum pieces to prioritize before first byte is delivered.
 pub const MAX_STARTUP_PIECES: i32 = 4;
+/// Maximum startup pieces for small files when bitrate is unknown.
 pub const MAX_SMALL_FILE_STARTUP_PIECES: i32 = 32;
 
 /// Minimum pieces to prioritize before first byte is delivered.
@@ -21,9 +28,13 @@ pub const MIN_STARTUP_PIECES: i32 = 2;
 /// Aggressive seek/read-ahead defaults. These are internal on purpose: tuning is
 /// driven by runtime measurements and logs rather than user-facing settings.
 pub const MIN_SEEK_HOT_PIECES: i32 = 24;
+/// Number of immediate pieces prioritized on a seek.
 pub const SEEK_IMMEDIATE_PIECES: i32 = 12;
+/// Maximum pieces in the hot read-ahead band.
 pub const MAX_HOT_PIECES: i32 = 96;
+/// Maximum pieces in the warm read-ahead band.
 pub const MAX_WARM_PIECES: i32 = 192;
+/// Minimum interval in milliseconds between blocked-stream replans.
 pub const BLOCKED_REPLAN_INTERVAL_MS: u64 = 8_000;
 const MIN_PIECE_DEADLINE_STEP_MS: u64 = 500;
 const MAX_PIECE_DEADLINE_STEP_MS: u64 = 30_000;
@@ -42,6 +53,7 @@ pub fn container_metadata_start(file_size: u64) -> u64 {
     }
 }
 
+/// Returns `true` if a byte-range read falls inside the tail container metadata region.
 pub fn is_container_metadata_request(start: u64, requested_len: u64, file_size: u64) -> bool {
     start > 0
         && file_size > 0
@@ -50,27 +62,41 @@ pub fn is_container_metadata_request(start: u64, requested_len: u64, file_size: 
         && start >= container_metadata_start(file_size)
 }
 
+/// High-level streaming or download intent used to size piece priority windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PlaybackIntent {
+    /// Initial startup of a direct HTTP stream.
     DirectInitial,
+    /// Seek inside a direct HTTP stream.
     DirectSeek,
+    /// Steady sequential reading on a direct HTTP stream.
     DirectSequential,
+    /// Initial startup of an HLS transcode/remux stream.
     HlsInitial,
+    /// Seek inside an HLS stream.
     HlsSeek,
+    /// Steady sequential reading on an HLS stream.
     HlsSequential,
+    /// Full-file background download.
     DownloadFull,
+    /// Explicit byte-range download.
     DownloadRange,
+    /// Tail read probing container seek indexes (`MKV` Cues / `MP4` moov).
     ContainerMetadata,
+    /// Internal media probe (`ffprobe` / `OpenSubtitles` hash).
     InternalProbe,
+    /// Low-priority background keep-alive.
     Background,
 }
 
 impl PlaybackIntent {
+    /// Returns `true` for HLS-family intents.
     pub fn is_hls(self) -> bool {
         matches!(self, Self::HlsInitial | Self::HlsSeek | Self::HlsSequential)
     }
 
+    /// Transitions an initial or seek intent to its sequential counterpart after first byte.
     #[must_use]
     pub fn sequential_after_first_byte(self) -> Self {
         match self {
@@ -83,6 +109,7 @@ impl PlaybackIntent {
         }
     }
 
+    /// Returns the seek intent corresponding to this intent's family.
     #[must_use]
     pub fn seek_for_same_family(self) -> Self {
         if self.is_hls() {
@@ -95,10 +122,12 @@ impl PlaybackIntent {
     }
 }
 
+/// Returns `true` when `intent` should use sequential download mode on disk.
 pub fn disk_backed_sequential_download(intent: PlaybackIntent) -> bool {
     matches!(intent, PlaybackIntent::DownloadFull)
 }
 
+/// Returns the baseline `libtorrent` file priority for `intent`.
 pub fn disk_backed_file_baseline_priority(intent: PlaybackIntent) -> i32 {
     match intent {
         PlaybackIntent::DownloadFull | PlaybackIntent::DownloadRange => 7,
@@ -122,6 +151,7 @@ pub fn disk_backed_file_baseline_priority(intent: PlaybackIntent) -> i32 {
     }
 }
 
+/// Returns the uncapped forward piece window size for `intent`.
 pub fn disk_backed_forward_window_pieces(intent: PlaybackIntent) -> i32 {
     match intent {
         PlaybackIntent::DownloadFull => 64,
@@ -139,6 +169,7 @@ pub fn disk_backed_forward_window_pieces(intent: PlaybackIntent) -> i32 {
     }
 }
 
+/// Returns the forward piece window size for `intent` capped by `piece_length`.
 pub fn disk_backed_forward_window_pieces_for(intent: PlaybackIntent, piece_length: u64) -> i32 {
     let pieces = disk_backed_forward_window_pieces(intent);
     let byte_cap = match intent {
@@ -157,6 +188,7 @@ pub fn disk_backed_forward_window_pieces_for(intent: PlaybackIntent, piece_lengt
     cap_pieces_by_bytes(pieces, piece_length, byte_cap)
 }
 
+/// Computes the per-piece deadline step in milliseconds for `libtorrent`.
 pub fn playback_deadline_step_ms(
     piece_length: u64,
     bitrate_bytes_per_sec: Option<u64>,
@@ -174,29 +206,41 @@ pub fn playback_deadline_step_ms(
         .saturating_mul(1_000)
         .div_ceil(effective_rate)
         .clamp(MIN_PIECE_DEADLINE_STEP_MS, MAX_PIECE_DEADLINE_STEP_MS);
-    step_ms as i32
+    i32::try_from(step_ms).unwrap_or(i32::MAX)
 }
 
+/// System/cache memory pressure signal used to scale read-ahead windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MemoryPressure {
+    /// Normal memory availability.
     Normal,
+    /// High memory pressure; shrink speculative read-ahead windows.
     High,
 }
 
+/// Priority tier assigned to a piece within the active window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PriorityBand {
+    /// Urgent pieces needed immediately for playback.
     Immediate,
+    /// Near-future read-ahead pieces.
     Hot,
+    /// Speculative forward buffer pieces.
     Warm,
+    /// Container metadata (`MKV` Cues / `MP4` moov) pieces.
     Metadata,
+    /// Low-priority background pieces.
     Background,
 }
 
+/// Piece cache configuration passed to [`crate::piece_cache::PieceCacheManager`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct EngineCacheConfig {
+    /// Maximum cache size in bytes.
     pub size: u64,
+    /// Whether caching is enabled.
     pub enabled: bool,
 }
 
@@ -209,46 +253,80 @@ impl Default for EngineCacheConfig {
     }
 }
 
+/// Inputs evaluated by [`PlaybackPriorityPolicy::decide`].
 #[derive(Debug, Clone, Copy)]
 pub struct PriorityContext {
+    /// Active playback or download intent.
     pub intent: PlaybackIntent,
+    /// Piece index at the current read cursor.
     pub current_piece: i32,
+    /// First piece index belonging to the file.
     pub first_piece: i32,
+    /// Last piece index belonging to the file.
     pub last_piece: i32,
+    /// Torrent piece length in bytes.
     pub piece_length: u64,
+    /// File length in bytes.
     pub file_size: u64,
+    /// Estimated media bitrate in bytes per second.
     pub bitrate_bytes_per_sec: Option<u64>,
+    /// Current torrent download rate in bytes per second.
     pub download_rate_bytes_per_sec: u64,
+    /// Connected peer count.
     pub peers: u64,
+    /// Configured cache capacity in bytes (`0` if unbounded/disabled).
     pub cache_size_bytes: u64,
+    /// Current memory pressure level.
     pub memory_pressure: MemoryPressure,
+    /// Consecutive read stalls observed on this stream.
     pub consecutive_waits: u32,
+    /// Whether the stream has already delivered its first byte.
     pub first_byte_sent: bool,
 }
 
+/// Priority and deadline assignment for a single piece.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PriorityAssignment {
+    /// Target piece index.
     pub piece_idx: i32,
+    /// `libtorrent` piece priority (`0..=7`).
     pub piece_priority: i32,
+    /// Piece deadline in milliseconds.
     pub deadline: i32,
+    /// Logical priority band.
     pub band: PriorityBand,
 }
 
+/// Legacy alias for [`PriorityAssignment`].
 pub type PriorityItem = PriorityAssignment;
 
+/// Output of [`PlaybackPriorityPolicy::decide`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PriorityDecision {
+    /// Per-piece priority assignments.
     pub assignments: Vec<PriorityAssignment>,
+    /// Total pieces covered by the decision.
     pub target_window_pieces: i32,
+    /// Number of pieces in the immediate band.
     pub immediate_pieces: i32,
+    /// Number of pieces in the hot band.
     pub hot_window_pieces: i32,
+    /// Number of pieces in the warm band.
     pub warm_window_pieces: i32,
+    /// Diagnostic label describing how the decision was reached.
     pub reason: String,
 }
 
+/// Stateless policy computing piece priority windows for streaming and downloads.
+#[derive(Debug)]
 pub struct PlaybackPriorityPolicy;
 
 impl PlaybackPriorityPolicy {
+    /// Computes piece priorities and deadlines for `ctx`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Centralized priority decision table across all playback intents"
+    )]
     pub fn decide(ctx: PriorityContext) -> PriorityDecision {
         if ctx.piece_length == 0
             || ctx.current_piece < ctx.first_piece
@@ -265,12 +343,17 @@ impl PlaybackPriorityPolicy {
         }
 
         let max_cache_pieces = if ctx.cache_size_bytes > 0 {
-            (ctx.cache_size_bytes / ctx.piece_length).max(1) as i32
+            i32::try_from((ctx.cache_size_bytes / ctx.piece_length).max(1)).unwrap_or(i32::MAX)
         } else {
             MAX_HOT_PIECES
         };
         let remaining_pieces = ctx.last_piece.saturating_sub(ctx.current_piece) + 1;
 
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::as_conversions,
+            reason = "Coarse download-to-bitrate ratio for priority window sizing"
+        )]
         let bitrate_ratio = ctx
             .bitrate_bytes_per_sec
             .filter(|bitrate| *bitrate > 0)
@@ -313,7 +396,9 @@ impl PlaybackPriorityPolicy {
                         MAX_STARTUP_PIECES
                     };
                 let min_startup_pieces = MIN_STARTUP_PIECES.min(max_startup_pieces).max(1);
-                let pieces = (pieces as i32).clamp(min_startup_pieces, max_startup_pieces);
+                let pieces = i32::try_from(pieces)
+                    .unwrap_or(i32::MAX)
+                    .clamp(min_startup_pieces, max_startup_pieces);
                 // Keep the immediate band small so the swarm focuses bandwidth
                 // on the head pieces the player needs for its first bytes; the
                 // rest of the startup window rides in the hot band behind it.
@@ -391,7 +476,7 @@ impl PlaybackPriorityPolicy {
         immediate = immediate.min(hot).max(0);
 
         let target_window = hot + warm;
-        let mut assignments = Vec::with_capacity(target_window as usize);
+        let mut assignments = Vec::with_capacity(usize::try_from(target_window).unwrap_or(0));
         for distance in 0..target_window {
             let piece_idx = ctx.current_piece + distance;
             if piece_idx > ctx.last_piece {
@@ -424,7 +509,7 @@ fn pieces_for_bytes(bytes: u64, piece_length: u64) -> i32 {
     }
 
     let pieces = bytes.saturating_add(piece_length.saturating_sub(1)) / piece_length;
-    pieces.clamp(1, i32::MAX as u64) as i32
+    i32::try_from(pieces.max(1)).unwrap_or(i32::MAX)
 }
 
 fn cap_pieces_by_bytes(pieces: i32, piece_length: u64, max_bytes: u64) -> i32 {
@@ -495,7 +580,9 @@ fn dynamic_hot_window(ctx: &PriorityContext, bitrate_ratio: Option<f64>) -> i32 
     };
 
     if let Some(bitrate) = ctx.bitrate_bytes_per_sec.filter(|bitrate| *bitrate > 0) {
-        let pieces_for_10s = ((bitrate.saturating_mul(10)) / ctx.piece_length).max(1) as i32;
+        let pieces_for_10s =
+            i32::try_from(((bitrate.saturating_mul(10)) / ctx.piece_length).max(1))
+                .unwrap_or(i32::MAX);
         hot = hot.max(pieces_for_10s);
     }
 
@@ -561,7 +648,7 @@ pub fn calculate_priorities(
         first_piece: 0,
         last_piece: total_pieces.saturating_sub(1),
         piece_length,
-        file_size: total_pieces.max(0) as u64 * piece_length,
+        file_size: u64::try_from(total_pieces).unwrap_or(0) * piece_length,
         bitrate_bytes_per_sec: bitrate,
         download_rate_bytes_per_sec: download_speed,
         peers: 8,
@@ -625,14 +712,9 @@ mod tests {
         assert_eq!(decision.assignments[0].piece_priority, 7);
         assert_eq!(decision.assignments[3].piece_priority, 7);
         assert_eq!(decision.assignments[4].piece_priority, 7);
-        assert_eq!(
-            decision.assignments[SEEK_IMMEDIATE_PIECES as usize - 1].piece_priority,
-            7
-        );
-        assert_eq!(
-            decision.assignments[SEEK_IMMEDIATE_PIECES as usize].piece_priority,
-            4
-        );
+        let imm_idx = usize::try_from(SEEK_IMMEDIATE_PIECES).unwrap_or(0);
+        assert_eq!(decision.assignments[imm_idx - 1].piece_priority, 7);
+        assert_eq!(decision.assignments[imm_idx].piece_priority, 4);
     }
 
     #[test]
@@ -810,7 +892,8 @@ mod tests {
         let mut ctx = base_context(PlaybackIntent::DirectSeek);
         ctx.piece_length = 16 * 1024 * 1024;
         ctx.download_rate_bytes_per_sec = 12 * 1024 * 1024;
-        let expected_hot = (MAX_SEEK_HOT_WINDOW_BYTES / ctx.piece_length) as i32;
+        let expected_hot =
+            i32::try_from(MAX_SEEK_HOT_WINDOW_BYTES / ctx.piece_length).unwrap_or(i32::MAX);
         let decision = PlaybackPriorityPolicy::decide(ctx);
 
         assert_eq!(decision.hot_window_pieces, expected_hot);
@@ -841,7 +924,10 @@ mod tests {
         let decision = PlaybackPriorityPolicy::decide(ctx);
 
         assert_eq!(decision.hot_window_pieces, 4);
-        assert!(decision.hot_window_pieces as u64 * piece_length <= MAX_STARTUP_WINDOW_BYTES);
+        assert!(
+            u64::try_from(decision.hot_window_pieces).unwrap_or(0) * piece_length
+                <= MAX_STARTUP_WINDOW_BYTES
+        );
         assert_eq!(decision.warm_window_pieces, 0);
         // Immediate band stays focused on the head so the first pieces get
         // all the bandwidth instead of the whole file downloading in parallel.

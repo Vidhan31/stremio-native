@@ -112,6 +112,11 @@ async fn request_segments(
     Ok(segments)
 }
 
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "segment end time is represented as floating-point seconds by the upstream format"
+)]
 fn append_segments(
     segments: &mut Vec<TidbSegment>,
     source: Option<Vec<TidbResponseSegment>>,
@@ -127,8 +132,7 @@ fn append_segments(
             start_secs: segment.start_ms.unwrap_or_default() / 1_000.0,
             end_secs: segment
                 .end_ms
-                .map(|milliseconds| milliseconds / 1_000.0)
-                .unwrap_or(duration_secs as f64),
+                .map_or(duration_secs as f64, |milliseconds| milliseconds / 1_000.0),
         }
     }));
 }

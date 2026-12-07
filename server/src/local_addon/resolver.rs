@@ -23,10 +23,7 @@ pub(crate) async fn resolve_imdb(
     let _ = type_; // Might use later for filtering
     let safe_title = urlencoding::encode(title);
     let first_char = title.chars().next().unwrap_or('a').to_ascii_lowercase();
-    let url = format!(
-        "https://sg.media-imdb.com/suggests/{}/{}.json",
-        first_char, safe_title
-    );
+    let url = format!("https://sg.media-imdb.com/suggests/{first_char}/{safe_title}.json");
 
     // IMDB returns JSONP, e.g., imdb$frozen({"d": ...})
     // We need to strip the callback wrapper

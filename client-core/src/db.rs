@@ -24,6 +24,10 @@ const LATEST_SCHEMA_VERSION: i64 = 2;
 
 #[tracing::instrument(skip(database_path))]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "database initialization preserves the ordered schema and migration transaction"
+)]
 pub async fn init_db(database_path: &Path) -> anyhow::Result<()> {
     if lock_slot(DB.get_or_init(|| Mutex::new(None))).is_some() {
         return Err(anyhow::anyhow!("DB already initialized"));
@@ -429,7 +433,7 @@ pub async fn get_setting(key: &str) -> anyhow::Result<Option<String>> {
         key = %key,
         elapsed_ms = start.elapsed().as_millis(),
         success = res.is_ok(),
-        found = res.as_ref().map(|opt| opt.is_some()).unwrap_or(false),
+        found = res.as_ref().is_ok_and(std::option::Option::is_some),
         "DB: get_setting"
     );
     res
@@ -559,7 +563,7 @@ pub async fn get_logs(limit: usize) -> anyhow::Result<Vec<String>> {
             .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_default();
 
-        entries.push(format!("[{}] [{}] {}", time_str, level, msg));
+        entries.push(format!("[{time_str}] [{level}] {msg}"));
     }
     Ok(entries)
 }
@@ -660,7 +664,7 @@ mod tests {
     async fn connection_guard_waits_until_previous_operation_finishes() {
         let slot = Arc::new(AsyncMutex::new(Some(memory_connection().await)));
         let first = active_connection(slot.lock().await).expect("first connection guard");
-        let second_slot = slot.clone();
+        let second_slot = Arc::clone(&slot);
         let mut second =
             tokio::spawn(
                 async move { active_connection(second_slot.lock().await).map(|_guard| ()) },

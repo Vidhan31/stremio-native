@@ -35,8 +35,9 @@ impl RgbaImage {
     /// Returns the total byte length of the pixel buffer (`width * height * 4`).
     #[must_use]
     pub fn byte_len(&self) -> usize {
-        (self.width as usize)
-            .saturating_mul(self.height as usize)
+        usize::try_from(self.width)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(usize::try_from(self.height).unwrap_or(usize::MAX))
             .saturating_mul(4)
     }
 }
@@ -93,6 +94,10 @@ pub struct DiscoverFilterOptionView {
 
 /// UI-agnostic Discover page projection snapshot.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "these fields are independent frontend loading and capability flags"
+)]
 pub struct DiscoverSyncView {
     pub loading: bool,
     pub loading_next_page: bool,
@@ -183,6 +188,10 @@ pub struct SearchResultsSyncView {
 
 /// UI-agnostic addon catalog/installed item view model.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "addon capabilities and statuses are independent frontend protocol flags"
+)]
 pub struct AddonItemView {
     pub id: String,
     pub name: String,
@@ -220,6 +229,10 @@ pub struct AddonDetailsSyncView {
 
 /// UI-agnostic series episode item view model.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "episode playback and library statuses are independent frontend protocol flags"
+)]
 pub struct EpisodeItemView {
     pub id: String,
     pub title: String,
@@ -237,6 +250,10 @@ pub struct EpisodeItemView {
 
 /// UI-agnostic details / preview metadata snapshot.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "details presentation properties are independent frontend protocol flags"
+)]
 pub struct DetailsSyncView {
     pub media_id: String,
     pub presentation: DetailsPresentation,
@@ -304,6 +321,10 @@ pub struct StreamingStatsView {
 
 /// UI-agnostic profile + streaming server settings snapshot.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "these values mirror independent binary settings in the frontend protocol"
+)]
 pub struct SettingsSyncView {
     pub locale: String,
     pub interface_language: String,
@@ -390,6 +411,10 @@ pub enum ThemeAppearanceUpdate {
 
 /// Profile-specific startup config & paths snapshot projected after DB activation.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "startup readiness properties are independent frontend protocol flags"
+)]
 pub struct StartupConfigView {
     pub hardware_acceleration: bool,
     pub thumbnail_previews: bool,
@@ -503,6 +528,10 @@ pub enum TaskbarButtonState {
 
 /// UI-agnostic download row view model.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "download actions are independent capabilities in the frontend protocol"
+)]
 pub struct DownloadItemView {
     pub id: String,
     pub title: String,
@@ -594,6 +623,10 @@ pub struct PreviewProjection {
 
 /// Timeline thumbnail preview state snapshot.
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "thumbnail visibility and loading states are independent frontend protocol flags"
+)]
 pub struct ThumbnailProjection {
     pub token: u64,
     pub visible: bool,
@@ -618,6 +651,8 @@ pub trait UiSink: Send + Sync + 'static {
 /// Cheaply cloneable handle used by `client-core` services to notify the UI.
 #[derive(Clone)]
 pub struct UiHandle(Arc<dyn UiSink>);
+
+impl_opaque_debug!(UiHandle);
 
 impl UiHandle {
     /// Wraps a frontend [`UiSink`] implementation.
@@ -799,8 +834,6 @@ pub enum UiEvent {
         seek_step_seconds: Option<f32>,
         short_seek_step_seconds: Option<f32>,
     },
-    /// Video shader preset availability and active preset updated.
-    PlayerShaderUpdated(crate::shaders::ShaderUiProjection),
     /// Player series episode selector & next-episode metadata updated or cleared.
     PlayerEpisodeSelectorUpdated(Option<Box<PlayerEpisodeSelectorView>>),
     /// Player active episode index changed (including return-to-details switch).

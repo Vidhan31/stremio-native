@@ -142,8 +142,8 @@ impl LocalLibraryManager {
         persist_scan(&root, &items).await?;
         let _ = self.progress.send(ScanProgress {
             root_id: root.id,
-            visited: items.len() as u64,
-            matched: items.len() as u64,
+            visited: u64::try_from(items.len()).unwrap_or(u64::MAX),
+            matched: u64::try_from(items.len()).unwrap_or(u64::MAX),
             complete: true,
             error: None,
         });
@@ -207,7 +207,7 @@ impl LocalLibraryManager {
     fn retain_watcher(&self, watcher: LocalWatcher) {
         self.watchers
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(watcher);
     }
 }
@@ -303,7 +303,9 @@ pub async fn list_items() -> Result<Vec<LocalMediaItem>, LocalLibraryError> {
             size_bytes: row
                 .get::<i64>(3)
                 .map_err(|_| LocalLibraryError::Database)?
-                .max(0) as u64,
+                .max(0)
+                .try_into()
+                .expect("non-negative i64 values fit in u64"),
             modified_at: row.get(4).map_err(|_| LocalLibraryError::Database)?,
             fingerprint: row.get(5).map_err(|_| LocalLibraryError::Database)?,
             media_type,
@@ -377,6 +379,8 @@ pub struct LocalLibraryController {
     manager: LocalLibraryManager,
     ui: UiHandle,
 }
+
+impl_opaque_debug!(LocalLibraryManager, LocalWatcher, LocalLibraryController);
 
 impl LocalLibraryController {
     pub fn start(ui: UiHandle) -> Self {
@@ -478,7 +482,7 @@ fn scan_root(
             let _ = progress.send(ScanProgress {
                 root_id: root.id.clone(),
                 visited,
-                matched: items.len() as u64,
+                matched: u64::try_from(items.len()).unwrap_or(u64::MAX),
                 complete: false,
                 error: None,
             });
@@ -494,7 +498,7 @@ fn inspect_media_file(root: &LocalRoot, path: &Path) -> Result<LocalMediaItem, L
         .modified()
         .ok()
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs() as i64)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or_default();
     let fingerprint = fingerprint(path, size_bytes)?;
     let parsed = parse_filename(path);
@@ -538,6 +542,7 @@ async fn persist_scan(root: &LocalRoot, items: &[LocalMediaItem]) -> Result<(), 
         .await
         .map_err(|_| LocalLibraryError::Database)?;
     for item in items {
+        let size_bytes = i64::try_from(item.size_bytes).map_err(|_| LocalLibraryError::Database)?;
         let moved = transaction
             .execute(
                 "UPDATE local_media_items SET
@@ -547,7 +552,7 @@ async fn persist_scan(root: &LocalRoot, items: &[LocalMediaItem]) -> Result<(), 
                 (
                     item.root_id.as_str(),
                     item.path.to_string_lossy().as_ref(),
-                    item.size_bytes as i64,
+                    size_bytes,
                     item.modified_at,
                     item.media_type.as_db(),
                     item.title.as_str(),
@@ -555,7 +560,7 @@ async fn persist_scan(root: &LocalRoot, items: &[LocalMediaItem]) -> Result<(), 
                     item.episode.map(i64::from),
                     item.metadata.to_string(),
                     item.fingerprint.as_str(),
-                    item.size_bytes as i64,
+                    size_bytes,
                 ),
             )
             .await
@@ -576,7 +581,7 @@ async fn persist_scan(root: &LocalRoot, items: &[LocalMediaItem]) -> Result<(), 
                         item.id.as_str(),
                         item.root_id.as_str(),
                         item.path.to_string_lossy().as_ref(),
-                        item.size_bytes as i64,
+                        size_bytes,
                         item.modified_at,
                         item.fingerprint.as_str(),
                         item.media_type.as_db(),
@@ -677,8 +682,10 @@ fn fingerprint(path: &Path, size: u64) -> Result<String, LocalLibraryError> {
         .read(&mut buffer)
         .map_err(|_| LocalLibraryError::Scan)?;
     hasher.update(&buffer[..read]);
-    if size > FINGERPRINT_CHUNK_SIZE as u64 {
-        file.seek(SeekFrom::End(-(FINGERPRINT_CHUNK_SIZE as i64)))
+    if size > u64::try_from(FINGERPRINT_CHUNK_SIZE).expect("fingerprint chunk size fits in u64") {
+        let chunk_size =
+            i64::try_from(FINGERPRINT_CHUNK_SIZE).expect("fingerprint chunk size fits in i64");
+        file.seek(SeekFrom::End(-chunk_size))
             .map_err(|_| LocalLibraryError::Scan)?;
         let read = file
             .read(&mut buffer)

@@ -1,14 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "app",
     "client-core",
     "qt-bridge",
     "credential-store",
     "debrid",
     "media-integrations",
     "core-env",
-    "playback-mpv",
     "server-connector",
     "stream-ranking",
     "enginefs",
@@ -41,7 +39,6 @@ encoding_rs = "0.8.44"
 futures = "0.3.34"
 futures-util = "0.3.34"
 fluent-bundle = "0.16.0"
-glow = "0.18.0"
 http = "1.5.0"
 image = { version = "0.25.10", default-features = false }
 m3u8-rs = "6.0.1"

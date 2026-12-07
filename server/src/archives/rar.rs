@@ -12,7 +12,10 @@ pub(crate) struct RarHandler {
 }
 
 impl RarHandler {
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Convenience constructor retained for default cache config"
+    )]
     pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             path,
@@ -52,7 +55,7 @@ impl ArchiveReader for RarHandler {
             .iter()
             .find(|e| e.name == path_string)
             .map(|e| e.size)
-            .ok_or_else(|| anyhow::anyhow!("File not found in archive: {}", path_string))?;
+            .ok_or_else(|| anyhow::anyhow!("File not found in archive: {path_string}"))?;
 
         // Create cache in the configured cache directory
         let cache_dir = self.cache_config.get_dir_or_temp();

@@ -19,7 +19,7 @@ It pairs with the repository's `triplets/` and `vcpkg-overlays/` (specifically `
 ### Stremio Core
 
 Stremio Core pins upstream `Stremio/stremio-core` at commit `feff147bc1be9585ecde5a902065704b8d7414d7`.
-Upstream now uses `flate2 = "1"`, matching the app's `zip` crate and Stream Server (`flate2` 1.1.x), so the `Vidhan31/stremio-core` fork pin is no longer needed.
+Upstream now uses `flat2 = "1"`, matching the app's `zip` crate and Stream Server (`flat2` 1.1.x), so the `Vidhan31/stremio-core` fork pin is no longer needed.
 
 ## Slint runtime and vendor patch
 

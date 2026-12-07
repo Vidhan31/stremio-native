@@ -47,6 +47,14 @@ pub struct RuntimeHost<R> {
     switch_gate: tokio::sync::Mutex<()>,
 }
 
+impl<R> std::fmt::Debug for RuntimeHost<R> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeHost")
+            .finish_non_exhaustive()
+    }
+}
+
 impl<R: Send + Sync + 'static> RuntimeHost<R> {
     pub fn new(profile_id: ProfileId, runtime: Arc<R>) -> Self {
         Self {
@@ -63,14 +71,14 @@ impl<R: Send + Sync + 'static> RuntimeHost<R> {
     pub fn active_profile(&self) -> ProfileId {
         self.active_profile
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
     pub fn runtime(&self) -> Arc<R> {
         self.runtime
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -81,7 +89,7 @@ impl<R: Send + Sync + 'static> RuntimeHost<R> {
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancellation
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -90,7 +98,7 @@ impl<R: Send + Sync + 'static> RuntimeHost<R> {
         let task = tokio::spawn(future);
         self.tasks
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, task);
         id
     }
@@ -117,7 +125,7 @@ impl<R: Send + Sync + 'static> RuntimeHost<R> {
         *self
             .cancellation
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cancellation.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cancellation.clone();
 
         match factory
             .build(&target, generation, cancellation.clone())
@@ -127,11 +135,11 @@ impl<R: Send + Sync + 'static> RuntimeHost<R> {
                 *self
                     .active_profile
                     .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = target;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = target;
                 *self
                     .runtime
                     .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime.clone();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&runtime);
                 Ok(runtime)
             }
             Err(target_error) => {
@@ -141,7 +149,7 @@ impl<R: Send + Sync + 'static> RuntimeHost<R> {
                 *self
                     .cancellation
                     .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = rollback_token.clone();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = rollback_token.clone();
                 match factory
                     .build(&previous_profile, rollback_generation, rollback_token)
                     .await
@@ -150,7 +158,7 @@ impl<R: Send + Sync + 'static> RuntimeHost<R> {
                         *self
                             .runtime
                             .write()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime;
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
                         Err(RuntimeHostError::Construction {
                             target: target_error.to_string(),
                             rollback: "restored previous profile".to_owned(),
@@ -160,7 +168,7 @@ impl<R: Send + Sync + 'static> RuntimeHost<R> {
                         *self
                             .runtime
                             .write()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = previous_runtime;
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = previous_runtime;
                         Err(RuntimeHostError::Construction {
                             target: target_error.to_string(),
                             rollback: rollback_error.to_string(),
@@ -182,7 +190,7 @@ impl<R: Send + Sync + 'static> RuntimeHost<R> {
             let mut tasks = self
                 .tasks
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *tasks)
                 .into_values()
                 .collect::<Vec<_>>()

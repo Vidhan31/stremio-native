@@ -26,15 +26,15 @@ pub(crate) struct ProgressiveCache {
 }
 
 impl ProgressiveCache {
-    /// Create a new ProgressiveCache using system temp directory
+    /// Create a new `ProgressiveCache` using system temp directory
     pub(crate) async fn new(total_size: Option<u64>) -> io::Result<(Self, CacheWriter)> {
         // We use std NamedTempFile to create the path and handle, but open with tokio
         let temp_file = NamedTempFile::new()?;
         Self::from_temp_file(temp_file, total_size).await
     }
 
-    /// Create a new ProgressiveCache in a specific directory
-    /// This allows respecting the user's cache_root setting
+    /// Create a new `ProgressiveCache` in a specific directory
+    /// This allows respecting the user's `cache_root` setting
     pub(crate) async fn new_in_dir(
         dir: &std::path::Path,
         total_size: Option<u64>,
@@ -76,7 +76,7 @@ impl ProgressiveCache {
             state_tx: tx.clone(),
             file: writer_file,
             _video_file_size: total_size,
-            notify: notify.clone(),
+            notify: Arc::clone(&notify),
             path: temp_path.clone(),
         };
 
@@ -99,7 +99,7 @@ impl ProgressiveCache {
             file,
             pos: 0,
             total_size: self.total_size,
-            notify: self.notify.clone(),
+            notify: Arc::clone(&self.notify),
         })
     }
 }
@@ -123,7 +123,7 @@ impl AsyncWrite for CacheWriter {
             && n > 0
         {
             self.state_tx.send_modify(|state| {
-                state.written_bytes += n as u64;
+                state.written_bytes += u64::try_from(n).unwrap_or(u64::MAX);
             });
             self.notify.notify_waiters();
         }
@@ -163,7 +163,7 @@ impl CacheWriter {
         Ok(SyncCacheWriter {
             state_tx: self.state_tx.clone(),
             file,
-            notify: self.notify.clone(),
+            notify: Arc::clone(&self.notify),
         })
     }
 }
@@ -197,7 +197,7 @@ impl std::io::Write for SyncCacheWriter {
         let n = self.file.write(buf)?;
         if n > 0 {
             self.state_tx.send_modify(|state| {
-                state.written_bytes += n as u64;
+                state.written_bytes += u64::try_from(n).unwrap_or(u64::MAX);
             });
             self.notify.notify_waiters();
         }
@@ -235,7 +235,9 @@ impl AsyncRead for ProgressiveReader {
             // Check if data available
             if self.pos < current_state.written_bytes {
                 let available = current_state.written_bytes - self.pos;
-                let needed = buf.remaining().min(available as usize);
+                let needed = buf
+                    .remaining()
+                    .min(usize::try_from(available).unwrap_or(usize::MAX));
 
                 if needed == 0 && buf.remaining() == 0 {
                     return Poll::Ready(Ok(()));
@@ -261,7 +263,7 @@ impl AsyncRead for ProgressiveReader {
                             // Or filesystem lag?
                             // Return pending to wait for more?
                         } else {
-                            self.pos += bytes_read as u64;
+                            self.pos += u64::try_from(bytes_read).unwrap_or(u64::MAX);
                             return Poll::Ready(Ok(()));
                         }
                     }
@@ -298,11 +300,9 @@ impl AsyncSeek for ProgressiveReader {
             io::SeekFrom::Start(p) => p,
             io::SeekFrom::End(p) => {
                 if let Some(total) = self.total_size {
-                    if p < 0 {
-                        total.saturating_sub(p.unsigned_abs())
-                    } else {
-                        total + p as u64
-                    }
+                    total.checked_add_signed(p).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "Negative seek")
+                    })?
                 } else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -310,14 +310,10 @@ impl AsyncSeek for ProgressiveReader {
                     ));
                 }
             }
-            io::SeekFrom::Current(p) => {
-                let current = self.pos as i64;
-                let new_p = current + p;
-                if new_p < 0 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Negative seek"));
-                }
-                new_p as u64
-            }
+            io::SeekFrom::Current(p) => self
+                .pos
+                .checked_add_signed(p)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Negative seek"))?,
         };
 
         Pin::new(&mut self.file).start_seek(io::SeekFrom::Start(pos))

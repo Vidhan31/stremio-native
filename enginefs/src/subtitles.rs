@@ -1,9 +1,9 @@
 //! Subtitle parsing and conversion module
 //!
 //! Supports:
-//! - SRT (SubRip) format parsing
-//! - ASS/SSA (Advanced SubStation Alpha) format parsing with inline styling
-//! - VTT (WebVTT) output with styling preservation
+//! - SRT (`SubRip`) format parsing
+//! - ASS/SSA (Advanced `SubStation` Alpha) format parsing with inline styling
+//! - VTT (`WebVTT`) output with styling preservation
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::Encoding;
@@ -39,9 +39,13 @@ static ASS_TAG_PATTERN: LazyLock<Regex> =
 /// Subtitle format detection
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubFormat {
+    /// `SubRip` (`.srt`) format.
     Srt,
+    /// `SubStation` Alpha (`.ass`/`.ssa`) format.
     Ass,
+    /// `WebVTT` (`.vtt`) format.
     Vtt,
+    /// Unrecognized subtitle format.
     Unknown,
 }
 
@@ -92,7 +96,7 @@ impl ParsedSubtitle {
         Self { format, cues }
     }
 
-    /// Convert to WebVTT format
+    /// Convert to `WebVTT` format
     pub fn to_vtt(&self) -> String {
         let mut output = String::from("WEBVTT\n\n");
 
@@ -429,7 +433,7 @@ pub fn convert_to_vtt(content: &str) -> String {
     ParsedSubtitle::parse(content).to_vtt()
 }
 
-/// Decode raw subtitle bytes and convert to WebVTT format.
+/// Decode raw subtitle bytes and convert to `WebVTT` format.
 #[must_use]
 pub fn convert_bytes_to_vtt(bytes: &[u8]) -> String {
     let content = decode_subtitle_bytes(bytes);
@@ -501,11 +505,11 @@ mod tests {
         }
         assert_eq!(decode_subtitle_bytes(&utf16_le).as_ref(), text);
 
-        let mut utf16_be = vec![0xFE, 0xFF];
+        let mut big_endian = vec![0xFE, 0xFF];
         for unit in text.encode_utf16() {
-            utf16_be.extend_from_slice(&unit.to_be_bytes());
+            big_endian.extend_from_slice(&unit.to_be_bytes());
         }
-        assert_eq!(decode_subtitle_bytes(&utf16_be).as_ref(), text);
+        assert_eq!(decode_subtitle_bytes(&big_endian).as_ref(), text);
     }
 
     #[test]

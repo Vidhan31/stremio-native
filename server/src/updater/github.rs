@@ -14,7 +14,7 @@ pub(crate) struct GitHubRelease {
     pub draft: bool,
     pub prerelease: bool,
     #[serde(default)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "Deserialized from GitHub release API payload")]
     pub name: Option<String>,
     #[serde(default)]
     pub body: Option<String>,
@@ -113,7 +113,6 @@ pub(crate) fn make_client() -> Result<reqwest::Client, UpdateError> {
         .map_err(UpdateError::from)
 }
 
-#[allow(dead_code)]
 fn _assert_required_assets_are_send_sync(_: RequiredAssets) {}
 
 #[cfg(test)]
@@ -132,6 +131,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Test fixture helper matching GitHubRelease prerelease flag"
+    )]
     fn release(tag: &str, prerelease: bool) -> GitHubRelease {
         GitHubRelease {
             tag_name: tag.to_string(),

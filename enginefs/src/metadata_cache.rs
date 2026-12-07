@@ -21,6 +21,7 @@ pub struct CachedFileMetadata {
 }
 
 impl CachedFileMetadata {
+    /// Creates an empty metadata entry for a file of `file_size` bytes.
     pub fn new(file_size: u64) -> Self {
         Self {
             duration_ms: None,
@@ -31,11 +32,12 @@ impl CachedFileMetadata {
     }
 }
 
-/// Key for the metadata cache: (info_hash, file_index)
+/// Key for the metadata cache: (`info_hash`, `file_index`)
 pub type MetadataCacheKey = (String, usize);
 
-/// Thread-safe metadata cache using std RwLock + HashMap
+/// Thread-safe metadata cache using std `RwLock` + `HashMap`
 /// Simple implementation without external dependencies
+#[derive(Debug)]
 pub struct MetadataCache {
     cache: RwLock<HashMap<MetadataCacheKey, Arc<CachedFileMetadata>>>,
 }

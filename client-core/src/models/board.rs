@@ -36,6 +36,8 @@ pub struct BoardController {
     catalog_loader: tokio::sync::mpsc::Sender<usize>,
 }
 
+impl_opaque_debug!(BoardController);
+
 impl BoardController {
     #[must_use]
     pub fn new(
@@ -203,13 +205,17 @@ impl BoardController {
 
 #[tracing::instrument(skip_all)]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the board view is assembled from interdependent catalog and continue-watching projections"
+)]
 pub fn build_sync(
     continue_watching: &ContinueWatchingPreview,
     board: &CatalogsWithExtra,
     addons: &[Descriptor],
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
 ) -> Option<BoardSyncView> {
-    let show_server_warning = runtime.model().ok().is_some_and(|model| {
+    let show_server_warning = runtime.model().is_ok_and(|model| {
         model
             .ctx
             .profile
@@ -289,7 +295,7 @@ pub fn build_sync(
                 description: library_item.r#type.clone(),
                 show_checkmark: false,
                 show_progress: prog > 0.0,
-                progress_value: (prog / 100.0).clamp(0.0, 1.0) as f32,
+                progress_value: crate::models::progress_to_f32((prog / 100.0).clamp(0.0, 1.0)),
                 new_videos: i32::try_from(item.notifications.min(99)).unwrap_or(99),
                 can_play: library_item
                     .state

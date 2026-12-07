@@ -86,6 +86,8 @@ pub struct AuthController {
     http_client: reqwest::Client,
 }
 
+impl_opaque_debug!(AuthController);
+
 impl AuthController {
     #[must_use]
     pub fn new(
@@ -170,6 +172,10 @@ impl AuthController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "these values are independent consent checkboxes in the registration form"
+    )]
     pub fn submit_register(
         &self,
         email: &str,
@@ -259,9 +265,8 @@ impl AuthController {
                     Ok(response) if response.status().is_success() => response,
                     _ => continue,
                 };
-                let response = match response.json::<FacebookLoginResponse>().await {
-                    Ok(response) => response,
-                    Err(_) => continue,
+                let Ok(response) = response.json::<FacebookLoginResponse>().await else {
+                    continue;
                 };
 
                 if social_login_generation
@@ -321,9 +326,8 @@ impl AuthController {
                     Ok(response) if response.status().is_success() => response,
                     _ => continue,
                 };
-                let response = match response.json::<AppleLoginResponse>().await {
-                    Ok(response) => response,
-                    Err(_) => continue,
+                let Ok(response) = response.json::<AppleLoginResponse>().await else {
+                    continue;
                 };
 
                 if social_login_generation
@@ -475,21 +479,27 @@ mod tests {
                 SearchHistoryBucket::new(uid.clone()),
                 DismissedEventsBucket::new(uid),
             ),
-            auth_link: Default::default(),
-            data_export: Default::default(),
-            continue_watching_preview: Default::default(),
-            board: Default::default(),
-            discover: Default::default(),
-            library: Default::default(),
-            continue_watching: Default::default(),
-            search: Default::default(),
-            local_search: Default::default(),
-            calendar: Default::default(),
-            meta_details: Default::default(),
-            player: Default::default(),
-            remote_addons: Default::default(),
-            installed_addons: Default::default(),
-            addon_details: Default::default(),
+            auth_link: stremio_core::models::link::Link::default(),
+            data_export: stremio_core::models::data_export::DataExport::default(),
+            continue_watching_preview:
+                stremio_core::models::continue_watching_preview::ContinueWatchingPreview::default(),
+            board: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+            discover:
+                stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            library:
+                stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            continue_watching:
+                stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            search: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+            local_search: stremio_core::models::local_search::LocalSearch::default(),
+            calendar: stremio_core::models::calendar::Calendar::default(),
+            meta_details: stremio_core::models::meta_details::MetaDetails::default(),
+            player: stremio_core::models::player::Player::default(),
+            remote_addons:
+                stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            installed_addons:
+                stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
+            addon_details: stremio_core::models::addon_details::AddonDetails::default(),
             streaming_server,
         };
         let (runtime, _rx) = Runtime::<DesktopEnv, _>::new(model, vec![], 16);

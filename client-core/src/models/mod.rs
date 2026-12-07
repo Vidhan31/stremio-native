@@ -65,6 +65,8 @@ pub type SyncFingerprint = [u8; 32];
 
 pub struct Fingerprint(blake3::Hasher);
 
+impl_opaque_debug!(Fingerprint);
+
 impl Default for Fingerprint {
     fn default() -> Self {
         Self::new()
@@ -94,6 +96,10 @@ impl Fingerprint {
         }
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "this method serializes a boolean as one component of the stable fingerprint format"
+    )]
     pub fn bool(&mut self, value: bool) {
         self.0.update(&[u8::from(value)]);
     }
@@ -106,10 +112,23 @@ impl Fingerprint {
         self.0.update(&value.to_le_bytes());
     }
 
+    pub fn i64(&mut self, value: i64) {
+        self.0.update(&value.to_le_bytes());
+    }
+
     #[must_use]
     pub fn finish(self) -> SyncFingerprint {
         *self.0.finalize().as_bytes()
     }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "UI progress values are intentionally represented as 32-bit floats"
+)]
+pub(crate) fn progress_to_f32(progress: f64) -> f32 {
+    progress as f32
 }
 
 pub fn sync_fingerprint_changed(
@@ -119,7 +138,7 @@ pub fn sync_fingerprint_changed(
     let cache = cache.get_or_init(|| Mutex::new(None));
     let mut previous = cache
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if previous.as_ref() == Some(&fingerprint) {
         false
     } else {
@@ -132,7 +151,7 @@ pub fn clear_sync_fingerprint(cache: &OnceLock<Mutex<Option<SyncFingerprint>>>) 
     if let Some(cache) = cache.get() {
         *cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -357,12 +376,11 @@ pub fn project_catalog_section(
         .filter_map(|page| page.content.as_ref().and_then(Loadable::ready))
         .flatten()
         .next()
-        .map(|item| match item.poster_shape {
+        .map_or("poster", |item| match item.poster_shape {
             stremio_core::types::resource::PosterShape::Landscape => "landscape",
             stremio_core::types::resource::PosterShape::Square => "square",
-            _ => "poster",
-        })
-        .unwrap_or("poster");
+            stremio_core::types::resource::PosterShape::Poster => "poster",
+        });
 
     Some(BoardSectionView {
         title: format!("{catalog_name} – {media_type}"),
@@ -407,6 +425,10 @@ pub fn catalog_media_card(item: &MetaItemPreview) -> MediaCardView {
 /// Reproduce `LibraryItemDeepLinks` plus the web client's `detailsVideosFirst`
 /// choice without allocating deep-link strings.
 #[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "videos_first is a single upstream-compatible preference flag"
+)]
 pub fn library_details_video_id<'a>(
     state_video_id: Option<&'a str>,
     time_offset: u64,

@@ -15,6 +15,16 @@ pub struct PreparedProfile {
     key: Vec<u8>,
 }
 
+impl std::fmt::Debug for PreparedProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedProfile")
+            .field("profile_id", &self.profile_id)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
 pub async fn prepare_profile(
     profile_id: &str,
     legacy_tidb_key: Option<String>,
@@ -53,7 +63,7 @@ pub fn commit_prepared_profile(prepared: PreparedProfile) {
     replace_cached_secret(prepared.key);
     *ACTIVE_PROFILE
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = prepared.profile_id;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = prepared.profile_id;
 }
 
 pub async fn activate_profile(
@@ -68,7 +78,7 @@ pub async fn activate_profile(
 pub async fn set_tidb_api_key(value: &str) -> Result<(), CredentialError> {
     let profile_id = ACTIVE_PROFILE
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let reference = tidb_reference(&profile_id)?;
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
@@ -94,7 +104,7 @@ pub fn tidb_api_key() -> String {
     String::from_utf8_lossy(
         &TIDB_API_KEY
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
     )
     .into_owned()
 }
@@ -102,7 +112,7 @@ pub fn tidb_api_key() -> String {
 pub fn has_tidb_api_key() -> bool {
     !TIDB_API_KEY
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_empty()
 }
 
@@ -122,7 +132,7 @@ pub async fn delete_profile_credentials(profile_id: &str) -> Result<(), Credenti
 fn replace_cached_secret(value: Vec<u8>) {
     let mut cached = TIDB_API_KEY
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     cached.fill(0);
     *cached = value;
 }
@@ -151,6 +161,10 @@ async fn integration_configured(profile_id: &str) -> Result<bool, CredentialErro
         .is_some_and(|enabled| enabled != 0))
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "enabled is stored directly in the integration's binary database column"
+)]
 async fn persist_integration(
     profile_id: &str,
     reference: &CredentialRef,

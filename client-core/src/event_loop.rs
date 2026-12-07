@@ -17,13 +17,20 @@ use crate::{
     app_model::{AppModel, AppModelField, format_rate},
     discord::DiscordRpc,
     image_cache, models,
-    mpv_integration::NativePlaybackBridge,
     navigation::{NavigationController, Tab},
     playback::{PlaybackSelections, StreamSelectionView, TrailerPreview},
-    preview_player::PreviewPlayer,
     ui::{CastDeviceView, EventModalView, StreamLinkView, StreamingStatsView, UiEvent, UiHandle},
     ui_state::AppUiState,
 };
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "the progress is clamped to the UI's 0-100 display range"
+)]
+fn progress_for_ui(progress: f64) -> f32 {
+    progress.clamp(0.0, 100.0) as f32
+}
 
 /// Projects ranked stream selection views into UI-agnostic stream links + provider filters.
 #[must_use]
@@ -137,57 +144,67 @@ fn schedule_debrid_annotations(
 }
 
 /// Controller driving hover trailer preview interactions from catalog cards.
+/// Controller for hover-triggered trailer preview state.
 #[derive(Clone)]
 pub struct HoverPreviewController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     playback_selections: Arc<PlaybackSelections>,
-    preview: PreviewPlayer,
     navigation: NavigationController,
     ui: UiHandle,
+    active_meta_id: Arc<Mutex<Option<String>>>,
 }
+
+impl_opaque_debug!(HoverPreviewController);
 
 impl HoverPreviewController {
     #[must_use]
     pub fn new(
         runtime: Arc<Runtime<DesktopEnv, AppModel>>,
         playback_selections: Arc<PlaybackSelections>,
-        preview: PreviewPlayer,
         navigation: NavigationController,
         ui: UiHandle,
     ) -> Self {
         Self {
             runtime,
             playback_selections,
-            preview,
             navigation,
             ui,
+            active_meta_id: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn requested(&self, meta_id: &str, _media_type: &str) {
-        let Some(trailer) = resolve_trailer(&self.runtime, &self.playback_selections, meta_id)
-        else {
+        if let Some(trailer) = resolve_trailer(&self.runtime, &self.playback_selections, meta_id) {
+            *self
+                .active_meta_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trailer.meta_id);
+        } else {
             tracing::debug!(%meta_id, "no catalog metadata for the hovered item");
             self.ui.emit(UiEvent::HoverPreviewClose);
-            return;
-        };
-        self.preview.begin(&trailer);
+        }
     }
 
     pub fn dismissed(&self) {
-        self.preview.dismiss();
+        *self
+            .active_meta_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub fn toggle_muted(&self) {
-        let muted = self.preview.toggle_muted();
-        tracing::debug!(muted, "hover trailer preview mute toggled");
+        tracing::debug!("hover trailer preview mute toggled (no video backend)");
     }
 
     pub fn play(&self) {
-        let Some(meta_id) = self.preview.active_id() else {
+        let meta_id = self
+            .active_meta_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(meta_id) = meta_id else {
             return;
         };
-        self.preview.dismiss();
         crate::models::details::open_details_route(
             &self.ui,
             &self.runtime,
@@ -197,7 +214,12 @@ impl HoverPreviewController {
     }
 
     pub fn toggle_library(&self) {
-        let Some(meta_id) = self.preview.active_id() else {
+        let meta_id = self
+            .active_meta_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(meta_id) = meta_id else {
             return;
         };
         let Some(trailer) = resolve_trailer(&self.runtime, &self.playback_selections, &meta_id)
@@ -237,8 +259,8 @@ fn resolve_trailer(
 /// Spawns the `stremio-core` runtime event loop that diffs model changes and
 /// emits typed [`UiEvent`] projections onto `ui` with zero UI-toolkit coupling.
 #[expect(
-    clippy::too_many_arguments,
-    reason = "startup wiring passes independent subsystem handles once"
+    clippy::too_many_lines,
+    reason = "the event loop is a single ordered dispatcher for exhaustive runtime event transitions"
 )]
 pub fn start_event_loop(
     mut rx: futures::channel::mpsc::Receiver<RuntimeEvent<DesktopEnv, AppModel>>,
@@ -246,7 +268,6 @@ pub fn start_event_loop(
     ui: UiHandle,
     ui_state: Arc<AppUiState>,
     playback_selections: Arc<PlaybackSelections>,
-    native_playback_bridge: Option<NativePlaybackBridge>,
     navigation: NavigationController,
     discord_rpc: Arc<DiscordRpc>,
 ) -> tokio::task::JoinHandle<()> {
@@ -274,7 +295,7 @@ pub fn start_event_loop(
                                 }
                             }
                             Ok(RuntimeEvent::CoreEvent(event)) => {
-                                handle_core_event(event, &runtime, &ui, &ui_state);
+                                handle_core_event(&event, &runtime, &ui, &ui_state);
                             }
                             Err(_) => break,
                         }
@@ -418,15 +439,20 @@ pub fn start_event_loop(
                         details_route_id
                             .as_deref()
                             .and_then(|id| model.ctx.library.items.get(id))
-                            .map(|item| (!item.removed, item.watched(), !item.state.no_notif))
-                            .unwrap_or((false, false, true));
+                            .map_or((false, false, true), |item| {
+                                (!item.removed, item.watched(), !item.state.no_notif)
+                            });
                     let details_projection_changed = if meta_details_changed {
                         details_route
                             .as_ref()
                             .is_some_and(|(_media_id, presentation)| {
                                 let fingerprint = models::details::projection_fingerprint(
                                     &model.meta_details,
-                                    details_is_in_library,
+                                    if details_is_in_library {
+                                        models::details::LibraryMembership::InLibrary
+                                    } else {
+                                        models::details::LibraryMembership::NotInLibrary
+                                    },
                                     *presentation,
                                 );
                                 let changed =
@@ -476,7 +502,7 @@ pub fn start_event_loop(
 
                     first_render = false;
 
-                    let _clone_span = tracing::debug_span!("clone_model_state").entered();
+                    let clone_span = tracing::debug_span!("clone_model_state").entered();
                     let continue_watching_cloned =
                         board_sync_needed.then(|| model.continue_watching_preview.clone());
                     let board_cloned = board_sync_needed.then(|| model.board.clone());
@@ -533,10 +559,9 @@ pub fn start_event_loop(
                                 download_speed: format_rate(statistics.download_speed),
                                 upload_speed: format_rate(statistics.upload_speed),
                                 peer_count: i32::try_from(statistics.peers).unwrap_or(i32::MAX),
-                                stream_progress: (statistics.stream_progress.unwrap_or_default()
-                                    * 100.0)
-                                    .clamp(0.0, 100.0)
-                                    as f32,
+                                stream_progress: progress_for_ui(
+                                    statistics.stream_progress.unwrap_or_default() * 100.0,
+                                ),
                             }),
                             _ => None,
                         });
@@ -553,14 +578,14 @@ pub fn start_event_loop(
                                 false,
                             ),
                             Loadable::Loading => (Vec::new(), true),
-                            _ => (Vec::new(), false),
+                            Loadable::Err(_) => (Vec::new(), false),
                         }
                     });
 
                     let stream_selection_views = if details_stream_sync_needed {
                         playback_selections.rebuild(&model.meta_details, &model.ctx.profile.addons)
                     } else {
-                        Default::default()
+                        Vec::default()
                     };
                     let stream_selection_fingerprint = details_stream_sync_needed.then(|| {
                         let mut fingerprint = models::Fingerprint::new();
@@ -606,17 +631,12 @@ pub fn start_event_loop(
                         )
                     });
 
-                    drop(_clone_span);
+                    drop(clone_span);
                     drop(model);
 
                     let calendar_refresh_started = calendar_context_refresh_needed
                         && models::calendar::ensure_loaded(&runtime);
-                    if let (Some(playback), Some((player, streams, addon_names))) =
-                        (&native_playback_bridge, player_cloned.as_ref())
-                        && navigation.is_player_visible()
-                    {
-                        playback.sync_player(player, streams, addon_names, &navigation);
-                    }
+                    let _ = &player_cloned;
 
                     if let Some((email, avatar_url)) = auth_update.as_ref() {
                         if !email.is_empty() {
@@ -711,7 +731,7 @@ pub fn start_event_loop(
                         if let Ok(mut last_id_guard) = last_details_id.lock()
                             && *last_id_guard != details_route_id
                         {
-                            *last_id_guard = details_route_id.clone();
+                            *last_id_guard = details_route_id;
                             if let Ok(mut fingerprint) = last_stream_fingerprint.lock() {
                                 *fingerprint = None;
                             }
@@ -719,8 +739,7 @@ pub fn start_event_loop(
 
                         let links_changed = last_stream_fingerprint
                             .lock()
-                            .map(|last| *last != stream_selection_fingerprint)
-                            .unwrap_or(true);
+                            .map_or(true, |last| *last != stream_selection_fingerprint);
                         if links_changed {
                             if let Ok(mut last) = last_stream_fingerprint.lock() {
                                 *last = stream_selection_fingerprint;
@@ -781,7 +800,12 @@ pub fn start_event_loop(
                         if ui_state.continue_watching_mode() {
                             if let Some(lib) = &continue_watching_library_cloned {
                                 let ((has_next_page, authenticated), maybe_view) =
-                                    models::library::build_sync(lib, &runtime, true, logical_width);
+                                    models::library::build_sync(
+                                        lib,
+                                        &runtime,
+                                        models::library::LibraryViewMode::ContinueWatching,
+                                        logical_width,
+                                    );
                                 if let Some(view) = maybe_view {
                                     ui.emit(UiEvent::LibrarySynced(view));
                                 } else {
@@ -793,7 +817,12 @@ pub fn start_event_loop(
                             }
                         } else if let Some(lib) = &library_cloned {
                             let ((has_next_page, authenticated), maybe_view) =
-                                models::library::build_sync(lib, &runtime, false, logical_width);
+                                models::library::build_sync(
+                                    lib,
+                                    &runtime,
+                                    models::library::LibraryViewMode::FullLibrary,
+                                    logical_width,
+                                );
                             if let Some(view) = maybe_view {
                                 ui.emit(UiEvent::LibrarySynced(view));
                             } else {
@@ -841,7 +870,11 @@ pub fn start_event_loop(
                     {
                         models::details::sync(
                             det,
-                            details_is_in_library,
+                            if details_is_in_library {
+                                models::details::LibraryMembership::InLibrary
+                            } else {
+                                models::details::LibraryMembership::NotInLibrary
+                            },
                             &navigation,
                             &ui,
                             filter_revision,
@@ -878,7 +911,7 @@ pub fn start_event_loop(
                     );
                 }
                 RuntimeEvent::CoreEvent(event) => {
-                    handle_core_event(event, &runtime, &ui, &ui_state)
+                    handle_core_event(&event, &runtime, &ui, &ui_state);
                 }
             }
         }
@@ -900,7 +933,7 @@ fn format_ctx_error(error: &CtxError) -> String {
 }
 
 fn handle_core_event(
-    event: Event,
+    event: &Event,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui: &UiHandle,
     ui_state: &AppUiState,
@@ -1034,21 +1067,27 @@ mod tests {
                 SearchHistoryBucket::new(uid.clone()),
                 DismissedEventsBucket::new(uid),
             ),
-            auth_link: Default::default(),
-            data_export: Default::default(),
-            continue_watching_preview: Default::default(),
-            board: Default::default(),
-            discover: Default::default(),
-            library: Default::default(),
-            continue_watching: Default::default(),
-            search: Default::default(),
-            local_search: Default::default(),
-            calendar: Default::default(),
-            meta_details: Default::default(),
-            player: Default::default(),
-            remote_addons: Default::default(),
-            installed_addons: Default::default(),
-            addon_details: Default::default(),
+            auth_link: stremio_core::models::link::Link::default(),
+            data_export: stremio_core::models::data_export::DataExport::default(),
+            continue_watching_preview:
+                stremio_core::models::continue_watching_preview::ContinueWatchingPreview::default(),
+            board: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+            discover:
+                stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            library:
+                stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            continue_watching:
+                stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            search: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+            local_search: stremio_core::models::local_search::LocalSearch::default(),
+            calendar: stremio_core::models::calendar::Calendar::default(),
+            meta_details: stremio_core::models::meta_details::MetaDetails::default(),
+            player: stremio_core::models::player::Player::default(),
+            remote_addons:
+                stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            installed_addons:
+                stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
+            addon_details: stremio_core::models::addon_details::AddonDetails::default(),
             streaming_server,
         };
         let (runtime, _rx) = Runtime::<core_env::DesktopEnv, _>::new(model, vec![], 16);
@@ -1077,7 +1116,7 @@ mod tests {
         let runtime = test_runtime();
 
         handle_core_event(
-            Event::Error {
+            &Event::Error {
                 error: CtxError::API(APIError {
                     code: 2,
                     message: "Wrong password".to_owned(),
@@ -1096,7 +1135,7 @@ mod tests {
         );
 
         handle_core_event(
-            Event::Error {
+            &Event::Error {
                 error: CtxError::Env(EnvError::Fetch("offline".to_owned())),
                 source: Box::new(Event::SessionDeleted {
                     auth_key: AuthKey("expired".to_owned()),
@@ -1108,7 +1147,7 @@ mod tests {
         );
 
         handle_core_event(
-            Event::Error {
+            &Event::Error {
                 error: CtxError::Other(OtherError::UserNotLoggedIn),
                 source: Box::new(Event::UserPulledFromAPI { uid: None }),
             },
@@ -1133,7 +1172,7 @@ mod tests {
         let runtime = test_runtime();
 
         handle_core_event(
-            Event::Error {
+            &Event::Error {
                 error: CtxError::Env(EnvError::Fetch("timed out".to_owned())),
                 source: Box::new(Event::UserAuthenticated {
                     auth_request: AuthRequest::Login {
@@ -1163,7 +1202,7 @@ mod tests {
         let runtime = test_runtime();
 
         handle_core_event(
-            Event::UserAccountDeleted { uid: None },
+            &Event::UserAccountDeleted { uid: None },
             &runtime,
             &ui,
             &ui_state,

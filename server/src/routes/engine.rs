@@ -53,7 +53,7 @@ pub(crate) async fn create_engine(
 
     let trackers = merged_trackers(payload.announce, payload.peer_search);
     let file_must_include = payload.file_must_include;
-    let should_guess = guess_file_idx_requested(payload.guess_file_idx.as_ref());
+    let guess = guess_file_idx_requested(payload.guess_file_idx.as_ref());
 
     let engine = state
         .stream_engine()
@@ -61,8 +61,8 @@ pub(crate) async fn create_engine(
         .await
         .map_err(|e| AppError::internal(anyhow::anyhow!("Failed to add torrent: {e}")))?;
 
-    let stats = stats_with_guess(&engine, &file_must_include, should_guess).await;
-    Ok(Json(stats))
+    let engine_stats = stats_with_guess(&engine, &file_must_include, guess).await;
+    Ok(Json(engine_stats))
 }
 
 pub(crate) async fn list_engines(State(state): State<AppState>) -> Json<Vec<String>> {
@@ -123,7 +123,7 @@ pub(crate) async fn create_magnet(
 
     let trackers = merged_trackers(None, payload.peer_search);
     let file_must_include = payload.file_must_include;
-    let should_guess = guess_file_idx_requested(payload.guess_file_idx.as_ref());
+    let guess = guess_file_idx_requested(payload.guess_file_idx.as_ref());
 
     let engine = state
         .stream_engine()
@@ -131,8 +131,8 @@ pub(crate) async fn create_magnet(
         .await
         .map_err(|e| AppError::internal(anyhow::anyhow!("Failed to add magnet: {e}")))?;
 
-    let stats = stats_with_guess(&engine, &file_must_include, should_guess).await;
-    Ok(Json(stats))
+    let engine_stats = stats_with_guess(&engine, &file_must_include, guess).await;
+    Ok(Json(engine_stats))
 }
 
 pub(crate) async fn create_magnet_get(
@@ -148,8 +148,8 @@ pub(crate) async fn create_magnet_get(
         .await
         .map_err(|e| AppError::internal(anyhow::anyhow!("Failed to add magnet: {e}")))?;
 
-    let stats = stats_with_guess(&engine, &[], false).await;
-    Ok(Json(stats))
+    let engine_stats = stats_with_guess(&engine, &[], FileGuess::Skip).await;
+    Ok(Json(engine_stats))
 }
 
 fn merged_trackers(
@@ -163,25 +163,34 @@ fn merged_trackers(
     compat::normalize_tracker_sources(sources)
 }
 
-fn guess_file_idx_requested(value: Option<&serde_json::Value>) -> bool {
-    match value {
-        Some(serde_json::Value::Bool(false)) | None => false,
-        Some(serde_json::Value::Null) => false,
-        Some(_) => true,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileGuess {
+    Guess,
+    Skip,
+}
+
+fn guess_file_idx_requested(value: Option<&serde_json::Value>) -> FileGuess {
+    if matches!(
+        value,
+        Some(serde_json::Value::Bool(false) | serde_json::Value::Null) | None
+    ) {
+        FileGuess::Skip
+    } else {
+        FileGuess::Guess
     }
 }
 
 async fn stats_with_guess<H>(
     engine: &Arc<enginefs::engine::Engine<H>>,
     filters: &[String],
-    should_guess: bool,
+    guess: FileGuess,
 ) -> EngineStatsResponse
 where
     H: TorrentHandle,
 {
     let stats = engine.get_statistics().await;
 
-    if filters.is_empty() && !should_guess {
+    if filters.is_empty() && guess == FileGuess::Skip {
         return EngineStatsResponse {
             stats,
             guessed_file_idx: None,

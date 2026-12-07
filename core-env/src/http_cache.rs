@@ -789,7 +789,7 @@ mod tests {
             .expect("bind test server");
         let address = listener.local_addr().expect("test server address");
         let attempts = Arc::new(AtomicUsize::new(0));
-        let server_attempts = attempts.clone();
+        let server_attempts = Arc::clone(&attempts);
         let server = tokio::spawn(async move {
             for attempt in 0..=CATALOG_MAX_RETRIES {
                 let (mut stream, _) = listener.accept().await.expect("accept request");

@@ -30,6 +30,12 @@ static ACTIVE_TYPE_LABEL: OnceLock<Mutex<String>> = OnceLock::new();
 static ACTIVE_SORT_LABEL: OnceLock<Mutex<String>> = OnceLock::new();
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LibraryViewMode {
+    ContinueWatching,
+    FullLibrary,
+}
+
 fn get_search_query() -> &'static Mutex<String> {
     SEARCH_QUERY.get_or_init(|| Mutex::new(String::new()))
 }
@@ -96,6 +102,8 @@ pub struct LibraryController {
     ui: UiHandle,
     ui_state: Arc<AppUiState>,
 }
+
+impl_opaque_debug!(LibraryController);
 
 impl LibraryController {
     #[must_use]
@@ -166,9 +174,11 @@ impl LibraryController {
 
     pub fn type_changed(&self, label: &str) {
         self.ui.emit(crate::ui::UiEvent::LibraryResetScroll);
-        *active_type_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = label.to_owned();
+        label.clone_into(
+            &mut *active_type_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         if label == "Local" {
             tokio::spawn(crate::local_library::project(self.ui.clone()));
             return;
@@ -194,7 +204,9 @@ impl LibraryController {
                     request: LibraryRequest {
                         r#type: r_type,
                         sort,
-                        page: Default::default(),
+                        page:
+                            stremio_core::models::library_with_filters::LibraryRequestPage::default(
+                            ),
                     },
                 })),
             });
@@ -203,9 +215,11 @@ impl LibraryController {
 
     pub fn sort_changed(&self, label: &str) {
         self.ui.emit(crate::ui::UiEvent::LibraryResetScroll);
-        *active_sort_slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = label.to_owned();
+        label.clone_into(
+            &mut *active_sort_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let type_text = active_type_slot()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -226,7 +240,9 @@ impl LibraryController {
                     request: LibraryRequest {
                         r#type: r_type,
                         sort,
-                        page: Default::default(),
+                        page:
+                            stremio_core::models::library_with_filters::LibraryRequestPage::default(
+                            ),
                     },
                 })),
             });
@@ -236,16 +252,28 @@ impl LibraryController {
     pub fn search_changed(&self, query: &str) {
         self.ui.emit(crate::ui::UiEvent::LibraryResetScroll);
         clear_sync_state();
-        *get_search_query()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = query.to_owned();
+        query.clone_into(
+            &mut *get_search_query()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
 
         if let Ok(model) = self.runtime.model() {
             let logical_width = self.ui_state.logical_width();
             let sync_view = if self.ui_state.continue_watching_mode() {
-                build_sync(&model.continue_watching, &self.runtime, true, logical_width)
+                build_sync(
+                    &model.continue_watching,
+                    &self.runtime,
+                    LibraryViewMode::ContinueWatching,
+                    logical_width,
+                )
             } else {
-                build_sync(&model.library, &self.runtime, false, logical_width)
+                build_sync(
+                    &model.library,
+                    &self.runtime,
+                    LibraryViewMode::FullLibrary,
+                    logical_width,
+                )
             };
             if let Some(view) = sync_view.1 {
                 self.ui.emit(crate::ui::UiEvent::LibrarySynced(view));
@@ -271,6 +299,10 @@ impl LibraryController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the value is forwarded unchanged to stremio-core's watched-state action"
+    )]
     pub fn set_watched(&self, id: String, is_watched: bool) {
         self.runtime.dispatch(RuntimeAction {
             field: None,
@@ -315,16 +347,20 @@ impl LibraryController {
 }
 
 #[tracing::instrument(skip_all)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "library projection combines pagination, authentication, and item state into one consistent snapshot"
+)]
 pub fn build_sync<F: LibraryFilter>(
     library: &LibraryWithFilters<F>,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
-    continue_watching_mode: bool,
+    view_mode: LibraryViewMode,
     logical_width: f32,
 ) -> ((bool, bool), Option<LibrarySyncView>) {
-    let pagination_scope = if continue_watching_mode {
-        PaginationScope::ContinueWatching
-    } else {
-        PaginationScope::Library
+    let continue_watching_mode = matches!(view_mode, LibraryViewMode::ContinueWatching);
+    let pagination_scope = match view_mode {
+        LibraryViewMode::ContinueWatching => PaginationScope::ContinueWatching,
+        LibraryViewMode::FullLibrary => PaginationScope::Library,
     };
     let pagination_identity = library.selectable.next_page.as_ref().and_then(|next_page| {
         PaginationIdentity::new(
@@ -403,29 +439,31 @@ pub fn build_sync<F: LibraryFilter>(
     let active_type = library.selected.as_ref().and_then(|selected| {
         let is_local = active_type_slot()
             .lock()
-            .map(|t| t.as_str() == "Local")
-            .unwrap_or(false);
+            .is_ok_and(|t| t.as_str() == "Local");
         if is_local {
             None
         } else {
             let label = type_label(selected.request.r#type.as_deref()).to_owned();
-            *active_type_slot()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = label.clone();
+            label.clone_into(
+                &mut *active_type_slot()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             Some(label)
         }
     });
-    let active_sort = library
-        .selected
-        .as_ref()
-        .map(|selected| {
+    let active_sort = library.selected.as_ref().map_or_else(
+        || "Last Watched".to_owned(),
+        |selected| {
             let label = sort_label(&selected.request.sort).to_owned();
-            *active_sort_slot()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = label.clone();
+            label.clone_into(
+                &mut *active_sort_slot()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             label
-        })
-        .unwrap_or_else(|| "Last Watched".to_owned());
+        },
+    );
 
     let visible_items = raw_items
         .into_iter()
@@ -452,7 +490,7 @@ pub fn build_sync<F: LibraryFilter>(
                 description: item.r#type.clone(),
                 show_checkmark: item.watched(),
                 show_progress: progress > 0.0,
-                progress_value: (progress / 100.0).clamp(0.0, 1.0) as f32,
+                progress_value: crate::models::progress_to_f32((progress / 100.0).clamp(0.0, 1.0)),
                 new_videos: i32::try_from(
                     notification_counts
                         .get(&item.id)

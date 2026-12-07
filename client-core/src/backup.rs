@@ -56,9 +56,29 @@ pub struct SecretExportEntry {
     pub value: Vec<u8>,
 }
 
+impl std::fmt::Debug for SecretExportEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SecretExportEntry")
+            .field("kind", &self.kind)
+            .field("value_len", &self.value.len())
+            .finish_non_exhaustive()
+    }
+}
+
 pub struct SecretExport {
     pub passphrase: String,
     pub entries: Vec<SecretExportEntry>,
+}
+
+impl std::fmt::Debug for SecretExport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SecretExport")
+            .field("passphrase", &"[REDACTED]")
+            .field("entry_count", &self.entries.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -279,8 +299,7 @@ fn sql_value(row: &turso::Row, index: usize) -> serde_json::Value {
         serde_json::Value::Number(value.into())
     } else if let Ok(value) = row.get::<f64>(index) {
         serde_json::Number::from_f64(value)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number)
     } else {
         serde_json::Value::Null
     }
@@ -472,8 +491,7 @@ fn table_columns(table: &str) -> &'static [&'static str] {
             "updated_at",
         ],
         "app_state" => &["key", "value"],
-        "profile_settings" => &["profile_id", "key", "value"],
-        "profile_core_storage" => &["profile_id", "key", "value"],
+        "profile_settings" | "profile_core_storage" => &["profile_id", "key", "value"],
         "profile_integrations" => &[
             "profile_id",
             "provider",
@@ -525,6 +543,24 @@ fn table_columns(table: &str) -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_export_debug_output_redacts_secret_material() {
+        let export = SecretExport {
+            passphrase: "sensitive passphrase".to_owned(),
+            entries: vec![SecretExportEntry {
+                credential_ref: "provider/private".to_owned(),
+                kind: credential_store::SecretKind::ProviderApiKey,
+                value: b"canary-secret".to_vec(),
+            }],
+        };
+
+        let debug = format!("{export:?} {:?}", export.entries[0]);
+
+        assert!(!debug.contains("sensitive passphrase"));
+        assert!(!debug.contains("canary-secret"));
+        assert!(!debug.contains("provider/private"));
+    }
 
     #[test]
     fn weak_secret_export_passphrases_are_rejected() {

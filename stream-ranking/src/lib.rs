@@ -1,76 +1,128 @@
+//! Stream metadata parsing and quality/seeder/debrid ranking.
+
 use std::cmp::Ordering;
+use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
 
+/// Ordering strategy applied when ranking candidate streams.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RankingMode {
+    /// Combined heuristic score across quality, source, audio, seeders, size, and debrid cache.
     #[default]
     Smart,
+    /// Sort primarily by detected video resolution height.
     Quality,
+    /// Sort primarily by smallest file size.
     Smallest,
+    /// Sort primarily by highest seeder count.
     Seeders,
+    /// Preserve the original addon-returned order.
     Original,
 }
 
+/// Debrid cache status for a candidate stream.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DebridAvailability {
+    /// Stream is cached and ready for instant playback.
     Cached,
+    /// Stream is not cached on the debrid provider.
     Uncached,
+    /// Cache status could not be determined.
     Unknown,
+    /// Debrid provider was unavailable during lookup.
     ProviderUnavailable,
 }
 
+/// Raw stream metadata passed into [`rank_streams`].
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RankInput {
+    /// Unique stream identifier.
     pub id: String,
+    /// Display name or title reported by the addon.
     pub name: String,
+    /// Detailed stream description text.
     pub description: String,
+    /// Name of the addon that provided the stream.
     pub addon: String,
+    /// Zero-based position in the original addon list.
     pub original_index: usize,
+    /// Optional explicit file size in bytes.
     pub size_bytes: Option<u64>,
+    /// Optional explicit seeder count.
     pub seeders: Option<u32>,
+    /// Optional debrid cache status.
     pub debrid: Option<DebridAvailability>,
 }
 
+/// Polarity of a [`ScoreReason`] contribution.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasonKind {
+    /// Positive score contribution.
     Positive,
+    /// Negative score penalty.
     Negative,
+    /// Informational entry with zero score impact.
     Neutral,
 }
 
+/// Individual factor explaining part of a stream's total score.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ScoreReason {
+    /// Whether this factor helped, hurt, or was neutral.
     pub kind: ReasonKind,
+    /// Human-readable label for the factor.
     pub label: String,
+    /// Signed point adjustment applied to the stream score.
     pub points: i32,
 }
 
+/// Structured attributes extracted from a stream's name and description.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ParsedStream {
+    /// Detected vertical resolution in pixels (e.g., `1080`, `2160`).
     pub quality_height: Option<u16>,
+    /// Normalized release source (e.g., `"BluRay"`, `"WEB-DL"`).
     pub source: Option<String>,
+    /// Normalized video codec (e.g., `"HEVC"`, `"AV1"`).
     pub codec: Option<String>,
+    /// Whether HDR metadata was detected.
     pub hdr: bool,
+    /// Whether Dolby Vision metadata was detected.
     pub dolby_vision: bool,
+    /// Detected audio format label.
     pub audio: Option<String>,
+    /// Detected audio or subtitle languages.
     pub languages: Vec<String>,
+    /// Extracted release group suffix, if present.
     pub release_group: Option<String>,
+    /// Whether the stream matched known scam/fake heuristics.
     pub suspicious: bool,
 }
 
+/// Ranked stream entry produced by [`rank_streams`].
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RankedStream {
+    /// Original input metadata.
     pub input: RankInput,
+    /// Parsed attributes extracted from `input`.
     pub parsed: ParsedStream,
+    /// Total computed ranking score.
     pub score: i32,
+    /// Breakdown of score adjustments.
     pub reasons: Vec<ScoreReason>,
+    /// Whether the stream was flagged as suspicious/filtered.
     pub filtered: bool,
 }
 
+/// Parses, scores, and sorts candidate streams according to `mode`.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Simple filter toggle matching user preference flag"
+)]
 pub fn rank_streams(
     inputs: impl IntoIterator<Item = RankInput>,
     mode: RankingMode,
@@ -138,19 +190,29 @@ fn compare_quality(left: &RankedStream, right: &RankedStream) -> Ordering {
     left.parsed.quality_height.cmp(&right.parsed.quality_height)
 }
 
-fn rank_one(input: RankInput) -> RankedStream {
-    let parsed = parse_stream(&input);
-    let mut score = 0;
-    let mut reasons = Vec::new();
-    let mut reason = |kind, label: String, points| {
-        score += points;
-        reasons.push(ScoreReason {
-            kind,
-            label,
-            points,
-        });
-    };
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    reason = "Byte sizes are converted to f64 only for coarse GiB/MiB display and scoring"
+)]
+fn bytes_to_f64(bytes: u64) -> f64 {
+    bytes as f64
+}
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::as_conversions,
+    reason = "Validated finite non-negative byte count before converting to u64"
+)]
+fn f64_to_u64_checked(value: f64) -> Option<u64> {
+    (value.is_finite() && value >= 0.0).then_some(value as u64)
+}
+
+fn score_parsed_attributes(
+    parsed: &ParsedStream,
+    reason: &mut impl FnMut(ReasonKind, String, i32),
+) {
     if let Some(height) = parsed.quality_height {
         let points = match height {
             2160.. => 50,
@@ -205,6 +267,23 @@ fn rank_one(input: RankInput) -> RankedStream {
         };
         reason(ReasonKind::Positive, format!("{audio} audio"), points);
     }
+}
+
+fn rank_one(input: RankInput) -> RankedStream {
+    let parsed = parse_stream(&input);
+    let mut score = 0;
+    let mut reasons = Vec::new();
+    let mut reason = |kind, label: String, points| {
+        score += points;
+        reasons.push(ScoreReason {
+            kind,
+            label,
+            points,
+        });
+    };
+
+    score_parsed_attributes(&parsed, &mut reason);
+
     let effective_seeders = input
         .seeders
         .or_else(|| parse_seeders_from_text(&input.description))
@@ -233,7 +312,7 @@ fn rank_one(input: RankInput) -> RankedStream {
         .or_else(|| parse_size_bytes_from_text(&input.description))
         .or_else(|| parse_size_bytes_from_text(&input.name));
     if let Some(size) = effective_size {
-        let gib = size as f64 / 1_073_741_824.0;
+        let gib = bytes_to_f64(size) / 1_073_741_824.0;
         let points = if gib <= 0.15 {
             -10
         } else if gib <= 8.0 {
@@ -269,7 +348,7 @@ fn rank_one(input: RankInput) -> RankedStream {
                 ReasonKind::Neutral,
                 "Debrid availability unknown".to_owned(),
                 0,
-            )
+            );
         }
     }
     if parsed.suspicious {
@@ -280,15 +359,17 @@ fn rank_one(input: RankInput) -> RankedStream {
         );
     }
 
+    let filtered = parsed.suspicious;
     RankedStream {
         input,
-        parsed: parsed.clone(),
+        parsed,
         score,
         reasons,
-        filtered: parsed.suspicious,
+        filtered,
     }
 }
 
+/// Extracts structured video, audio, language, and safety metadata from `input`.
 pub fn parse_stream(input: &RankInput) -> ParsedStream {
     let combined = format!("{} {}", input.name, input.description);
     let upper = combined.to_ascii_uppercase();
@@ -390,6 +471,7 @@ pub fn parse_stream(input: &RankInput) -> ParsedStream {
     }
 }
 
+/// Attempts to parse a byte size from stream text (e.g., `"1.24 GB"`).
 pub fn parse_size_bytes_from_text(text: &str) -> Option<u64> {
     if let Some(idx) = text.find('💾') {
         let after = &text[idx + '💾'.len_utf8()..];
@@ -412,7 +494,7 @@ fn parse_first_size(text: &str) -> Option<u64> {
             && let Some(multiplier) =
                 unit_multiplier(unit.trim_matches(|c: char| !c.is_ascii_alphabetic()))
         {
-            return Some((num * multiplier) as u64);
+            return f64_to_u64_checked(num * multiplier);
         }
     }
     None
@@ -444,19 +526,20 @@ fn parse_size_token(token: &str) -> Option<u64> {
         if let Some(num_part) = upper.strip_suffix(unit)
             && let Ok(num) = num_part.parse::<f64>()
         {
-            return Some((num * mult) as u64);
+            return f64_to_u64_checked(num * mult);
         }
     }
     None
 }
 
+/// Attempts to parse a seeder count from stream text.
 pub fn parse_seeders_from_text(text: &str) -> Option<u32> {
     if let Some(idx) = text.find('👤') {
         let after = &text[idx + '👤'.len_utf8()..];
         let num_str: String = after
             .chars()
             .skip_while(|c| !c.is_ascii_digit())
-            .take_while(|c| c.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
             .collect();
         if let Ok(val) = num_str.parse::<u32>() {
             return Some(val);
@@ -496,16 +579,18 @@ pub fn parse_seeders_from_text(text: &str) -> Option<u32> {
     None
 }
 
+/// Formats a byte count as a human-readable `GB` or `MB` string.
 pub fn format_size(bytes: u64) -> String {
-    let gib = bytes as f64 / 1_073_741_824.0;
+    let gib = bytes_to_f64(bytes) / 1_073_741_824.0;
     if gib >= 1.0 {
-        format!("{:.2} GB", gib)
+        format!("{gib:.2} GB")
     } else {
-        let mib = bytes as f64 / 1_048_576.0;
-        format!("{:.1} MB", mib)
+        let mib = bytes_to_f64(bytes) / 1_048_576.0;
+        format!("{mib:.1} MB")
     }
 }
 
+/// Formats a concise two-line stream description with normalized seeders and size.
 pub fn format_stream_description(
     name: &str,
     description: &str,
@@ -571,7 +656,7 @@ pub fn format_stream_description(
         if !meta_line.is_empty() {
             meta_line.push(' ');
         }
-        meta_line.push_str(&format!("👤 {s}"));
+        let _ = write!(meta_line, "👤 {s}");
     }
     if let Some(sz) = size_bytes
         && !meta_line.contains('💾')
@@ -583,7 +668,7 @@ pub fn format_stream_description(
         if !meta_line.is_empty() {
             meta_line.push(' ');
         }
-        meta_line.push_str(&format!("💾 {}", format_size(sz)));
+        let _ = write!(meta_line, "💾 {}", format_size(sz));
     }
 
     if meta_line.is_empty() {
@@ -645,7 +730,7 @@ mod tests {
     #[test]
     fn suspicious_streams_are_hidden_but_recoverable() {
         let fake = input(0, "2160p FAKE install codec", 1, 9999);
-        assert!(rank_streams([fake.clone()], RankingMode::Smart, false).is_empty());
+        assert_eq!(rank_streams([fake.clone()], RankingMode::Smart, false), []);
         let visible = rank_streams([fake], RankingMode::Smart, true);
         assert!(visible[0].filtered);
     }
@@ -668,7 +753,7 @@ mod tests {
         assert_eq!(parse_seeders_from_text(desc), Some(5));
         assert_eq!(
             parse_size_bytes_from_text(desc),
-            Some((1.24 * 1_073_741_824.0) as u64)
+            f64_to_u64_checked(1.24 * 1_073_741_824.0)
         );
 
         let formatted = format_stream_description("Torrentio 1080p", desc, None, None);

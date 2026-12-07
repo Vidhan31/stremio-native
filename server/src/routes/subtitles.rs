@@ -6,6 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use enginefs::backend::{SubtitleTrack, TorrentHandle};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use tokio::io::AsyncReadExt;
@@ -245,11 +246,10 @@ async fn proxy_subtitles_response(
     ext: &str,
     query: ProxySubtitlesQuery,
 ) -> Response {
-    let from_url = match query.from {
-        Some(url) => url,
-        None => {
-            return (StatusCode::BAD_REQUEST, "Missing 'from' parameter").into_response();
-        }
+    const MAX_SUB_SIZE: usize = 5 * 1024 * 1024;
+
+    let Some(from_url) = query.from else {
+        return (StatusCode::BAD_REQUEST, "Missing 'from' parameter").into_response();
     };
 
     let resp = match client.get(&from_url).send().await {
@@ -263,10 +263,8 @@ async fn proxy_subtitles_response(
         }
     };
 
-    use futures_util::StreamExt;
     let mut stream = resp.bytes_stream();
     let mut bytes = Vec::new();
-    const MAX_SUB_SIZE: usize = 5 * 1024 * 1024;
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(c) => c,
@@ -327,7 +325,7 @@ fn apply_subtitle_offset(content: &str, offset_ms: i64) -> String {
     }
 
     RE_SUBTITLE_TIMECODE
-        .replace_all(content, |caps: &regex::Captures| {
+        .replace_all(content, |caps: &regex::Captures<'_>| {
             let hours = caps[1].parse::<i64>().unwrap_or(0);
             let minutes = caps[2].parse::<i64>().unwrap_or(0);
             let seconds = caps[3].parse::<i64>().unwrap_or(0);

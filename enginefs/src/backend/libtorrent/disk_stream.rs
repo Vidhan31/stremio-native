@@ -83,7 +83,10 @@ pub(crate) struct LibtorrentDiskFileStream {
 }
 
 impl LibtorrentDiskFileStream {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal stream constructor wiring piece bounds, alert hub, and permit"
+    )]
     pub(crate) fn new(
         handle: libtorrent_sys::LibtorrentHandle,
         info_hash: String,

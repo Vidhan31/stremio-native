@@ -7,40 +7,70 @@ use tokio::sync::RwLock;
 
 use crate::local_addon::LocalIndex;
 
+/// Shared server state passed to Axum route handlers.
 #[derive(Clone)]
 pub struct AppState {
+    /// Primary memory-backed torrent engine.
     pub engine: Arc<EngineFS>,
+    /// Secondary (optionally disk-backed) torrent engine for downloads and streams.
     pub download_engine: Arc<EngineFS>,
+    /// Whether `download_engine` uses disk-backed storage.
     pub download_engine_disk_backed: bool,
+    /// Active server settings protected by an async `RwLock`.
     pub settings: Arc<RwLock<ServerSettings>>,
+    /// Path to the persisted `settings.json` file.
     pub settings_path: PathBuf,
+    /// Server configuration directory.
     pub config_dir: PathBuf,
+    /// Server log directory.
     pub log_dir: PathBuf,
+    /// Base HTTP URL of the running server.
     pub base_url: String,
+    /// Bound socket address of the HTTP server.
     pub http_addr: SocketAddr,
+    /// Whether update installation may exit the process.
     pub update_install_exit_enabled: bool,
+    /// Self-update manager.
     pub updater: Arc<crate::updater::UpdateManager>,
+    /// Local media file indexer.
     pub local_index: LocalIndex,
+    /// Active archive extraction sessions keyed by ID.
     pub archive_cache: Arc<dashmap::DashMap<String, crate::archives::ArchiveSession>>,
+    /// Discovered SSDP/DLNA casting devices.
     pub devices: Arc<RwLock<Vec<crate::ssdp::Device>>>,
+    /// Shared outbound HTTP client.
     pub http_client: reqwest::Client,
+    /// HTTP client configured to accept invalid TLS certs for proxy routes.
     pub proxy_http_client: reqwest::Client,
 }
 
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("base_url", &self.base_url)
+            .field("http_addr", &self.http_addr)
+            .field(
+                "download_engine_disk_backed",
+                &self.download_engine_disk_backed,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 impl AppState {
-    /// EngineFS that owns stream/HLS torrents: the disk-backed download engine when
+    /// `EngineFS` that owns stream/HLS torrents: the disk-backed download engine when
     /// available, otherwise the memory-only engine. Mirrors the selection in
     /// `routes::stream` so HLS playback and the `/stream` loopback share one torrent
     /// instead of spinning up a redundant memory-only copy that never evicts pieces.
     pub fn stream_engine(&self) -> Arc<EngineFS> {
         if self.download_engine_disk_backed {
-            self.download_engine.clone()
+            Arc::clone(&self.download_engine)
         } else {
-            self.engine.clone()
+            Arc::clone(&self.engine)
         }
     }
 
-    #[allow(unused)]
+    /// Creates a new [`AppState`] using `config_dir/logs` for logs.
     pub fn new(engine: Arc<EngineFS>, settings: ServerSettings, config_dir: PathBuf) -> Self {
         let log_dir = config_dir.join("logs");
         Self::new_with_shared_settings_and_log_dir(
@@ -51,7 +81,7 @@ impl AppState {
         )
     }
 
-    #[allow(unused)]
+    /// Creates a new [`AppState`] with externally shared settings.
     pub fn new_with_shared_settings(
         engine: Arc<EngineFS>,
         settings: Arc<RwLock<ServerSettings>>,
@@ -61,6 +91,7 @@ impl AppState {
         Self::new_with_shared_settings_and_log_dir(engine, settings, config_dir, log_dir)
     }
 
+    /// Creates a new [`AppState`] with explicit `settings` and `log_dir`.
     pub fn new_with_shared_settings_and_log_dir(
         engine: Arc<EngineFS>,
         settings: Arc<RwLock<ServerSettings>>,
@@ -68,7 +99,7 @@ impl AppState {
         log_dir: PathBuf,
     ) -> Self {
         Self::new_with_shared_settings_log_dir_and_download_engine(
-            engine.clone(),
+            Arc::clone(&engine),
             engine,
             false,
             settings,
@@ -77,6 +108,11 @@ impl AppState {
         )
     }
 
+    /// Creates a new [`AppState`] with separate streaming and download engines.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Constructor mirrors distinct boolean feature flags"
+    )]
     pub fn new_with_shared_settings_log_dir_and_download_engine(
         engine: Arc<EngineFS>,
         download_engine: Arc<EngineFS>,
@@ -86,7 +122,7 @@ impl AppState {
         log_dir: PathBuf,
     ) -> Self {
         let settings_path = config_dir.join("settings.json");
-        let updater = Arc::new(crate::updater::UpdateManager::new(config_dir.clone()));
+        let updater = Arc::new(crate::updater::UpdateManager::new(&config_dir));
         let http_client = reqwest::Client::builder()
             .pool_idle_timeout(Some(std::time::Duration::from_secs(90)))
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -119,8 +155,13 @@ impl AppState {
         }
     }
 
+    /// Removes expired archive extraction sessions and deletes temporary files.
     pub fn prune_expired_archive_sessions(&self) {
         let now = std::time::Instant::now();
+        #[expect(
+            clippy::duration_suboptimal_units,
+            reason = "Duration::from_hours requires Rust 1.98+ (MSRV is 1.95)"
+        )]
         let ttl = std::time::Duration::from_secs(2 * 3600); // 2 hours
         self.archive_cache.retain(|_key, session| {
             if now.duration_since(session.last_accessed) > ttl {
@@ -137,14 +178,24 @@ impl AppState {
         });
     }
 
+    /// Returns `true` if any archive session was accessed within the last 15 minutes.
     pub fn has_active_archive_sessions(&self) -> bool {
         let now = std::time::Instant::now();
+        #[expect(
+            clippy::duration_suboptimal_units,
+            reason = "Duration::from_mins requires Rust 1.98+ (MSRV is 1.95)"
+        )]
         let active_window = std::time::Duration::from_secs(15 * 60); // 15 mins
         self.archive_cache
             .iter()
             .any(|entry| now.duration_since(entry.value().last_accessed) < active_window)
     }
 
+    /// Persists the current [`ServerSettings`] to `settings.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization or file I/O fails.
     pub async fn save_settings(&self) -> anyhow::Result<()> {
         let settings = self.settings.read().await;
         let json = serde_json::to_string_pretty(&*settings)?;
@@ -159,6 +210,7 @@ impl AppState {
         Ok(())
     }
 
+    /// Loads persisted settings from `config_dir/settings.json`, falling back to `defaults`.
     pub fn load_settings(
         config_dir: &std::path::Path,
         defaults: &ServerSettings,
@@ -197,8 +249,8 @@ impl AppState {
     }
 }
 
-/// Wrapper for TrackerStorage that bridges sync trait with async AppState
-/// This is created before EngineFS and passed to it for tracker persistence
+/// Wrapper for `TrackerStorage` that bridges sync trait with async `AppState`
+/// This is created before `EngineFS` and passed to it for tracker persistence
 pub(crate) struct TrackerStorageBridge {
     settings: Arc<RwLock<ServerSettings>>,
     settings_path: PathBuf,
@@ -262,7 +314,7 @@ impl enginefs::TrackerStorage for TrackerStorageBridge {
     }
 
     fn save_trackers(&self, trackers: Vec<String>, timestamp: i64) {
-        let settings = self.settings.clone();
+        let settings = Arc::clone(&self.settings);
         let settings_path = self.settings_path.clone();
 
         // Spawn async task to update and save

@@ -15,6 +15,10 @@ const LEGACY_HOVER_PREVIEW_DELAY_MS: u32 = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "configuration persists independent user-facing binary preferences"
+)]
 pub struct AppConfig {
     pub config_version: u32,
     pub server_url: String,
@@ -133,7 +137,7 @@ impl Default for ThemeConfig {
                 "#f97316", "#7b5bf5",
             ]
             .iter()
-            .map(|hex| hex.to_string())
+            .map(std::string::ToString::to_string)
             .collect(),
             saved_gradients: vec![
                 saved_gradient(135.0, "#7b5bf5", "#1a173e"),

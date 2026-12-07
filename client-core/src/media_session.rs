@@ -1,5 +1,5 @@
 //! OS-level playback presence: system media controls (SMTC on Windows, MPRIS on
-//! Linux, MediaRemote on macOS via `souvlaki`) plus a sleep inhibitor
+//! Linux, `MediaRemote` on macOS via `souvlaki`) plus a sleep inhibitor
 //! (`keepawake`) that holds the machine and display awake while a video plays.
 //!
 //! Both concerns are driven by the same playback transitions and share one
@@ -7,7 +7,7 @@
 //!
 //! * `souvlaki::MediaControls` is created and owned in one place for its whole
 //!   life, so it never has to cross a thread boundary. SMTC button events are
-//!   delivered by WinRT on its own thread pool, so no message pump is required
+//!   delivered by `WinRT` on its own thread pool, so no message pump is required
 //!   here.
 //! * `keepawake` on Windows is `SetThreadExecutionState`, which is *thread
 //!   affine*: the wake lock lives on the thread that set it and must be released
@@ -22,6 +22,18 @@ use std::{
 
 pub use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 use souvlaki::{MediaControls, MediaMetadata, MediaPlayback, PlatformConfig};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlaybackStatus {
+    Playing,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WakeLockState {
+    Held,
+    Released,
+}
 
 const DISPLAY_NAME: &str = "Stremio Native";
 const DBUS_NAME: &str = "stremio_native";
@@ -50,19 +62,21 @@ enum Command {
         file_url: String,
     },
     Playback {
-        playing: bool,
+        status: PlaybackStatus,
         position: Duration,
     },
     Clear,
     Shutdown,
 }
 
-/// Cheap, clonable handle to the media-session worker. Every method is a
+/// Cheap, cloneable handle to the media-session worker. Every method is a
 /// non-blocking channel send; if the worker or the OS backend is unavailable the
 /// calls are silently dropped.
 pub struct MediaSession {
     commands: Sender<Command>,
 }
+
+impl_opaque_debug!(MediaSession);
 
 impl MediaSession {
     /// Spawn the worker. `on_event` is called for each OS control event; it is
@@ -116,9 +130,9 @@ impl MediaSession {
         });
     }
 
-    pub fn set_playback(&self, playing: bool, position_secs: i64) {
+    pub fn set_playback(&self, status: PlaybackStatus, position_secs: i64) {
         self.send(Command::Playback {
-            playing,
+            status,
             position: secs_to_duration(position_secs),
         });
     }
@@ -159,7 +173,7 @@ struct Worker {
     runtime: Option<tokio::runtime::Handle>,
     wake: Option<keepawake::KeepAwake>,
     pending_metadata: Option<PendingMetadata>,
-    pending_playback: Option<(bool, Duration)>,
+    pending_playback: Option<(PlaybackStatus, Duration)>,
     next_cover_request_id: u64,
     current_cover_request_id: u64,
 }
@@ -196,9 +210,9 @@ impl Worker {
                 request_id,
                 file_url,
             } => {
-                self.handle_cover_downloaded(request_id, file_url);
+                self.handle_cover_downloaded(request_id, &file_url);
             }
-            Command::Playback { playing, position } => self.set_playback(playing, position),
+            Command::Playback { status, position } => self.set_playback(status, position),
             Command::Clear | Command::Shutdown => self.clear(),
         }
     }
@@ -219,7 +233,7 @@ impl Worker {
         let config = PlatformConfig {
             display_name: DISPLAY_NAME,
             dbus_name: DBUS_NAME,
-            hwnd: hwnd.map(|hwnd| hwnd as *mut std::ffi::c_void),
+            hwnd: hwnd.map(std::ptr::with_exposed_provenance_mut),
         };
 
         match MediaControls::new(config) {
@@ -237,8 +251,8 @@ impl Worker {
                     let duration = meta.duration;
                     self.apply_metadata(&title, resolved.as_deref(), duration);
                 }
-                if let Some((playing, position)) = self.pending_playback {
-                    self.apply_playback(playing, position);
+                if let Some((status, position)) = self.pending_playback {
+                    self.apply_playback(status, position);
                 }
             }
             Err(error) => {
@@ -270,7 +284,7 @@ impl Worker {
         });
 
         let resolved_cover_url = if cover_changed {
-            self.resolve_cover(&cover_url, fallback_cover_url.clone())
+            self.resolve_cover(cover_url.as_deref(), fallback_cover_url.clone())
         } else {
             self.pending_metadata
                 .as_ref()
@@ -298,22 +312,20 @@ impl Worker {
     /// `CoverDownloaded`, keyed on the request identity so it matches the current item.
     fn resolve_cover(
         &mut self,
-        cover_url: &Option<String>,
+        cover_url: Option<&str>,
         fallback_cover_url: Option<String>,
     ) -> Option<String> {
         self.next_cover_request_id += 1;
         let request_id = self.next_cover_request_id;
         self.current_cover_request_id = request_id;
 
-        let Some(url) = cover_url else {
-            return None;
-        };
+        let url = cover_url?;
         if let Some(local) = url.strip_prefix("file://") {
             let clean = local.strip_prefix('/').unwrap_or(local);
             return Some(path_to_file_url(std::path::Path::new(clean)));
         }
 
-        let candidates: Vec<String> = std::iter::once(url.clone())
+        let candidates: Vec<String> = std::iter::once(url.to_owned())
             .chain(fallback_cover_url)
             .collect();
         if let Some(path) = candidates
@@ -327,7 +339,7 @@ impl Worker {
         // none of its own) and apply it once ready via `CoverDownloaded`.
         let runtime = self.runtime.as_ref()?;
         let sender = self.commands.clone();
-        let primary = url.clone();
+        let primary = url.to_owned();
         runtime.spawn(async move {
             for candidate in candidates {
                 if let Some(path) = crate::image_cache::cover_art_file(candidate).await {
@@ -343,7 +355,7 @@ impl Worker {
         None
     }
 
-    fn handle_cover_downloaded(&mut self, request_id: u64, file_url: String) {
+    fn handle_cover_downloaded(&mut self, request_id: u64, file_url: &str) {
         // Apply the freshly cached cover only if the current item still wants it.
         if request_id != self.current_cover_request_id {
             return;
@@ -351,10 +363,10 @@ impl Worker {
         let Some(pending) = self.pending_metadata.as_mut() else {
             return;
         };
-        pending.resolved_cover_url = Some(file_url.clone());
+        pending.resolved_cover_url = Some(file_url.to_owned());
         let title = pending.title.clone();
         let duration = pending.duration;
-        self.apply_metadata(&title, Some(&file_url), duration);
+        self.apply_metadata(&title, Some(file_url), duration);
     }
 
     fn apply_metadata(&mut self, title: &str, cover_url: Option<&str>, duration: Duration) {
@@ -389,23 +401,26 @@ impl Worker {
         }
     }
 
-    fn set_playback(&mut self, playing: bool, position: Duration) {
-        self.set_wake(playing);
+    fn set_playback(&mut self, status: PlaybackStatus, position: Duration) {
+        let wake_lock_state = match status {
+            PlaybackStatus::Playing => WakeLockState::Held,
+            PlaybackStatus::Paused => WakeLockState::Released,
+        };
+        self.set_wake(wake_lock_state);
 
-        if self.pending_playback == Some((playing, position)) {
+        if self.pending_playback == Some((status, position)) {
             return;
         }
-        self.apply_playback(playing, position);
-        self.pending_playback = Some((playing, position));
+        self.apply_playback(status, position);
+        self.pending_playback = Some((status, position));
     }
 
-    fn apply_playback(&mut self, playing: bool, position: Duration) {
+    fn apply_playback(&mut self, status: PlaybackStatus, position: Duration) {
         if let Some(controls) = self.controls.as_mut() {
             let progress = Some(MediaPosition(position));
-            let playback = if playing {
-                MediaPlayback::Playing { progress }
-            } else {
-                MediaPlayback::Paused { progress }
+            let playback = match status {
+                PlaybackStatus::Playing => MediaPlayback::Playing { progress },
+                PlaybackStatus::Paused => MediaPlayback::Paused { progress },
             };
             if let Err(error) = controls.set_playback(playback) {
                 tracing::warn!(%error, "OS media playback update failed");
@@ -414,7 +429,7 @@ impl Worker {
     }
 
     fn clear(&mut self) {
-        self.set_wake(false);
+        self.set_wake(WakeLockState::Released);
         self.pending_metadata = None;
         self.pending_playback = None;
         self.next_cover_request_id += 1;
@@ -428,11 +443,11 @@ impl Worker {
 
     /// Hold or release the sleep inhibitor. Acquiring and releasing both happen
     /// on this worker thread, satisfying the platform's thread affinity.
-    fn set_wake(&mut self, awake: bool) {
-        if awake == self.wake.is_some() {
+    fn set_wake(&mut self, state: WakeLockState) {
+        if (state == WakeLockState::Held) == self.wake.is_some() {
             return;
         }
-        if awake {
+        if state == WakeLockState::Held {
             match keepawake::Builder::default()
                 .display(true)
                 .idle(true)
@@ -451,7 +466,7 @@ impl Worker {
 }
 
 fn secs_to_duration(secs: i64) -> Duration {
-    Duration::from_secs(secs.max(0) as u64)
+    Duration::from_secs(u64::try_from(secs.max(0)).expect("non-negative i64 values fit in u64"))
 }
 
 fn encode_windows_path_to_file_url(path_str: &str) -> String {

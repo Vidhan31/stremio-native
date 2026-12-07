@@ -71,6 +71,8 @@ pub struct Localizer {
     fallback: FluentBundle<FluentResource>,
 }
 
+impl_opaque_debug!(Localizer);
+
 impl Localizer {
     pub fn new(locale: &str) -> Self {
         let fallback_locale: LanguageIdentifier = "en-US".parse().expect("valid locale");
@@ -103,7 +105,10 @@ impl Localizer {
 
     pub fn count(&self, key: MessageKey, count: u64) -> String {
         let mut args = FluentArgs::new();
-        args.set("count", FluentValue::from(count as i64));
+        args.set(
+            "count",
+            FluentValue::from(i64::try_from(count).unwrap_or(i64::MAX)),
+        );
         self.text(key, Some(&args))
     }
 
@@ -135,8 +140,7 @@ impl Localizer {
 
     pub fn format_date(&self, value: DateTime<Utc>) -> String {
         let formatted = match self.locale.language.as_str() {
-            "pt" => format!("{:02}/{:02}/{}", value.day(), value.month(), value.year()),
-            "ar" => format!("{:02}/{:02}/{}", value.day(), value.month(), value.year()),
+            "pt" | "ar" => format!("{:02}/{:02}/{}", value.day(), value.month(), value.year()),
             _ => format!("{:02}/{:02}/{}", value.month(), value.day(), value.year()),
         };
         if self.locale.language.as_str() == "ar" {
@@ -196,7 +200,7 @@ mod tests {
     fn english_fallback_and_arabic_direction_are_typed() {
         let localizer = Localizer::new("ar");
         assert_eq!(localizer.direction(), TextDirection::RightToLeft);
-        assert!(!localizer.text(MessageKey::ActionRetry, None).is_empty());
+        assert_ne!(localizer.text(MessageKey::ActionRetry, None), "");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 minimum_pre_commit_version: '3.3.0'
 default_install_hook_types: [pre-commit, commit-msg, pre-push]
 default_stages: [pre-commit]
-exclude: '^(research|vendor|bindings/[^/]+/vendor)/'
+exclude: '^(app|research|vendor|bindings/[^/]+/vendor)/|\.patch$'
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -41,7 +41,7 @@ repos:
       - id: cargo-fmt
         name: cargo fmt
         description: Ensure Rust code follows standard formatting rules
-        entry: cargo fmt --all -- --check
+        entry: just fmt-check
         language: system
         pass_filenames: false
         types: [rust]
@@ -49,7 +49,7 @@ repos:
       - id: cargo-clippy
         name: cargo clippy
         description: Lint Rust code with Clippy
-        entry: cargo clippy --locked --workspace --all-targets -- -D warnings
+        entry: just lint
         language: system
         pass_filenames: false
         types: [rust]
@@ -57,7 +57,7 @@ repos:
       - id: cargo-test
         name: cargo test
         description: Run Rust automated unit and integration tests
-        entry: cargo test --locked --workspace
+        entry: just test
         language: system
         pass_filenames: false
         stages: [pre-push]
@@ -89,7 +89,7 @@ repos:
       - id: qt-qml-aot-check
         name: Qt QML AOT compilation check (local build)
         description: Check that Qt QML files maintain 100% AOT compilation when a local build exists
-        entry: bash -c 'BUILD_DIR=""; for candidate in qt/build qt/build-release qt/build-relwithdebinfo; do if [ -f "$candidate/CMakeCache.txt" ]; then BUILD_DIR="$candidate"; break; fi; done; if [ -z "$BUILD_DIR" ]; then exit 0; fi; if [ -f /run/.containerenv ] || { [ -n "${QT_DIR:-}" ] && [ -x "${QT_DIR}/bin/qmake" ]; } || [ -x "/opt/qt/6.12.1/gcc_64/bin/qmake" ]; then exec env STRICT_AOT=1 cmake --build "$BUILD_DIR" --target check-aot; elif command -v distrobox >/dev/null 2>&1 && distrobox enter stremio-dev -- test -x /opt/qt/6.12.1/gcc_64/bin/qmake >/dev/null 2>&1; then exec distrobox enter stremio-dev -- env STRICT_AOT=1 cmake --build "$BUILD_DIR" --target check-aot; else exec env STRICT_AOT=1 cmake --build "$BUILD_DIR" --target check-aot; fi'
+        entry: bash -c 'BUILD_DIR=""; for candidate in qt/build qt/build-release qt/build-relwithdebinfo; do if [ -f "$candidate/CMakeCache.txt" ]; then BUILD_DIR="$candidate"; break; fi; done; if [ -z "$BUILD_DIR" ]; then exit 0; fi; exec just _in-env "STRICT_AOT=1 cmake --build $BUILD_DIR --target check-aot"'
         language: system
         files: ^qt/src/ui/.*\.qml$
         pass_filenames: false

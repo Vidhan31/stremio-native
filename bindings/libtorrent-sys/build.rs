@@ -1,3 +1,5 @@
+//! Build script for `libtorrent-sys`.
+
 fn main() {
     let libtorrent = find_libtorrent();
 
@@ -108,6 +110,9 @@ fn find_libtorrent() -> LibtorrentConfig {
     // SAFETY: build scripts execute single-threaded before compilation begins.
     unsafe {
         std::env::set_var("VCPKGRS_DYNAMIC", "0");
+    }
+    // SAFETY: build scripts execute single-threaded before compilation begins.
+    unsafe {
         std::env::set_var("VCPKGRS_TRIPLET", triplet_ref);
     }
 

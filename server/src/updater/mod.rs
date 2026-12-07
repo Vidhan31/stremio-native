@@ -19,7 +19,7 @@ use crate::{routes::system::ServerSettings, state::AppState};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, RwLock};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct UpdateManager {
     inner: Arc<RwLock<UpdateInner>>,
     operation: Arc<Mutex<()>>,
@@ -27,7 +27,7 @@ pub struct UpdateManager {
 }
 
 impl UpdateManager {
-    pub fn new(config_dir: PathBuf) -> Self {
+    pub fn new(config_dir: &std::path::Path) -> Self {
         let channel = UpdateChannel::default();
         let staging_root = dirs::cache_dir().map_or_else(
             || config_dir.join("updates"),
@@ -46,6 +46,10 @@ impl UpdateManager {
         status
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Simple force-refresh toggle for update check"
+    )]
     pub async fn check_for_updates(
         &self,
         settings: &ServerSettings,
@@ -58,7 +62,10 @@ impl UpdateManager {
             let inner = self.inner.read().await;
             if !force && let Some(last_checked) = inner.status.last_checked_unix_secs {
                 let interval_secs = settings.update_check_interval_hours.saturating_mul(3600);
-                if interval_secs > 0 && now.saturating_sub(last_checked) < interval_secs as i64 {
+                if interval_secs > 0
+                    && now.saturating_sub(last_checked)
+                        < i64::try_from(interval_secs).unwrap_or(i64::MAX)
+                {
                     return Ok(inner.status.clone());
                 }
             }
@@ -137,6 +144,10 @@ impl UpdateManager {
         Ok(inner.status.clone())
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Simple force-install toggle for update installation"
+    )]
     pub async fn install_update(
         &self,
         app_state: &AppState,
@@ -270,8 +281,11 @@ pub(crate) fn schedule_process_exit_for_update() {
 }
 
 fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX)
 }

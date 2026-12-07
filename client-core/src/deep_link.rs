@@ -41,7 +41,7 @@ enum DeepLink {
     },
     Search(String),
     Discover(ResourceRequest),
-    Library(LibraryRequest, bool),
+    Library(LibraryRequest, LibraryMode),
     Calendar(YearMonthDate),
     AddonDetails(Url),
     Player(Box<PlayerDeepLink>),
@@ -92,18 +92,7 @@ pub fn handle_command(
 
     match deep_link {
         DeepLink::Activate => ui.emit(UiEvent::ShowWindow),
-        DeepLink::Tab(tab) => {
-            if tab == Tab::Library {
-                ui_state.set_continue_watching_mode(false);
-                ui.emit(UiEvent::LibraryContinueWatchingMode(false));
-            }
-            ui.emit(UiEvent::SelectTab(tab));
-            let transition = navigation.dispatch(NavigationIntent::SelectTab(tab));
-            if transition.changed {
-                ui.emit(UiEvent::NavigationChanged(transition.after));
-            }
-            ui.emit(UiEvent::ShowWindow);
-        }
+        DeepLink::Tab(tab) => handle_tab_link(tab, ui, navigation, ui_state),
         DeepLink::Details {
             media_type,
             media_id,
@@ -112,30 +101,7 @@ pub fn handle_command(
             open_details(ui, runtime, navigation, media_type, media_id, video_id);
             ui.emit(UiEvent::ShowWindow);
         }
-        DeepLink::Search(query) => {
-            let trimmed = query.trim().to_owned();
-            if !trimmed.is_empty() {
-                crate::models::search::invalidate_results_sync();
-                ui.emit(UiEvent::SearchSubmitted {
-                    query: trimmed.clone(),
-                });
-                let transition = navigation.dispatch(NavigationIntent::OpenSearch {
-                    query: trimmed.clone(),
-                });
-                ui.emit(UiEvent::NavigationChanged(transition.after));
-                runtime.dispatch(RuntimeAction {
-                    field: Some(AppModelField::Search),
-                    action: Action::Load(ActionLoad::CatalogsWithExtra(SearchSelected {
-                        r#type: None,
-                        extra: vec![ExtraValue {
-                            name: "search".to_owned(),
-                            value: trimmed,
-                        }],
-                    })),
-                });
-            }
-            ui.emit(UiEvent::ShowWindow);
-        }
+        DeepLink::Search(query) => handle_search_link(&query, ui, runtime, navigation),
         DeepLink::Discover(request) => {
             ui.emit(UiEvent::SelectTab(Tab::Discover));
             let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Discover));
@@ -156,28 +122,8 @@ pub fn handle_command(
             });
             ui.emit(UiEvent::ShowWindow);
         }
-        DeepLink::Library(request, continue_watching) => {
-            ui_state.set_continue_watching_mode(continue_watching);
-            ui.emit(UiEvent::LibraryContinueWatchingMode(continue_watching));
-            if continue_watching {
-                ui.emit(UiEvent::SelectLibraryContinueWatching);
-            } else {
-                ui.emit(UiEvent::SelectTab(Tab::Library));
-            }
-            let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Library));
-            if transition.changed {
-                ui.emit(UiEvent::NavigationChanged(transition.after));
-            }
-            crate::models::library::clear_sync_state();
-            runtime.dispatch(RuntimeAction {
-                field: Some(if continue_watching {
-                    AppModelField::ContinueWatching
-                } else {
-                    AppModelField::Library
-                }),
-                action: Action::Load(ActionLoad::LibraryWithFilters(LibrarySelected { request })),
-            });
-            ui.emit(UiEvent::ShowWindow);
+        DeepLink::Library(request, mode) => {
+            handle_library_link(request, mode, ui, runtime, navigation, ui_state);
         }
         DeepLink::Calendar(selected) => {
             ui.emit(UiEvent::SelectTab(Tab::Calendar));
@@ -212,19 +158,99 @@ pub fn handle_command(
     }
 }
 
+fn handle_tab_link(
+    tab: Tab,
+    ui: &UiHandle,
+    navigation: &NavigationController,
+    ui_state: &AppUiState,
+) {
+    if tab == Tab::Library {
+        ui_state.set_continue_watching_mode(false);
+        ui.emit(UiEvent::LibraryContinueWatchingMode(false));
+    }
+    ui.emit(UiEvent::SelectTab(tab));
+    let transition = navigation.dispatch(NavigationIntent::SelectTab(tab));
+    if transition.changed {
+        ui.emit(UiEvent::NavigationChanged(transition.after));
+    }
+    ui.emit(UiEvent::ShowWindow);
+}
+
+fn handle_search_link(
+    query: &str,
+    ui: &UiHandle,
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    navigation: &NavigationController,
+) {
+    let trimmed = query.trim().to_owned();
+    if !trimmed.is_empty() {
+        crate::models::search::invalidate_results_sync();
+        ui.emit(UiEvent::SearchSubmitted {
+            query: trimmed.clone(),
+        });
+        let transition = navigation.dispatch(NavigationIntent::OpenSearch {
+            query: trimmed.clone(),
+        });
+        ui.emit(UiEvent::NavigationChanged(transition.after));
+        runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::Search),
+            action: Action::Load(ActionLoad::CatalogsWithExtra(SearchSelected {
+                r#type: None,
+                extra: vec![ExtraValue {
+                    name: "search".to_owned(),
+                    value: trimmed,
+                }],
+            })),
+        });
+    }
+    ui.emit(UiEvent::ShowWindow);
+}
+
+fn handle_library_link(
+    request: LibraryRequest,
+    mode: LibraryMode,
+    ui: &UiHandle,
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    navigation: &NavigationController,
+    ui_state: &AppUiState,
+) {
+    let continue_watching = mode == LibraryMode::ContinueWatching;
+    ui_state.set_continue_watching_mode(continue_watching);
+    ui.emit(UiEvent::LibraryContinueWatchingMode(continue_watching));
+    if continue_watching {
+        ui.emit(UiEvent::SelectLibraryContinueWatching);
+    } else {
+        ui.emit(UiEvent::SelectTab(Tab::Library));
+    }
+    let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Library));
+    if transition.changed {
+        ui.emit(UiEvent::NavigationChanged(transition.after));
+    }
+    crate::models::library::clear_sync_state();
+    runtime.dispatch(RuntimeAction {
+        field: Some(if continue_watching {
+            AppModelField::ContinueWatching
+        } else {
+            AppModelField::Library
+        }),
+        action: Action::Load(ActionLoad::LibraryWithFilters(LibrarySelected { request })),
+    });
+    ui.emit(UiEvent::ShowWindow);
+}
+
 fn parse_command(command: AppCommand) -> anyhow::Result<DeepLink> {
     let AppCommand::Open(value) = command else {
         return Ok(DeepLink::Activate);
     };
     let url = Url::parse(&value)?;
     match url.scheme() {
-        "magnet" => parse_magnet(url),
-        "stremio" => parse_stremio(url),
+        "magnet" => parse_magnet(&url),
+        "stremio" => parse_stremio(&url),
         scheme => Err(anyhow::anyhow!("unsupported URL scheme {scheme:?}")),
     }
 }
 
-fn parse_stremio(url: Url) -> anyhow::Result<DeepLink> {
+fn parse_stremio(url: &Url) -> anyhow::Result<DeepLink> {
     if let Some(host) = url.host_str()
         && !is_navigation_root(host)
     {
@@ -248,8 +274,8 @@ fn parse_stremio(url: Url) -> anyhow::Result<DeepLink> {
         "detail" => parse_details(&segments),
         "player" => parse_player(&segments),
         "search" => {
-            let query = query_value(&url, "query")
-                .or_else(|| query_value(&url, "search"))
+            let query = query_value(url, "query")
+                .or_else(|| query_value(url, "search"))
                 .unwrap_or_default();
             if query.trim().is_empty() {
                 Err(anyhow::anyhow!("search link has no query"))
@@ -257,13 +283,13 @@ fn parse_stremio(url: Url) -> anyhow::Result<DeepLink> {
                 Ok(DeepLink::Search(query))
             }
         }
-        "discover" => parse_discover(&url, &segments),
-        "library" => parse_library(&url, &segments, false),
-        "continuewatching" => parse_library(&url, &segments, true),
+        "discover" => parse_discover(url, &segments),
+        "library" => Ok(parse_library(url, &segments, LibraryMode::Standard)),
+        "continuewatching" => Ok(parse_library(url, &segments, LibraryMode::ContinueWatching)),
         "calendar" => parse_calendar(&segments),
         "addons" => parse_addons(&segments),
         "error" => Ok(DeepLink::Error(
-            query_value(&url, "message").unwrap_or_else(|| "The link reported an error".to_owned()),
+            query_value(url, "message").unwrap_or_else(|| "The link reported an error".to_owned()),
         )),
         unknown => Err(anyhow::anyhow!("unsupported Stremio route {unknown:?}")),
     }
@@ -356,7 +382,7 @@ fn base32_decode(s: &str) -> Option<Vec<u8>> {
         bit_count += 5;
         if bit_count >= 8 {
             bit_count -= 8;
-            out.push((bits >> bit_count) as u8);
+            out.push(u8::try_from((bits >> bit_count) & 0xff).unwrap_or(0));
         }
     }
     Some(out)
@@ -378,7 +404,7 @@ fn parse_info_hash(xt: &str) -> Option<[u8; 20]> {
     }
 }
 
-fn parse_magnet(url: Url) -> anyhow::Result<DeepLink> {
+fn parse_magnet(url: &Url) -> anyhow::Result<DeepLink> {
     let info_hash = url
         .query_pairs()
         .find_map(|(name, value)| (name == "xt").then(|| parse_info_hash(&value)).flatten())
@@ -451,11 +477,13 @@ fn parse_discover(url: &Url, segments: &[String]) -> anyhow::Result<DeepLink> {
     )))
 }
 
-fn parse_library(
-    url: &Url,
-    segments: &[String],
-    continue_watching: bool,
-) -> anyhow::Result<DeepLink> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryMode {
+    Standard,
+    ContinueWatching,
+}
+
+fn parse_library(url: &Url, segments: &[String], mode: LibraryMode) -> DeepLink {
     let media_type = segments
         .get(1)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("all"))
@@ -464,14 +492,14 @@ fn parse_library(
         .as_deref()
         .map(parse_library_sort)
         .unwrap_or_default();
-    Ok(DeepLink::Library(
+    DeepLink::Library(
         LibraryRequest {
             r#type: media_type,
             sort,
-            page: Default::default(),
+            page: stremio_core::models::library_with_filters::LibraryRequestPage::default(),
         },
-        continue_watching,
-    ))
+        mode,
+    )
 }
 
 fn parse_calendar(segments: &[String]) -> anyhow::Result<DeepLink> {
@@ -612,7 +640,7 @@ fn required_segment<'a>(
 fn decode_segment(value: &str) -> anyhow::Result<String> {
     percent_decode_str(value)
         .decode_utf8()
-        .map(|value| value.into_owned())
+        .map(std::borrow::Cow::into_owned)
         .map_err(|error| anyhow::anyhow!("deep-link path is not UTF-8: {error}"))
 }
 
@@ -651,14 +679,15 @@ fn is_navigation_root(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeepLink, parse_command};
+    use super::{DeepLink, LibraryMode, parse_command};
     use crate::single_instance::AppCommand;
 
     #[test]
-    fn parses_official_details_link() -> anyhow::Result<()> {
+    fn parses_official_details_link() {
         let link = parse_command(AppCommand::Open(
             "stremio:///detail/series/tt13622776/tt13622776%3A1%3A5".to_owned(),
-        ))?;
+        ))
+        .expect("parse official details link");
         assert!(matches!(
             link,
             DeepLink::Details {
@@ -669,31 +698,33 @@ mod tests {
                 && media_id == "tt13622776"
                 && video_id == "tt13622776:1:5"
         ));
-        Ok(())
     }
 
     #[test]
-    fn parses_official_search_link() -> anyhow::Result<()> {
+    fn parses_official_search_link() {
         let link = parse_command(AppCommand::Open(
             "stremio:///search?query=better%20call%20saul".to_owned(),
-        ))?;
+        ))
+        .expect("parse official search link");
         assert!(matches!(link, DeepLink::Search(query) if query == "better call saul"));
-        Ok(())
     }
 
     #[test]
-    fn continue_watching_link_selects_filtered_library_model() -> anyhow::Result<()> {
+    fn continue_watching_link_selects_filtered_library_model() {
         let link = parse_command(AppCommand::Open(
             "stremio:///continuewatching?sort=lastwatched".to_owned(),
-        ))?;
-        assert!(matches!(link, DeepLink::Library(_, true)));
-        Ok(())
+        ))
+        .expect("parse continuewatching link");
+        assert!(matches!(
+            link,
+            DeepLink::Library(_, LibraryMode::ContinueWatching)
+        ));
     }
 
     #[test]
-    fn regular_library_link_keeps_regular_library_model() -> anyhow::Result<()> {
-        let link = parse_command(AppCommand::Open("stremio:///library/series".to_owned()))?;
-        assert!(matches!(link, DeepLink::Library(_, false)));
-        Ok(())
+    fn regular_library_link_keeps_regular_library_model() {
+        let link = parse_command(AppCommand::Open("stremio:///library/series".to_owned()))
+            .expect("parse library link");
+        assert!(matches!(link, DeepLink::Library(_, LibraryMode::Standard)));
     }
 }

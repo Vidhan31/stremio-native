@@ -118,12 +118,14 @@ struct FailedAttempts {
     retry_at: std::time::Instant,
 }
 
+impl_opaque_debug!(PinAttemptLimiter);
+
 impl PinAttemptLimiter {
     fn preflight(&self, profile_id: &ProfileId) -> Result<(), ProfileError> {
         let attempts = self
             .attempts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(failed) = attempts.get(profile_id) {
             let now = std::time::Instant::now();
             if failed.retry_at > now {
@@ -137,7 +139,7 @@ impl PinAttemptLimiter {
         let mut attempts = self
             .attempts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let failed = attempts
             .entry(profile_id.clone())
             .or_insert(FailedAttempts {
@@ -158,7 +160,7 @@ impl PinAttemptLimiter {
     fn succeeded(&self, profile_id: &ProfileId) {
         self.attempts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(profile_id);
     }
 }
@@ -472,7 +474,7 @@ pub async fn authorize_owner_pin(
         match verify_pin(&owner.id, pin, limiter).await {
             Ok(()) => return Ok(owner.id.clone()),
             Err(error @ ProfileError::PinRateLimited(_)) => rate_limit = Some(error),
-            Err(ProfileError::IncorrectPin) | Err(ProfileError::InvalidPin) => {}
+            Err(ProfileError::IncorrectPin | ProfileError::InvalidPin) => {}
             Err(error) => return Err(error),
         }
     }

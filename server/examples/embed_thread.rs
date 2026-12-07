@@ -1,3 +1,9 @@
+//! Example of embedding the streaming server in a background thread.
+
+#[expect(
+    clippy::print_stdout,
+    reason = "Example binary prints status to stdout"
+)]
 fn main() -> anyhow::Result<()> {
     let config_dir = tempfile::tempdir()?;
     let cache_dir = tempfile::tempdir()?;

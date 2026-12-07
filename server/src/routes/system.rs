@@ -135,6 +135,10 @@ pub(crate) async fn network_info() -> Json<AvailableInterfacesResponse> {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON settings schema mirrors upstream Stremio server.js settings"
+)]
 pub struct ServerSettings {
     #[serde(rename = "appPath")]
     pub app_path: String,
@@ -386,7 +390,7 @@ fn parse_torrent_proxy_type(value: &Value) -> Option<TorrentProxyType> {
 impl Default for ServerSettings {
     fn default() -> Self {
         let cache_root = std::env::var("STREMIO_CACHE_ROOT")
-            .or_else(|_| std::env::var("HOME").map(|h| format!("{}/.cache/stremio-server", h)))
+            .or_else(|_| std::env::var("HOME").map(|h| format!("{h}/.cache/stremio-server")))
             .unwrap_or_else(|_| {
                 std::env::temp_dir()
                     .join("stremio-cache")
@@ -451,7 +455,7 @@ pub(crate) struct ServerSettingsResponse {
     pub values: ServerSettings,
 }
 
-/// Returns server settings in the SettingsResponse format expected by stremio-core
+/// Returns server settings in the `SettingsResponse` format expected by stremio-core
 /// Response format: { "baseUrl": "http://...", "values": { ...settings } }
 pub(crate) async fn get_settings(State(state): State<AppState>) -> Json<ServerSettingsResponse> {
     let settings = state.settings.read().await;
@@ -540,27 +544,46 @@ pub(crate) struct ServerSettingsPatch {
 }
 
 impl ServerSettingsPatch {
-    pub(crate) fn apply(self, settings: &mut ServerSettings) {
-        if let Some(v) = self.transcode_profile {
+    pub(crate) fn apply(mut self, settings: &mut ServerSettings) {
+        self.apply_general_fields(settings);
+        self.apply_bt_fields(settings);
+        self.apply_proxy_and_update_fields(settings);
+    }
+
+    fn apply_general_fields(&mut self, settings: &mut ServerSettings) {
+        if let Some(v) = self.transcode_profile.take() {
             if v.is_null() {
                 settings.transcode_profile = None;
             } else if let Some(s) = v.as_str() {
                 settings.transcode_profile = Some(s.to_string());
             }
         }
-        if let Some(v) = self.cache_size {
+        if let Some(v) = self.cache_size.take() {
             if v.is_null() {
                 settings.cache_size = 0.0;
             } else if let Some(n) = v.as_f64() {
                 settings.cache_size = n;
             }
         }
-        if let Some(s) = self.cache_root {
+        if let Some(s) = self.cache_root.take() {
             settings.cache_root = s;
         }
         if let Some(b) = self.proxy_streams_enabled {
             settings.proxy_streams_enabled = b;
         }
+        if let Some(v) = self.remote_https.take() {
+            if v.is_null() {
+                settings.remote_https = None;
+            } else if let Some(s) = v.as_str() {
+                settings.remote_https = Some(s.to_string());
+            }
+        }
+        if let Some(v) = self.seeding_enabled {
+            settings.seeding_enabled = v;
+        }
+    }
+
+    fn apply_bt_fields(&mut self, settings: &mut ServerSettings) {
         if let Some(n) = self.bt_max_connections {
             settings.bt_max_connections =
                 if n == 0 || n >= enginefs::backend::LEGACY_UNLIMITED_BT_MAX_CONNECTIONS {
@@ -606,13 +629,13 @@ impl ServerSettingsPatch {
         if let Some(v) = self.bt_allow_multiple_connections_per_ip {
             settings.bt_allow_multiple_connections_per_ip = v;
         }
-        if let Some(v) = self.bt_listen_interfaces {
+        if let Some(v) = self.bt_listen_interfaces.take() {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 settings.bt_listen_interfaces = trimmed.to_string();
             }
         }
-        if let Some(v) = self.bt_outgoing_interfaces {
+        if let Some(v) = self.bt_outgoing_interfaces.take() {
             settings.bt_outgoing_interfaces = v.trim().to_string();
         }
         if let Some(v) = self.bt_outgoing_port {
@@ -621,6 +644,15 @@ impl ServerSettingsPatch {
         if let Some(v) = self.bt_num_outgoing_ports {
             settings.bt_num_outgoing_ports = v;
         }
+        if let Some(v) = self.bt_validate_https_trackers {
+            settings.bt_validate_https_trackers = v;
+        }
+        if let Some(v) = self.bt_ssrf_mitigation {
+            settings.bt_ssrf_mitigation = v;
+        }
+    }
+
+    fn apply_proxy_and_update_fields(&mut self, settings: &mut ServerSettings) {
         if let Some(v) = self
             .bt_proxy_type
             .as_ref()
@@ -628,16 +660,16 @@ impl ServerSettingsPatch {
         {
             settings.bt_proxy_type = v;
         }
-        if let Some(v) = self.bt_proxy_host {
+        if let Some(v) = self.bt_proxy_host.take() {
             settings.bt_proxy_host = v.trim().to_string();
         }
         if let Some(v) = self.bt_proxy_port {
             settings.bt_proxy_port = v;
         }
-        if let Some(v) = self.bt_proxy_username {
+        if let Some(v) = self.bt_proxy_username.take() {
             settings.bt_proxy_username = v;
         }
-        if let Some(v) = self.bt_proxy_password {
+        if let Some(v) = self.bt_proxy_password.take() {
             settings.bt_proxy_password = v;
         }
         if let Some(v) = self.bt_proxy_hostnames {
@@ -652,23 +684,10 @@ impl ServerSettingsPatch {
         if let Some(v) = self.bt_proxy_send_host_in_connect {
             settings.bt_proxy_send_host_in_connect = v;
         }
-        if let Some(v) = self.bt_validate_https_trackers {
-            settings.bt_validate_https_trackers = v;
-        }
-        if let Some(v) = self.bt_ssrf_mitigation {
-            settings.bt_ssrf_mitigation = v;
-        }
-        if let Some(v) = self.remote_https {
-            if v.is_null() {
-                settings.remote_https = None;
-            } else if let Some(s) = v.as_str() {
-                settings.remote_https = Some(s.to_string());
-            }
-        }
         if let Some(v) = self.auto_update_enabled {
             settings.auto_update_enabled = v;
         }
-        if let Some(v) = self.update_channel
+        if let Some(v) = self.update_channel.take()
             && let Some(s) = v.as_str()
         {
             settings.update_channel = if s.eq_ignore_ascii_case("prerelease") {
@@ -679,9 +698,6 @@ impl ServerSettingsPatch {
         }
         if let Some(v) = self.update_check_interval_hours {
             settings.update_check_interval_hours = v.max(1);
-        }
-        if let Some(v) = self.seeding_enabled {
-            settings.seeding_enabled = v;
         }
     }
 }
@@ -1023,8 +1039,8 @@ pub(crate) async fn get_engine_stats(
             .map_err(|e| AppError::internal(anyhow::anyhow!("Failed to create engine: {e}")))?
     };
 
-    let stats = engine.get_statistics().await;
-    Ok(Json(stats))
+    let engine_stats = engine.get_statistics().await;
+    Ok(Json(engine_stats))
 }
 
 pub(crate) async fn get_file_stats(
@@ -1069,21 +1085,30 @@ pub(crate) async fn get_file_stats(
         .refresh_existing_hls_playback(&info_hash, idx, "stats-json")
         .await;
 
-    let mut stats = engine.get_statistics().await;
-    if idx >= stats.files.len() {
+    let mut engine_stats = engine.get_statistics().await;
+    if idx >= engine_stats.files.len() {
         return Err(AppError::not_found("File index out of bounds"));
     }
 
-    let file = &stats.files[idx];
-    stats.stream_name = file.name.clone();
-    stats.stream_len = file.length;
-    stats.stream_progress = if file.length > 0 {
-        (file.downloaded as f64 / file.length as f64).min(1.0)
+    let file = &engine_stats.files[idx];
+    engine_stats.stream_name = file.name.clone();
+    engine_stats.stream_len = file.length;
+    engine_stats.stream_progress = progress_ratio(file.downloaded, file.length);
+
+    Ok(Json(engine_stats))
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    reason = "Progress ratio for stats display does not require 53-bit exactness"
+)]
+fn progress_ratio(downloaded: u64, length: u64) -> f64 {
+    if length > 0 {
+        (downloaded as f64 / length as f64).min(1.0)
     } else {
         0.0
-    };
-
-    Ok(Json(stats))
+    }
 }
 
 #[cfg(test)]

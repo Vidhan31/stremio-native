@@ -47,11 +47,7 @@ impl ProfileMode {
                     || target.starts_with("client_core::db")
                     || target.starts_with("core_env")
             }
-            Self::Playback => {
-                target.starts_with("stremio_native::mpv_integration")
-                    || target.starts_with("client_core::mpv_integration")
-                    || target.starts_with("playback_mpv")
-            }
+            Self::Playback => target.starts_with("client_core::playback"),
         }
     }
 }
@@ -117,16 +113,20 @@ pub struct PerformanceSnapshot {
     pub mpv_frames_published: u64,
 }
 
+impl_opaque_debug!(PerformanceCounters);
+
 impl PerformanceCounters {
-    pub fn record_ui_patch(&self, _elapsed: Duration) {
+    pub fn record_ui_patch(&self, elapsed: Duration) {
         #[cfg(debug_assertions)]
         {
             self.ui_patches.fetch_add(1, Ordering::Relaxed);
             self.ui_patch_micros.fetch_add(
-                _elapsed.as_micros().try_into().unwrap_or(u64::MAX),
+                elapsed.as_micros().try_into().unwrap_or(u64::MAX),
                 Ordering::Relaxed,
             );
         }
+        #[cfg(not(debug_assertions))]
+        let _ = elapsed;
     }
 
     pub fn record_image_memory_hit(&self) {

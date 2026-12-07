@@ -41,7 +41,8 @@ static LAST_SOURCE_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::n
 fn month_name(month: u32) -> &'static str {
     month
         .checked_sub(1)
-        .and_then(|index| MONTH_NAMES.get(index as usize))
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| MONTH_NAMES.get(index))
         .copied()
         .unwrap_or("")
 }
@@ -62,7 +63,7 @@ fn dispatch_calendar(
         let cache = LAST_SOURCE_STATE.get_or_init(|| Mutex::new(None));
         let mut previous = cache
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = previous
             .as_ref()
             .is_some_and(|previous| previous != &source);
@@ -103,6 +104,8 @@ pub struct CalendarController {
     navigation: NavigationController,
     ui: UiHandle,
 }
+
+impl_opaque_debug!(CalendarController);
 
 impl CalendarController {
     #[must_use]
@@ -174,8 +177,10 @@ pub fn build_sync(calendar: &Calendar) -> Option<CalendarSyncView> {
         });
     };
 
-    let offset = calendar.month_info.first_weekday as usize;
-    let day_count = calendar.month_info.days as usize;
+    let offset =
+        usize::try_from(calendar.month_info.first_weekday).expect("calendar weekday fits in usize");
+    let day_count =
+        usize::try_from(calendar.month_info.days).expect("calendar day count fits in usize");
     let cell_count = (offset + day_count).div_ceil(7) * 7;
     let mut cells = Vec::with_capacity(cell_count);
 
@@ -247,20 +252,20 @@ pub fn state_fingerprint(calendar: &Calendar) -> SyncFingerprint {
     let mut fingerprint = Fingerprint::new();
     if let Some(selected) = &calendar.selected {
         fingerprint.bool(true);
-        fingerprint.u64(selected.year as u64);
+        fingerprint.i64(i64::from(selected.year));
         fingerprint.u64(u64::from(selected.month));
     } else {
         fingerprint.bool(false);
     }
-    fingerprint.u64(calendar.selectable.prev.year as u64);
+    fingerprint.i64(i64::from(calendar.selectable.prev.year));
     fingerprint.u64(u64::from(calendar.selectable.prev.month));
-    fingerprint.u64(calendar.selectable.next.year as u64);
+    fingerprint.i64(i64::from(calendar.selectable.next.year));
     fingerprint.u64(u64::from(calendar.selectable.next.month));
     fingerprint.u64(u64::from(calendar.month_info.first_weekday));
     fingerprint.u64(u64::from(calendar.month_info.days));
     fingerprint.u64(u64::from(calendar.month_info.today.unwrap_or_default()));
     for day in &calendar.items {
-        fingerprint.u64(day.date.year as u64);
+        fingerprint.i64(i64::from(day.date.year));
         fingerprint.u64(u64::from(day.date.month));
         fingerprint.u64(u64::from(day.date.day));
         for content in &day.items {

@@ -78,15 +78,13 @@ impl ProxyTarget {
                 }
             }
 
-            if !target_url_str.is_empty() {
-                if !path_seg.is_empty() {
-                    if !target_url_str.ends_with('/') {
-                        target_url_str.push('/');
-                    }
-                    target_url_str.push_str(path_seg);
-                }
-            } else {
+            if target_url_str.is_empty() {
                 target_url_str = rest.to_string();
+            } else if !path_seg.is_empty() {
+                if !target_url_str.ends_with('/') {
+                    target_url_str.push('/');
+                }
+                target_url_str.push_str(path_seg);
             }
         }
 
@@ -133,21 +131,24 @@ pub(crate) async fn proxy_handler(
         req_builder = req_builder.header(name, value);
     }
 
-    let response = match req_builder.send().await {
-        Ok(resp) => resp,
+    let upstream_response = match req_builder.send().await {
+        Ok(reply) => reply,
         Err(e) => return (StatusCode::BAD_GATEWAY, format!("Proxy error: {e}")).into_response(),
     };
 
-    let status = response.status();
-    let mut res_builder = Response::builder().status(status);
+    let status = upstream_response.status();
+    let mut reply_builder = Response::builder().status(status);
 
-    let res_headers = response.headers().clone();
+    let res_headers = upstream_response.headers().clone();
     let content_type = res_headers
         .get(header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    let is_playlist = target.url.path().ends_with(".m3u8")
-        || target.url.path().ends_with(".m3u")
+    let url_ext = std::path::Path::new(target.url.path())
+        .extension()
+        .and_then(|e| e.to_str());
+    let is_playlist = url_ext
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u"))
         || content_type.contains("mpegurl");
 
     for header_name in ALLOWED_RESPONSE_HEADERS {
@@ -156,24 +157,24 @@ pub(crate) async fn proxy_handler(
             continue;
         }
         if let Some(value) = res_headers.get(header_name) {
-            res_builder = res_builder.header(header_name.clone(), value);
+            reply_builder = reply_builder.header(header_name.clone(), value);
         }
     }
 
     for (name, value) in target.custom_response_headers {
-        res_builder = res_builder.header(name, value);
+        reply_builder = reply_builder.header(name, value);
     }
 
-    res_builder = res_builder
+    reply_builder = reply_builder
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
         .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*");
 
     if is_playlist {
-        let body = response.text().await.unwrap_or_default();
+        let body = upstream_response.text().await.unwrap_or_default();
         let rewritten = rewrite_playlist(&body, &target.url);
-        res_builder = res_builder.header(header::CONTENT_LENGTH, rewritten.len());
-        return match res_builder.body(Body::from(rewritten)) {
+        reply_builder = reply_builder.header(header::CONTENT_LENGTH, rewritten.len());
+        return match reply_builder.body(Body::from(rewritten)) {
             Ok(res) => res.into_response(),
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -183,8 +184,8 @@ pub(crate) async fn proxy_handler(
         };
     }
 
-    let stream = response.bytes_stream();
-    match res_builder.body(Body::from_stream(stream)) {
+    let stream = upstream_response.bytes_stream();
+    match reply_builder.body(Body::from_stream(stream)) {
         Ok(res) => res.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

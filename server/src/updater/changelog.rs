@@ -57,6 +57,10 @@ static CHANGELOG_CACHE: OnceLock<RwLock<HashMap<&'static str, CachedChangelog>>>
 static MARKDOWN_LINK_RE: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").expect("valid regex"));
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Simple force-refresh toggle for changelog cache"
+)]
 pub(crate) async fn latest_changelog(channel: UpdateChannel, force: bool) -> ChangelogResponse {
     if !force && let Some(response) = cached_response(channel).await {
         return response;
@@ -336,6 +340,10 @@ fn strip_markdown_links(input: &str) -> String {
 mod tests {
     use super::*;
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Test fixture helper matching GitHubRelease fields"
+    )]
     fn release(tag: &str, prerelease: bool, draft: bool) -> GitHubRelease {
         GitHubRelease {
             tag_name: tag.to_string(),

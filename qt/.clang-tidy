@@ -16,7 +16,7 @@ Checks: >
   -modernize-avoid-c-arrays,
   -modernize-use-nodiscard,
   clang-analyzer-*,
-  -clang-analyzer-optin.*,
+  -clang-analyzer-option.*,
   -clang-analyzer-cplusplus.NewDelete,
   -clang-analyzer-cplusplus.NewDeleteLeaks,
   -clang-analyzer-core.uninitialized.Assign,

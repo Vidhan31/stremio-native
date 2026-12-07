@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::ui::{AddonItemView, UiEvent, UiHandle};
 
 const CACHE_CAPACITY_BYTES: u64 = 8 * 1024 * 1024;
-const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const CACHE_TTL: Duration = Duration::from_mins(15);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const CACHE_ENTRY_OVERHEAD: usize = 256;
 const PAGE_SIZE: u32 = 25;
@@ -49,6 +49,10 @@ impl Default for CommunityAddonFilters {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "addon capabilities are independent flags supplied by the community API"
+)]
 pub struct CommunityAddon {
     pub name: String,
     pub description: String,
@@ -117,6 +121,10 @@ struct ApiManifest {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "these independent API behavior hints must retain their wire-format booleans"
+)]
 struct ApiBehaviorHints {
     #[serde(default)]
     configurable: bool,
@@ -207,10 +215,11 @@ impl CommunityAddonClient {
                 if !response.status().is_success() {
                     return Err(CommunityAddonError::Unavailable);
                 }
-                if response
-                    .content_length()
-                    .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-                {
+                if response.content_length().is_some_and(|length| {
+                    length
+                        > u64::try_from(MAX_RESPONSE_BYTES)
+                            .expect("maximum response size fits in u64")
+                }) {
                     return Err(CommunityAddonError::InvalidResponse);
                 }
                 let bytes = response
@@ -428,6 +437,8 @@ pub struct CommunityAddonsController {
     latest_filters: Arc<std::sync::Mutex<(String, String, String, String)>>,
 }
 
+impl_opaque_debug!(CommunityAddonClient, CommunityAddonsController);
+
 impl Default for CommunityAddonsController {
     fn default() -> Self {
         Self::new()
@@ -478,7 +489,12 @@ impl CommunityAddonsController {
         let unlocked = self.adult_unlocked.load(Ordering::Acquire);
         let filters = filters_from_inputs(media_type, sort, category, query, unlocked);
         ui.emit(UiEvent::CommunityAddonsLoading);
-        tokio::spawn(fetch_and_project(ui.clone(), filters, false, revision));
+        tokio::spawn(fetch_and_project(
+            ui.clone(),
+            filters,
+            PageUpdateMode::Replace,
+            revision,
+        ));
     }
 
     pub fn load_next(
@@ -506,7 +522,7 @@ impl CommunityAddonsController {
         tokio::spawn(fetch_and_project(
             ui.clone(),
             filters,
-            true,
+            PageUpdateMode::Append,
             expected_revision,
         ));
     }
@@ -558,7 +574,7 @@ impl CommunityAddonsController {
                         )
                     };
                     let filters = filters_from_inputs(&media_type, &sort, &category, &query, true);
-                    fetch_and_project(ui, filters, false, revision).await;
+                    fetch_and_project(ui, filters, PageUpdateMode::Replace, revision).await;
                 }
                 Err(error) => {
                     ui.emit(UiEvent::ErrorMessage(error.to_string()));
@@ -574,6 +590,10 @@ impl CommunityAddonsController {
     }
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the final argument is the community directory's binary NSFW filter"
+)]
 pub fn filters_from_inputs(
     media_type: &str,
     sort: &str,
@@ -630,14 +650,21 @@ async fn active_profile_role() -> crate::profiles::ProfileRole {
     profiles
         .into_iter()
         .find(|profile| profile.id == active_id)
-        .map(|profile| profile.role)
-        .unwrap_or(crate::profiles::ProfileRole::Standard)
+        .map_or(crate::profiles::ProfileRole::Standard, |profile| {
+            profile.role
+        })
+}
+
+#[derive(Clone, Copy)]
+enum PageUpdateMode {
+    Replace,
+    Append,
 }
 
 async fn fetch_and_project(
     ui: UiHandle,
     mut filters: CommunityAddonFilters,
-    append: bool,
+    update_mode: PageUpdateMode,
     expected_revision: u64,
 ) {
     let role = active_profile_role().await;
@@ -660,7 +687,7 @@ async fn fetch_and_project(
             ui.emit(UiEvent::CommunityAddonsLoaded {
                 items,
                 has_next_page: page.has_next_page,
-                append,
+                append: matches!(update_mode, PageUpdateMode::Append),
                 revision: expected_revision,
             });
         }
@@ -737,7 +764,13 @@ pub fn project_community_addon(addon: CommunityAddon) -> AddonItemView {
 mod tests {
     use super::*;
 
-    fn addon(adult: bool) -> CommunityAddon {
+    #[derive(Clone, Copy)]
+    enum AddonAudience {
+        General,
+        Adult,
+    }
+
+    fn addon(audience: AddonAudience) -> CommunityAddon {
         CommunityAddon {
             name: "Addon".to_owned(),
             description: "Description".to_owned(),
@@ -749,7 +782,7 @@ mod tests {
             categories: vec!["movies".to_owned()],
             stars: 42,
             recent_stars: Some(3),
-            adult,
+            adult: matches!(audience, AddonAudience::Adult),
             p2p: false,
             configurable: true,
             configuration_required: false,
@@ -777,7 +810,7 @@ mod tests {
 
     #[test]
     fn adult_addons_are_hidden_outside_owner_profiles() {
-        let addon = addon(true);
+        let addon = addon(AddonAudience::Adult);
         assert!(!visible_for_profile(
             &addon,
             crate::profiles::ProfileRole::Kids
@@ -801,7 +834,7 @@ mod tests {
     #[test]
     fn community_page_weight_includes_owned_strings_and_collections() {
         let page = CommunityAddonPage {
-            addons: vec![addon(false)],
+            addons: vec![addon(AddonAudience::General)],
             has_next_page: false,
         };
 
@@ -834,21 +867,24 @@ mod tests {
             .collect::<std::collections::HashMap<_, _>>();
 
         assert_eq!(url.path(), "/api/v0/addons");
-        assert_eq!(pairs.get("page").map(|value| value.as_ref()), Some("2"));
         assert_eq!(
-            pairs.get("sort_by").map(|value| value.as_ref()),
+            pairs.get("page").map(std::convert::AsRef::as_ref),
+            Some("2")
+        );
+        assert_eq!(
+            pairs.get("sort_by").map(std::convert::AsRef::as_ref),
             Some("stars")
         );
         assert_eq!(
-            pairs.get("category").map(|value| value.as_ref()),
+            pairs.get("category").map(std::convert::AsRef::as_ref),
             Some("tv+shows")
         );
         assert_eq!(
-            pairs.get("search").map(|value| value.as_ref()),
+            pairs.get("search").map(std::convert::AsRef::as_ref),
             Some("torrent")
         );
         assert_eq!(
-            pairs.get("nsfw").map(|value| value.as_ref()),
+            pairs.get("nsfw").map(std::convert::AsRef::as_ref),
             Some("exclude")
         );
     }

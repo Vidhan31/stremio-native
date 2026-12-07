@@ -74,24 +74,30 @@ pub struct PlaybackSelections {
     debrid_availability: RwLock<HashMap<String, stream_ranking::DebridAvailability>>,
 }
 
+impl_opaque_debug!(PlaybackSelections);
+
 impl PlaybackSelections {
     pub fn clear(&self) {
         self.entries
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         *self
             .trailer_id
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.debrid_availability
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.source_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Atomically replaces visible stream selections and returns their UI views.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "rebuild atomically reconciles ranked stream candidates and returns their matching frontend projection"
+    )]
     pub fn rebuild(
         &self,
         details: &MetaDetails,
@@ -115,7 +121,7 @@ impl PlaybackSelections {
             let mut current = self
                 .source_key
                 .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if *current == source_key {
                 false
             } else {
@@ -127,7 +133,7 @@ impl PlaybackSelections {
             self.source_generation.fetch_add(1, Ordering::AcqRel);
             self.debrid_availability
                 .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
         }
 
@@ -230,26 +236,30 @@ impl PlaybackSelections {
                         .other
                         .get("progress")
                         .and_then(serde_json::Value::as_f64)
-                        .map(|progress| (progress / 100.0).clamp(0.0, 1.0) as f32)
+                        .map(|progress| {
+                            crate::models::progress_to_f32((progress / 100.0).clamp(0.0, 1.0))
+                        })
                         .unwrap_or_default(),
                     provider: provider_names
                         .get(resource.request.base.as_str())
-                        .map(|name| (*name).to_owned())
-                        .unwrap_or_else(|| {
-                            resource
-                                .request
-                                .base
-                                .host_str()
-                                .unwrap_or("Addon")
-                                .to_owned()
-                        }),
+                        .map_or_else(
+                            || {
+                                resource
+                                    .request
+                                    .base
+                                    .host_str()
+                                    .unwrap_or("Addon")
+                                    .to_owned()
+                            },
+                            |name| (*name).to_owned(),
+                        ),
                     score: 0,
                     score_reasons: Vec::new(),
                     filtered: false,
                 });
                 rank_inputs.push(stream_ranking::RankInput {
                     id,
-                    name: name.clone(),
+                    name,
                     description: formatted_description,
                     addon: resource.request.base.to_string(),
                     original_index: rank_inputs.len(),
@@ -258,7 +268,7 @@ impl PlaybackSelections {
                     debrid: self
                         .debrid_availability
                         .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&stream_selection_id(resource_index, stream_index))
                         .copied(),
                 });
@@ -296,12 +306,7 @@ impl PlaybackSelections {
                 view.filtered = *filtered;
             }
         }
-        views.sort_by_key(|view| {
-            ranking
-                .get(&view.id)
-                .map(|rank| rank.0)
-                .unwrap_or(usize::MAX)
-        });
+        views.sort_by_key(|view| ranking.get(&view.id).map_or(usize::MAX, |rank| rank.0));
 
         match self.entries.write() {
             Ok(mut entries) => *entries = next_entries,
@@ -336,6 +341,10 @@ impl PlaybackSelections {
         }
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "show is the direct value of the stream-filter visibility setting"
+    )]
     pub fn set_show_filtered(&self, show: bool) {
         self.show_filtered.store(show, Ordering::Release);
     }
@@ -344,11 +353,11 @@ impl PlaybackSelections {
         let availability = self
             .debrid_availability
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entries = self
             .entries
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let candidates = entries
             .iter()
             .filter(|(id, _)| !availability.contains_key(*id))
@@ -372,7 +381,7 @@ impl PlaybackSelections {
         }
         self.debrid_availability
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(availability);
         true
     }

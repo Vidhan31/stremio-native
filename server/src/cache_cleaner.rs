@@ -83,13 +83,13 @@ pub(crate) fn start(state: Arc<AppState>) -> JoinHandle<()> {
                 }
 
                 // 2. File System Event
-                Some(_) = rx.recv() => {
+                Some(()) = rx.recv() => {
                     // Reset debounce timer
                     active_cleaning_timer = Box::pin(tokio::time::sleep(debounce_duration));
                 }
 
                 // 3. Debounce Timer Fired
-                _ = &mut active_cleaning_timer => {
+                () = &mut active_cleaning_timer => {
                     debug!("Debounced cache clean trigger");
                     if let Err(e) = clean_cache(&state).await {
                         error!("Cache cleaner error: {}", e);
@@ -102,10 +102,24 @@ pub(crate) fn start(state: Arc<AppState>) -> JoinHandle<()> {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Cache cleanup coordinates active-torrent filtering, directory traversal, and LRU eviction"
+)]
 async fn clean_cache(state: &Arc<AppState>) -> anyhow::Result<()> {
     state.prune_expired_archive_sessions();
     let settings = state.settings.read().await;
-    let limit = settings.cache_size as u64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::as_conversions,
+        reason = "Validated finite non-negative cache size in bytes"
+    )]
+    let limit = if settings.cache_size.is_finite() && settings.cache_size >= 0.0 {
+        settings.cache_size as u64
+    } else {
+        0
+    };
     drop(settings); // Release lock
 
     let mut download_dirs = vec![
@@ -135,20 +149,20 @@ async fn clean_cache(state: &Arc<AppState>) -> anyhow::Result<()> {
         ),
     ] {
         for (_, stats) in engines {
-            if !stats.files.is_empty() {
+            if stats.files.is_empty() {
+                let path = root.join(&stats.name);
+                protected_paths.insert(path);
+            } else {
                 for file in stats.files {
                     let path = root.join(&file.path);
                     protected_paths.insert(path);
                 }
-            } else {
-                let path = root.join(&stats.name);
-                protected_paths.insert(path);
             }
         }
     }
 
     // 2. Scan and Evict immediately based on age (30 days)
-    let thirty_days = Duration::from_secs(720 * 3600);
+    let thirty_days = Duration::from_hours(720);
     let now = std::time::SystemTime::now();
 
     let mut files = Vec::new();

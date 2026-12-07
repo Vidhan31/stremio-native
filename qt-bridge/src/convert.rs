@@ -350,6 +350,10 @@ fn empty_addon_item_data() -> ffi::AddonItemData {
     }
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Matches UiEvent::AddonsSync fields"
+)]
 pub(crate) fn to_addons_sync(has_next_page: bool, items: &[AddonItemView]) -> ffi::AddonsSyncData {
     ffi::AddonsSyncData {
         has_next_page,
@@ -906,6 +910,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end projection test across details, streams, and search"
+    )]
     fn maps_details_streams_and_search_projections() {
         let details = to_details_sync(&DetailsSyncView {
             media_id: "tt01".to_owned(),

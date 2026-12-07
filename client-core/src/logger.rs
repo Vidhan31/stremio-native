@@ -17,6 +17,8 @@ pub struct LoggerGuards {
     _chrome_guard: Option<tracing_chrome::FlushGuard>,
 }
 
+impl_opaque_debug!(LoggerGuards);
+
 pub fn init_logger(profile: &ProfileConfig, paths: &AppPaths) -> anyhow::Result<LoggerGuards> {
     let log_path = paths.logs().join("stremio.log");
     // A fixed, truncated file makes each report correspond to exactly one run.

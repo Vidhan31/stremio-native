@@ -35,10 +35,18 @@ use crate::{
 };
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
-static PENDING_ADDON_ORDER: OnceLock<Mutex<Option<(String, Vec<String>)>>> = OnceLock::new();
+type PendingAddonOrder = Mutex<Option<(String, Vec<String>)>>;
+
+static PENDING_ADDON_ORDER: OnceLock<PendingAddonOrder> = OnceLock::new();
 static ADDON_REORDER_WRITER: OnceLock<tokio::sync::mpsc::UnboundedSender<AddonReorderPersistTask>> =
     OnceLock::new();
 const ADDON_ORDER_STORAGE_KEY: &str = "stremio-native-addon-order";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddonInstallation {
+    Installed,
+    Available,
+}
 
 pub fn clear_pending_order() {
     if let Some(pending) = PENDING_ADDON_ORDER.get() {
@@ -183,7 +191,7 @@ fn ordered_installed(addons: &[Descriptor]) -> Vec<Descriptor> {
     let pending = PENDING_ADDON_ORDER
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((profile_id, order)) = pending.as_ref()
         && profile_id == &active_profile
     {
@@ -192,8 +200,12 @@ fn ordered_installed(addons: &[Descriptor]) -> Vec<Descriptor> {
     ordered
 }
 
-fn hash_addon(fingerprint: &mut Fingerprint, descriptor: &Descriptor, installed: bool) {
-    fingerprint.bool(installed);
+fn hash_addon(
+    fingerprint: &mut Fingerprint,
+    descriptor: &Descriptor,
+    installation: AddonInstallation,
+) {
+    fingerprint.bool(matches!(installation, AddonInstallation::Installed));
     fingerprint.str(&descriptor.manifest.id);
     fingerprint.str(&descriptor.manifest.name);
     fingerprint.u64(descriptor.manifest.version.major);
@@ -252,7 +264,7 @@ fn title_case_type(value: &str) -> String {
 }
 
 #[must_use]
-pub fn project_addon(descriptor: &Descriptor, installed: bool) -> AddonItemView {
+pub fn project_addon(descriptor: &Descriptor, installation: AddonInstallation) -> AddonItemView {
     let supports = |kind: &str| {
         descriptor
             .manifest
@@ -272,7 +284,7 @@ pub fn project_addon(descriptor: &Descriptor, installed: bool) -> AddonItemView 
             .map(Url::to_string)
             .unwrap_or_default(),
         logo: crate::image_cache::get_poster_image(descriptor.manifest.logo.as_ref()),
-        is_installed: installed,
+        is_installed: matches!(installation, AddonInstallation::Installed),
         transport_url: descriptor.transport_url.to_string(),
         configuration_url: descriptor
             .transport_url
@@ -310,6 +322,8 @@ pub struct AddonsController {
     switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+impl_opaque_debug!(AddonsController);
+
 impl AddonsController {
     #[must_use]
     pub fn new(
@@ -346,7 +360,7 @@ impl AddonsController {
             *PENDING_ADDON_ORDER
                 .get_or_init(|| Mutex::new(None))
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((profile_id, order));
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((profile_id, order));
 
             let Some((remote_addons, installed)) = runtime.model().ok().map(|model| {
                 (
@@ -412,7 +426,7 @@ impl AddonsController {
                             let descriptor = Descriptor {
                                 manifest,
                                 transport_url: url,
-                                flags: Default::default(),
+                                flags: stremio_core::types::addon::DescriptorFlags::default(),
                             };
                             rt.dispatch(RuntimeAction {
                                 field: None,
@@ -423,8 +437,7 @@ impl AddonsController {
                             tracing::error!("Failed to fetch manifest: {:?}", e);
                             ui.emit(UiEvent::Loading(false));
                             ui.emit(UiEvent::ErrorMessage(format!(
-                                "Failed to fetch manifest: {:?}",
-                                e
+                                "Failed to fetch manifest: {e:?}"
                             )));
                         }
                     }
@@ -482,7 +495,7 @@ impl AddonsController {
             let mut pending = PENDING_ADDON_ORDER
                 .get_or_init(|| Mutex::new(None))
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((pending_profile, order)) = pending.as_ref()
                 && pending_profile == &profile_id
             {
@@ -642,9 +655,13 @@ pub fn build_details_sync(details: &AddonDetails) -> AddonDetailsSyncView {
     }
 
     let (addon, configurable, configuration_required) = if let Some(descriptor) = descriptor {
-        let installed = details.local_addon.is_some();
+        let installation = if details.local_addon.is_some() {
+            AddonInstallation::Installed
+        } else {
+            AddonInstallation::Available
+        };
         (
-            Some(project_addon(descriptor, installed)),
+            Some(project_addon(descriptor, installation)),
             descriptor.manifest.behavior_hints.configurable,
             descriptor.manifest.behavior_hints.configuration_required,
         )
@@ -690,14 +707,14 @@ pub fn build_sync(
     fingerprint.bool(has_next_page);
     fingerprint.str(&query);
     for addon in &installed {
-        hash_addon(&mut fingerprint, addon, true);
+        hash_addon(&mut fingerprint, addon, AddonInstallation::Installed);
     }
     for page in &remote_addons.catalog {
         match &page.content {
             Some(Loadable::Ready(items)) => {
                 fingerprint.u64(1);
                 for addon in items {
-                    hash_addon(&mut fingerprint, addon, false);
+                    hash_addon(&mut fingerprint, addon, AddonInstallation::Available);
                 }
             }
             _ => fingerprint.u64(0),
@@ -736,7 +753,7 @@ pub fn build_sync(
 
     for addon in &installed {
         if matches_query(addon) {
-            items_out.push(project_addon(addon, true));
+            items_out.push(project_addon(addon, AddonInstallation::Installed));
         }
     }
 
@@ -744,7 +761,7 @@ pub fn build_sync(
         if let Some(Loadable::Ready(items)) = &page.content {
             for addon in items {
                 if matches_query(addon) && !installed_urls.contains(addon.transport_url.as_str()) {
-                    items_out.push(project_addon(addon, false));
+                    items_out.push(project_addon(addon, AddonInstallation::Available));
                 }
             }
         }

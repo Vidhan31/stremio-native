@@ -96,7 +96,7 @@ impl AsyncRead for AsyncRawFileSlice {
             return Poll::Ready(Ok(()));
         }
 
-        let remaining = (self.size - self.pos) as usize;
+        let remaining = usize::try_from(self.size - self.pos).unwrap_or(usize::MAX);
         let want = buf.remaining().min(remaining);
 
         if want == 0 {
@@ -105,7 +105,7 @@ impl AsyncRead for AsyncRawFileSlice {
 
         // We need to limit the read.
         // ReadBuf doesn't support `take` easily in poll without wrapper.
-        // We can assume file won't read past EOF if we seeked correctly?
+        // We can assume file won't read past EOF if we sought correctly?
         // But the underlying file is larger than our slice.
         // So we MUST limit.
 
@@ -117,7 +117,7 @@ impl AsyncRead for AsyncRawFileSlice {
         match poll {
             Poll::Ready(Ok(())) => {
                 let n = sub_buf.filled().len() - start_filled;
-                self.pos += n as u64;
+                self.pos += u64::try_from(n).unwrap_or(u64::MAX);
                 Poll::Ready(Ok(()))
             }
             other => other,
@@ -129,24 +129,12 @@ impl AsyncSeek for AsyncRawFileSlice {
     fn start_seek(mut self: Pin<&mut Self>, position: std::io::SeekFrom) -> std::io::Result<()> {
         let new_pos = match position {
             std::io::SeekFrom::Start(p) => p,
-            std::io::SeekFrom::End(p) => {
-                if p < 0 {
-                    self.size.saturating_sub(p.unsigned_abs())
-                } else {
-                    self.size + p as u64
-                }
-            }
-            std::io::SeekFrom::Current(p) => {
-                let current = self.pos as i64;
-                let new_p = current + p;
-                if new_p < 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "Negative seek",
-                    ));
-                }
-                new_p as u64
-            }
+            std::io::SeekFrom::End(p) => self.size.checked_add_signed(p).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Negative seek")
+            })?,
+            std::io::SeekFrom::Current(p) => self.pos.checked_add_signed(p).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Negative seek")
+            })?,
         };
 
         // Check bounds (optional, but good)

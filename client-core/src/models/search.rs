@@ -43,6 +43,8 @@ pub struct SearchController {
     pending_local_search: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
+impl_opaque_debug!(SearchController);
+
 impl SearchController {
     #[must_use]
     pub fn new(
@@ -70,7 +72,7 @@ impl SearchController {
         let mut pending = self
             .pending_local_search
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(task) = pending.take() {
             task.abort();
         }
@@ -92,7 +94,7 @@ impl SearchController {
         if let Some(task) = self
             .pending_local_search
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
             task.abort();

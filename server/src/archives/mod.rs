@@ -13,7 +13,6 @@ pub(crate) mod zip;
 
 /// Represents a file inside an archive
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct ArchiveEntry {
     pub path: String, // Internal path in archive
     pub size: u64,
@@ -21,7 +20,6 @@ pub(crate) struct ArchiveEntry {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct ArchiveSession {
     pub path: std::path::PathBuf,
     pub selected_file: Option<String>,
@@ -72,8 +70,8 @@ pub(crate) fn is_archive(path: &Path) -> bool {
 }
 
 /// Helper to identify if a path is a split archive part (e.g. .part01.rar)
-/// Returns (base_name, part_number) if it is.
-#[allow(dead_code)]
+/// Returns (`base_name`, `part_number`) if it is.
+#[expect(dead_code, reason = "Stub for upcoming split-archive detection")]
 pub(crate) fn is_split_archive_part(path: &Path) -> Option<(String, u32)> {
     if let Some(_file_name) = path.file_stem().and_then(|s| s.to_str()) {
         // Regex-like check for .partXXX or .rXX
@@ -83,7 +81,7 @@ pub(crate) fn is_split_archive_part(path: &Path) -> Option<(String, u32)> {
     None
 }
 
-/// Trait combining AsyncRead, AsyncSeek, Send, Sync, and Unpin for trait objects
+/// Trait combining `AsyncRead`, `AsyncSeek`, Send, Sync, and Unpin for trait objects
 pub(crate) trait AsyncSeekableReader: AsyncRead + AsyncSeek + Unpin + Send {}
 impl<T: AsyncRead + AsyncSeek + Unpin + Send> AsyncSeekableReader for T {}
 
@@ -102,22 +100,33 @@ pub(crate) async fn get_archive_reader(path: &Path) -> Result<Box<dyn ArchiveRea
 }
 
 /// Create an archive reader with custom cache configuration
+#[expect(
+    clippy::unused_async,
+    reason = "Async signature kept for factory symmetry with async archive readers"
+)]
 pub(crate) async fn get_archive_reader_with_config(
     path: &Path,
     cache_config: CacheConfig,
 ) -> Result<Box<dyn ArchiveReader>> {
-    let path_str = path.to_string_lossy().to_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let is_tar_gz = ext.as_deref() == Some("gz")
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| {
+                Path::new(stem)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("tar"))
+            });
 
-    // For local files, we open them here to pass into the new async handlers if possible,
-    // OR the handlers themselves open the file (backward compat logic).
-    // But since we are rewriting handlers to be async, let's try to unify.
-    // However, some handlers (like unrar wrapper) might still want a path.
-    // For now, we'll keep the path-based factory but implementation might change.
-
-    if path_str.ends_with(".zip") {
+    if ext.as_deref() == Some("zip") {
         tracing::info!("Archive detected: ZIP at {:?}", path);
         Ok(Box::new(zip::ZipHandler::new(path.to_path_buf())))
-    } else if path_str.ends_with(".rar") {
+    } else if ext.as_deref() == Some("rar") {
         tracing::info!(
             "Archive detected: RAR at {:?}, cache_dir={:?}",
             path,
@@ -127,7 +136,7 @@ pub(crate) async fn get_archive_reader_with_config(
             path.to_path_buf(),
             cache_config,
         )))
-    } else if path_str.ends_with(".7z") {
+    } else if ext.as_deref() == Some("7z") {
         tracing::info!(
             "Archive detected: 7z at {:?}, cache_dir={:?}",
             path,
@@ -137,10 +146,10 @@ pub(crate) async fn get_archive_reader_with_config(
             path.to_path_buf(),
             cache_config,
         )))
-    } else if path_str.ends_with(".tar") {
+    } else if ext.as_deref() == Some("tar") {
         tracing::info!("Archive detected: TAR at {:?}", path);
         Ok(Box::new(tar::TarHandler::new(path.to_path_buf()))) // TODO: Async Tar
-    } else if path_str.ends_with(".tar.gz") || path_str.ends_with(".tgz") {
+    } else if is_tar_gz || ext.as_deref() == Some("tgz") {
         tracing::info!("Archive detected: TGZ at {:?}", path);
         Ok(Box::new(tgz::TgzHandler::new(path.to_path_buf()))) // TODO: Async Tgz
     } else {
@@ -163,8 +172,7 @@ pub(crate) fn get_archive_reader_from_stream(
         Ok(Box::new(sevenz::SevenZHandler::new_with_reader(reader)))
     } else {
         Err(anyhow::anyhow!(
-            "Unsupported archive type for streaming: .{}",
-            ext
+            "Unsupported archive type for streaming: .{ext}"
         ))
     }
 }

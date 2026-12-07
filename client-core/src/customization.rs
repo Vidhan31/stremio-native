@@ -272,8 +272,7 @@ pub fn import_asset(
     let destination = managed_theme_dir.join(filename);
     if destination
         .canonicalize()
-        .ok()
-        .is_some_and(|path| !path.starts_with(managed_theme_dir))
+        .is_ok_and(|path| !path.starts_with(managed_theme_dir))
     {
         return Err(CustomizationError::UnsafePath);
     }

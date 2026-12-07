@@ -1,4 +1,4 @@
-use std::{io::Cursor, sync::Mutex};
+use std::{fmt::Write as _, io::Cursor, sync::Mutex};
 
 use rodio::{Decoder, MixerDeviceSink, Player, Source};
 
@@ -67,12 +67,11 @@ pub fn stop_music() {
 
 pub fn fetch_github_changelog(ui: UiHandle) {
     tokio::spawn(async move {
-        let client = match reqwest::Client::builder()
+        let Ok(client) = reqwest::Client::builder()
             .user_agent("stremio-native")
             .build()
-        {
-            Ok(c) => c,
-            Err(_) => return,
+        else {
+            return;
         };
 
         let mut raw_changelog = String::new();
@@ -91,7 +90,8 @@ pub fn fetch_github_changelog(ui: UiHandle) {
                 let name = rel["name"].as_str().unwrap_or(tag);
                 let body = rel["body"].as_str().unwrap_or("");
                 if !name.is_empty() {
-                    raw_changelog.push_str(&format!("# {name}\n\n"));
+                    writeln!(&mut raw_changelog, "# {name}\n")
+                        .expect("writing to a String cannot fail");
                 }
                 raw_changelog.push_str(body);
                 raw_changelog.push_str("\n\n");
@@ -109,16 +109,19 @@ pub fn fetch_github_changelog(ui: UiHandle) {
                 && res.status().is_success()
                 && let Ok(commits) = res.json::<Vec<serde_json::Value>>().await
             {
-                raw_changelog.push_str(&format!(
+                write!(
+                    &mut raw_changelog,
                     "### v{} - Recent GitHub Change History\n\n",
                     env!("CARGO_PKG_VERSION")
-                ));
+                )
+                .expect("writing to a String cannot fail");
                 for item in commits {
                     let sha = item["sha"].as_str().unwrap_or("").get(..7).unwrap_or("");
                     let msg = item["commit"]["message"].as_str().unwrap_or("");
                     let first_line = msg.lines().next().unwrap_or("").trim();
                     if !first_line.is_empty() {
-                        raw_changelog.push_str(&format!("* [`{sha}`] {first_line}\n"));
+                        writeln!(&mut raw_changelog, "* [`{sha}`] {first_line}")
+                            .expect("writing to a String cannot fail");
                     }
                 }
             }

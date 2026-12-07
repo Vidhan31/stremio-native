@@ -30,6 +30,18 @@ use crate::{
     ui::{DetailsSyncView, EpisodeItemView, UiEvent, UiHandle},
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LibraryMembership {
+    InLibrary,
+    NotInLibrary,
+}
+
+impl LibraryMembership {
+    pub(crate) const fn is_member(self) -> bool {
+        matches!(self, Self::InLibrary)
+    }
+}
+
 static ACTIVE_SEASON: OnceLock<Mutex<i32>> = OnceLock::new();
 static FILTER_REVISION: AtomicU64 = AtomicU64::new(0);
 
@@ -107,6 +119,8 @@ pub struct DetailsController {
     navigation: NavigationController,
     ui: UiHandle,
 }
+
+impl_opaque_debug!(DetailsController);
 
 impl DetailsController {
     /// Creates a details controller bound to the core runtime, navigation, and UI sink.
@@ -235,6 +249,10 @@ impl DetailsController {
     }
 
     /// Updates new-episode notification preferences for the active library item.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "enabled is the direct value of the notification preference checkbox"
+    )]
     pub fn notifications_changed(&self, enabled: bool) {
         let item_id = self.runtime.model().ok().and_then(|model| {
             model
@@ -330,8 +348,9 @@ impl DetailsController {
                     .and_then(|meta| {
                         meta.videos.iter().find_map(|video| {
                             video.series_info.as_ref().and_then(|info| {
-                                (info.season as i32 == season && info.episode as i32 == episode)
-                                    .then(|| video.id.clone())
+                                (i32::try_from(info.season).ok() == Some(season)
+                                    && i32::try_from(info.episode).ok() == Some(episode))
+                                .then(|| video.id.clone())
                             })
                         })
                     })
@@ -344,9 +363,11 @@ impl DetailsController {
 
     /// Updates the episode filter query and reprojects the filtered episode list.
     pub fn episode_search_changed(&self, query: &str) {
-        *get_search_query()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = query.to_owned();
+        query.clone_into(
+            &mut *get_search_query()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         bump_filter_revision();
         self.sync_from_runtime();
     }
@@ -412,7 +433,7 @@ impl DetailsController {
                     video
                         .series_info
                         .as_ref()
-                        .is_some_and(|info| info.season as i32 == season)
+                        .is_some_and(|info| i32::try_from(info.season).ok() == Some(season))
                 };
                 let has_videos = meta.videos.iter().any(|video| is_target_season(&video));
                 has_videos.then(|| {
@@ -426,11 +447,11 @@ impl DetailsController {
             });
             drop(model);
 
-            if let Some(all_watched) = all_watched {
+            if let (Some(all_watched), Ok(season)) = (all_watched, u32::try_from(season)) {
                 rt.dispatch(RuntimeAction {
                     field: None,
                     action: Action::MetaDetails(ActionMetaDetails::MarkSeasonAsWatched(
-                        season as u32,
+                        season,
                         !all_watched,
                     )),
                 });
@@ -465,12 +486,12 @@ impl DetailsController {
     }
 
     /// Reprojects the active `MetaDetails` slice into a [`DetailsSyncView`].
-    pub fn sync(&self, meta_details: &MetaDetails, is_in_library: bool) {
+    pub fn sync(&self, meta_details: &MetaDetails, membership: LibraryMembership) {
         let filter_revision = current_filter_revision();
         let route_revision = self.navigation.snapshot().revision;
         sync(
             meta_details,
-            is_in_library,
+            membership,
             &self.navigation,
             &self.ui,
             filter_revision,
@@ -482,19 +503,22 @@ impl DetailsController {
         let Ok(model) = self.runtime.model() else {
             return;
         };
-        let is_in_library = model
+        let membership = model
             .meta_details
             .selected
             .as_ref()
-            .is_some_and(|selected| {
+            .filter(|selected| {
                 model
                     .ctx
                     .library
                     .items
                     .get(&selected.meta_path.id)
                     .is_some_and(|item| !item.removed)
+            })
+            .map_or(LibraryMembership::NotInLibrary, |_| {
+                LibraryMembership::InLibrary
             });
-        self.sync(&model.meta_details, is_in_library);
+        self.sync(&model.meta_details, membership);
     }
 }
 
@@ -521,19 +545,22 @@ pub fn open_details_route(
     }
 
     let filter_revision = current_filter_revision();
-    let ready = rt.model().ok().is_some_and(|model| {
+    let ready = rt.model().is_ok_and(|model| {
         if !selected_details_are_ready(&model, id) {
             return false;
         }
-        let is_in_library = model
+        let membership = model
             .ctx
             .library
             .items
             .get(id)
-            .is_some_and(|item| !item.removed);
+            .filter(|item| !item.removed)
+            .map_or(LibraryMembership::NotInLibrary, |_| {
+                LibraryMembership::InLibrary
+            });
         sync(
             &model.meta_details,
-            is_in_library,
+            membership,
             navigation,
             ui,
             filter_revision,
@@ -642,7 +669,12 @@ pub(crate) fn ordered_series_seasons(meta: &MetaItem) -> Vec<i32> {
     let mut seasons = meta
         .videos
         .iter()
-        .filter_map(|video| video.series_info.as_ref().map(|info| info.season as i32))
+        .filter_map(|video| {
+            video
+                .series_info
+                .as_ref()
+                .and_then(|info| i32::try_from(info.season).ok())
+        })
         .collect::<Vec<_>>();
     seasons.sort_unstable_by_key(|season| if *season == 0 { i32::MAX } else { *season });
     seasons.dedup();
@@ -680,7 +712,7 @@ pub(crate) fn series_videos(meta: &MetaItem, season: i32) -> Vec<&Video> {
             video
                 .series_info
                 .as_ref()
-                .is_some_and(|info| info.season as i32 == season)
+                .is_some_and(|info| i32::try_from(info.season).ok() == Some(season))
         })
         .collect::<Vec<_>>();
     videos.sort_unstable_by(|left, right| {
@@ -719,13 +751,17 @@ fn projected_links(meta: &MetaItem, categories: &[&str]) -> Vec<String> {
 /// results are deliberately excluded: they update the stream selector, but do
 /// not require cloning and rebuilding all metadata, chips, seasons, and
 /// episodes for every individual addon response.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fingerprint intentionally covers every detail field that affects the single UI projection"
+)]
 pub(crate) fn projection_fingerprint(
     meta_details: &MetaDetails,
-    is_in_library: bool,
+    membership: LibraryMembership,
     presentation: DetailsPresentation,
 ) -> SyncFingerprint {
     let mut fingerprint = Fingerprint::new();
-    fingerprint.bool(is_in_library);
+    fingerprint.bool(membership.is_member());
     fingerprint.u64(match presentation {
         DetailsPresentation::Preview => 0,
         DetailsPresentation::Full => 1,
@@ -744,7 +780,7 @@ pub(crate) fn projection_fingerprint(
         meta_details
             .library_item
             .as_ref()
-            .is_some_and(|item| item.watched()),
+            .is_some_and(stremio_core::types::library::LibraryItem::watched),
     );
     fingerprint.bool(
         meta_details
@@ -787,7 +823,7 @@ pub(crate) fn projection_fingerprint(
                 fingerprint.bool(!meta.preview.trailer_streams.is_empty());
                 if let Some(released) = meta.preview.released {
                     fingerprint.bool(true);
-                    fingerprint.u64(released.timestamp_millis() as u64);
+                    fingerprint.i64(released.timestamp_millis());
                 } else {
                     fingerprint.bool(false);
                 }
@@ -802,7 +838,7 @@ pub(crate) fn projection_fingerprint(
                     fingerprint.optional_str(video.thumbnail.as_deref());
                     if let Some(released) = video.released {
                         fingerprint.bool(true);
-                        fingerprint.u64(released.timestamp_millis() as u64);
+                        fingerprint.i64(released.timestamp_millis());
                     } else {
                         fingerprint.bool(false);
                     }
@@ -824,11 +860,11 @@ pub(crate) fn projection_fingerprint(
         }
     }
 
-    fingerprint.u64(
+    fingerprint.i64(i64::from(
         *get_active_season()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) as u64,
-    );
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    ));
     fingerprint.usize(
         *get_active_episode_idx()
             .lock()
@@ -845,7 +881,7 @@ pub(crate) fn projection_fingerprint(
 #[tracing::instrument(skip_all)]
 pub fn sync(
     meta_details: &MetaDetails,
-    is_in_library: bool,
+    membership: LibraryMembership,
     navigation: &NavigationController,
     ui: &UiHandle,
     filter_revision: u64,
@@ -853,7 +889,7 @@ pub fn sync(
 ) {
     if let Some(view) = build_sync(
         meta_details,
-        is_in_library,
+        membership,
         navigation,
         ui,
         filter_revision,
@@ -894,9 +930,13 @@ pub fn sync(
 
 /// Builds a [`DetailsSyncView`] snapshot and triggers enrichment/rating side
 /// effects when navigating into a new full details item.
+#[expect(
+    clippy::too_many_lines,
+    reason = "this builds one complete details snapshot and coordinates its route-scoped enrichment side effects"
+)]
 pub fn build_sync(
     meta_details: &MetaDetails,
-    is_in_library: bool,
+    membership: LibraryMembership,
     navigation: &NavigationController,
     ui: &UiHandle,
     filter_revision: u64,
@@ -915,7 +955,7 @@ pub fn build_sync(
         return None;
     };
 
-    let _span = tracing::info_span!("extract_meta_resource").entered();
+    let span = tracing::info_span!("extract_meta_resource").entered();
     let meta_item = find_ready_meta_item(&meta_details.meta_items, selected_id)?;
     let title = meta_item.preview.name.clone();
     let description = meta_item.preview.description.clone().unwrap_or_default();
@@ -940,7 +980,7 @@ pub fn build_sync(
         .find(|link| category_matches(&link.category, &["imdb"]))
         .map(|link| link.name.clone())
         .unwrap_or_default();
-    drop(_span);
+    drop(span);
 
     let poster_url = meta_item
         .preview
@@ -975,7 +1015,7 @@ pub fn build_sync(
     let is_watched = meta_details
         .library_item
         .as_ref()
-        .is_some_and(|item| item.watched());
+        .is_some_and(stremio_core::types::library::LibraryItem::watched);
     let notifications_enabled = meta_details
         .library_item
         .as_ref()
@@ -1002,7 +1042,7 @@ pub fn build_sync(
             genres,
             cast,
             directors,
-            is_in_library,
+            is_in_library: membership.is_member(),
             is_watched,
             notifications_enabled,
             is_series: false,
@@ -1025,11 +1065,11 @@ pub fn build_sync(
             .get_or_init(|| Mutex::new(None))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last_id_guard.as_deref() != Some(selected_id) {
+        if last_id_guard.as_deref() == Some(selected_id) {
+            false
+        } else {
             *last_id_guard = Some(selected_id.to_owned());
             true
-        } else {
-            false
         }
     };
     let route_opened = {
@@ -1060,13 +1100,18 @@ pub fn build_sync(
                 .released
                 .map(|date| date.format("%Y").to_string())
         });
+        let rated_media_kind = match (is_series, is_anime) {
+            (false, false) => crate::ratings::RatedMediaKind::Movie,
+            (true, false) => crate::ratings::RatedMediaKind::Series,
+            (false, true) => crate::ratings::RatedMediaKind::AnimeMovie,
+            (true, true) => crate::ratings::RatedMediaKind::AnimeSeries,
+        };
         crate::ratings::fetch_and_project(
             ui.clone(),
             selected_id.to_owned(),
             meta_item.preview.name.clone(),
             release_year,
-            is_series,
-            is_anime,
+            rated_media_kind,
         );
     }
 
@@ -1078,7 +1123,7 @@ pub fn build_sync(
             .and_then(|item| item.state.video_id.as_deref())
             .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
             .and_then(|video| video.series_info.as_ref())
-            .map(|info| info.season as i32);
+            .and_then(|info| i32::try_from(info.season).ok());
         let preferred_season = is_series
             .then(|| preferred_series_season(&ordered_series_seasons(meta_item), resumed_season))
             .flatten()
@@ -1124,11 +1169,7 @@ pub fn build_sync(
         episode_names = videos_for_active_season
             .iter()
             .map(|video| {
-                let ep_num = video
-                    .series_info
-                    .as_ref()
-                    .map(|info| info.episode)
-                    .unwrap_or(0);
+                let ep_num = video.series_info.as_ref().map_or(0, |info| info.episode);
                 format!("Episode {ep_num}: {}", video.title)
             })
             .collect();
@@ -1140,7 +1181,7 @@ pub fn build_sync(
             if *ep >= videos_for_active_season.len() {
                 *ep = 0;
             }
-            *ep as i32
+            i32::try_from(*ep).unwrap_or(i32::MAX)
         };
 
         let search_query = get_search_query()
@@ -1150,11 +1191,7 @@ pub fn build_sync(
         let now = chrono::Utc::now();
 
         for video in &videos_for_active_season {
-            let ep_num = video
-                .series_info
-                .as_ref()
-                .map(|info| info.episode)
-                .unwrap_or(0);
+            let ep_num = video.series_info.as_ref().map_or(0, |info| info.episode);
             let released_str = video
                 .released
                 .map(|dt| dt.format("%b %d, %Y").to_string())
@@ -1179,7 +1216,7 @@ pub fn build_sync(
                 .library_item
                 .as_ref()
                 .filter(|item| item.state.video_id.as_deref() == Some(video.id.as_str()))
-                .map(|item| item.progress() as f32)
+                .map(|item| crate::models::progress_to_f32(item.progress()))
                 .unwrap_or_default();
 
             let thumb_url = video
@@ -1192,7 +1229,7 @@ pub fn build_sync(
             episode_fingerprint.str(&video.title);
             episode_fingerprint.str(&released_str);
             episode_fingerprint.optional_str(thumb_url.as_ref().map(url::Url::as_str));
-            episode_fingerprint.u64(active_season as u64);
+            episode_fingerprint.i64(i64::from(active_season));
             episode_fingerprint.u64(u64::from(ep_num));
             episode_fingerprint.bool(is_upcoming);
             episode_fingerprint.bool(is_ep_watched);
@@ -1210,7 +1247,7 @@ pub fn build_sync(
                     .to_owned(),
                 thumbnail: thumb_img,
                 season: active_season,
-                episode_num: ep_num as i32,
+                episode_num: i32::try_from(ep_num).unwrap_or(i32::MAX),
                 is_upcoming,
                 is_watched: is_ep_watched,
                 is_scheduled,
@@ -1248,7 +1285,7 @@ pub fn build_sync(
         genres,
         cast,
         directors,
-        is_in_library,
+        is_in_library: membership.is_member(),
         is_watched,
         notifications_enabled,
         is_series,
@@ -1334,10 +1371,10 @@ mod tests {
                 release_info: None,
                 runtime: None,
                 released: None,
-                poster_shape: Default::default(),
+                poster_shape: stremio_core::types::resource::PosterShape::default(),
                 links: vec![],
                 trailer_streams: vec![],
-                behavior_hints: Default::default(),
+                behavior_hints: stremio_core::types::resource::MetaItemBehaviorHints::default(),
             },
             videos: vec![],
         };
@@ -1384,17 +1421,19 @@ mod tests {
             media_id: "tmdb:999".to_owned(),
         });
 
-        let mut meta_details = MetaDetails::default();
-        meta_details.selected = Some(DetailsSelected {
-            meta_path: ResourcePath {
-                resource: "meta".to_owned(),
-                r#type: "series".to_owned(),
-                id: "tmdb:999".to_owned(),
-                extra: vec![],
-            },
-            stream_path: None,
-            guess_stream: true,
-        });
+        let mut meta_details = MetaDetails {
+            selected: Some(DetailsSelected {
+                meta_path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+                stream_path: None,
+                guess_stream: true,
+            }),
+            ..Default::default()
+        };
         meta_details.meta_items.push(ResourceLoadable {
             request: ResourceRequest {
                 base: Url::parse("https://addon.example/manifest.json").expect("valid url"),
@@ -1412,7 +1451,7 @@ mod tests {
 
         sync(
             &meta_details,
-            false,
+            LibraryMembership::NotInLibrary,
             &navigation,
             &ui,
             current_filter_revision(),

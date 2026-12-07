@@ -1411,6 +1411,10 @@ mod bridge_impl {
 
     static LOGGER_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Startup sequence wiring single-instance, logger, UI sink, and session"
+    )]
     pub(super) fn start_session(receiver: usize) -> Result<Box<SessionHandle>, String> {
         let runtime = build_tokio_runtime()?;
         let PrimaryInstance {
@@ -1444,17 +1448,23 @@ mod bridge_impl {
                 return Err(format!("failed to initialize paths: {error}"));
             }
         };
-        let logger_guards = if !LOGGER_INITIALIZED.swap(true, Ordering::AcqRel) {
+        let logger_guards = if LOGGER_INITIALIZED.swap(true, Ordering::AcqRel) {
+            None
+        } else {
             let profile = client_core::performance::ProfileConfig::from_args(std::env::args());
             match client_core::logger::init_logger(&profile, app_paths) {
                 Ok(guards) => Some(guards),
                 Err(error) => {
-                    eprintln!("failed to initialize logger: {error}");
+                    #[expect(
+                        clippy::print_stderr,
+                        reason = "Fallback when logger initialization itself fails"
+                    )]
+                    {
+                        eprintln!("failed to initialize logger: {error}");
+                    }
                     None
                 }
             }
-        } else {
-            None
         };
 
         let navigation = NavigationController::new(0);
@@ -1530,10 +1540,6 @@ mod bridge_impl {
         }))
     }
 
-    #[expect(
-        clippy::boxed_local,
-        reason = "cxx::bridge requires Box<T> by value to transfer opaque Rust ownership"
-    )]
     pub(super) fn shutdown_session(mut handle: Box<SessionHandle>) -> Result<(), String> {
         handle.shutdown_inner()
     }

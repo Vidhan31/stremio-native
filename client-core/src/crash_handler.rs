@@ -53,6 +53,8 @@ pub struct CrashReporter {
     monitor: Child,
 }
 
+impl_opaque_debug!(CrashReporter);
+
 impl Drop for CrashReporter {
     fn drop(&mut self) {
         // Detaching drops the IPC client captured by the callback. The monitor
@@ -127,9 +129,10 @@ pub fn init_crash_handler(log_dir: &Path) -> Result<CrashReporter> {
     // `minidumper` for this compromised context. Allocation, disk I/O, logging,
     // and UI are all performed by the external monitor.
     let event = unsafe {
-        ::crash_handler::make_crash_event(move |context| match client.request_dump(context) {
-            Ok(()) => ::crash_handler::CrashEventResult::Handled(true),
-            Err(_) => {
+        ::crash_handler::make_crash_event(move |context| {
+            if let Ok(()) = client.request_dump(context) {
+                ::crash_handler::CrashEventResult::Handled(true)
+            } else {
                 ::crash_handler::write_stderr(
                     "stremio-native: crash monitor could not capture a minidump\n",
                 );
@@ -195,8 +198,11 @@ fn required_utf8_arg(value: Option<OsString>, name: &str) -> Result<String> {
 }
 
 fn make_socket_name() -> Result<String> {
-    let nonce = Uuid::new_v4().as_u128() as u64;
-    let filename = format!("snc-{}-{nonce:016x}.sock", std::process::id(),);
+    let nonce_bytes = Uuid::new_v4().as_bytes()[..8]
+        .try_into()
+        .expect("UUID contains at least eight bytes");
+    let nonce = u64::from_le_bytes(nonce_bytes);
+    let filename = format!("snc-{}-{nonce:016x}.sock", std::process::id());
     std::env::temp_dir()
         .join(filename)
         .into_os_string()
@@ -247,9 +253,10 @@ fn stop_monitor(monitor: &mut Child) {
 }
 
 fn process_metadata(log_dir: &Path) -> String {
-    let executable = std::env::current_exe()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|error| format!("<unavailable: {error}>"));
+    let executable = std::env::current_exe().map_or_else(
+        |error| format!("<unavailable: {error}>"),
+        |path| path.display().to_string(),
+    );
     format!(
         "version={}\nbuild={}\npid={}\nos={}\narch={}\nexecutable={}\nlog={}",
         env!("CARGO_PKG_VERSION"),
@@ -344,7 +351,7 @@ fn run_reporter(args: &ReporterArgs, presenter: Option<CrashDialogPresenter>) ->
     let metadata = Arc::new(Mutex::new(None));
     let report = Arc::new(Mutex::new(None));
     let handler = ReporterHandler {
-        crash_dir: crash_dir.clone(),
+        crash_dir,
         crashed_pid: args.crashed_pid,
         metadata: Arc::clone(&metadata),
         pending_dump_path: Mutex::new(None),
@@ -375,6 +382,10 @@ fn make_dump_path(crash_dir: &Path, crashed_pid: u32) -> PathBuf {
     ))
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "report the failure when persistent crash logging is unavailable"
+)]
 fn finish_crash_report(
     log_dir: &Path,
     crashed_pid: u32,
@@ -549,6 +560,10 @@ end run"#;
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
+#[expect(
+    clippy::print_stderr,
+    reason = "report when no crash-dialog utility can be launched"
+)]
 fn show_fallback_dialog(message: &str, crash_dir: &Path) {
     let zenity = Command::new("zenity")
         .arg("--question")

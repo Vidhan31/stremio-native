@@ -1,6 +1,6 @@
-//! Resolves YouTube videos to a directly playable URL.
+//! Resolves `YouTube` videos to a directly playable URL.
 //!
-//! YouTube no longer serves a combined audio+video format to most clients, and
+//! `YouTube` no longer serves a combined audio+video format to most clients, and
 //! the adaptive URLs it does serve are only usable by whichever client fetched
 //! them. `yt-dlp` is the only extractor that keeps up with both, so resolution
 //! is delegated to it and the result is cached until the signed URLs expire.
@@ -22,7 +22,7 @@ use tracing::warn;
 /// Signed googlevideo URLs outlive this comfortably, so a cache hit is always
 /// still playable; the bound exists to keep hovering over a poster from
 /// spawning an extractor process per frame.
-const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const CACHE_TTL: Duration = Duration::from_mins(30);
 
 /// Prefer a single file that already carries audio and video. `b` falls back to
 /// the best progressive format when the mp4 variant is missing; formats that
@@ -63,7 +63,7 @@ pub(crate) async fn youtube_handler(
     }
 }
 
-/// YouTube IDs are 11 URL-safe base64 characters. Validating up front keeps
+/// `YouTube` IDs are 11 URL-safe base64 characters. Validating up front keeps
 /// anything caller-controlled out of the extractor's argument list.
 fn is_video_id(id: &str) -> bool {
     id.len() == 11
@@ -167,6 +167,10 @@ struct YtDlpInfo {
 }
 
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Mirrors ResolvedStreamResponse JSON schema flags"
+)]
 struct ResolvedStream {
     url: String,
     itag: Option<u64>,
@@ -208,7 +212,10 @@ impl ResolvedStream {
             is_live: info.is_live.unwrap_or(false),
             is_hls: protocol.contains("m3u8"),
             is_dash: protocol.contains("dash"),
-            duration_ms: info.duration.map(|seconds| (seconds * 1000.0) as u64),
+            duration_ms: info
+                .duration
+                .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+                .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
         })
     }
 
@@ -231,6 +238,10 @@ impl ResolvedStream {
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON API response mirrors upstream Stremio YouTube resolver schema"
+)]
 pub(crate) struct ResolvedStreamResponse<'a> {
     pub url: &'a str,
     pub itag: Option<u64>,

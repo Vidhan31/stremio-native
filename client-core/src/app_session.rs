@@ -66,7 +66,6 @@ use crate::{
         search::SearchController,
         settings::{SettingsBootstrapView, SettingsController},
     },
-    mpv_integration::{self, NativePlayback, NativePlaybackBridge},
     navigation::{NavigationController, NavigationIntent, Tab},
     network_tools, paths,
     playback::PlaybackSelections,
@@ -107,6 +106,25 @@ pub struct SessionStartOptions {
 
 static PENDING_CREDENTIAL_RETRY_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Rust's saturating float-to-integer cast preserves the validated bandwidth setting semantics"
+)]
+fn mbps_to_bytes_per_second(mbps: f64) -> u64 {
+    (mbps * 1_000_000.0 / 8.0) as u64
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "the displayed bandwidth value is approximate to one decimal place"
+)]
+fn format_bandwidth_mbps(bytes_per_second: u64) -> String {
+    format!("{:.1}", bytes_per_second as f64 * 8.0 / 1_000_000.0)
+}
 
 async fn run_pending_credential_delete_retry_loop() {
     for delay_secs in [15_u64, 30, 60, 120] {
@@ -163,7 +181,6 @@ fn maybe_flush_pending_credential_deletes() {
 #[derive(Clone)]
 pub struct ProfileController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-    playback: Option<NativePlaybackBridge>,
     playback_selections: Arc<PlaybackSelections>,
     navigation: NavigationController,
     download_manager: Arc<DownloadManager>,
@@ -176,6 +193,10 @@ pub struct ProfileController {
 }
 
 impl ProfileController {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "profile switching is one ordered workflow spanning authorization, persistence, runtime replacement, and UI projection"
+    )]
     pub fn select_profile(&self, profile_id: &str, pin: &str) {
         let Ok(target_id) = profiles::ProfileId::parse(profile_id.to_owned()) else {
             return;
@@ -198,7 +219,6 @@ impl ProfileController {
         }
 
         let runtime = Arc::clone(&self.runtime);
-        let playback = self.playback.clone();
         let playback_selections = Arc::clone(&self.playback_selections);
         let navigation = self.navigation.clone();
         let download_manager = Arc::clone(&self.download_manager);
@@ -250,9 +270,6 @@ impl ProfileController {
                     });
                 }
                 Ok((_previous_id, token, true)) => {
-                    if let Some(playback) = playback.as_ref() {
-                        playback.stop_for_profile_switch();
-                    }
                     playback_selections.clear();
                     metadata_enrichment::clear();
                     community_addons.reset_for_profile_switch();
@@ -328,6 +345,10 @@ impl ProfileController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "clear_pin mirrors a distinct checkbox in the legacy profile editor API"
+    )]
     pub fn update_profile(
         &self,
         profile_id: &str,
@@ -399,6 +420,10 @@ impl ProfileController {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "profile deletion coordinates authorization, cleanup, runtime state, and UI projection"
+    )]
     pub fn delete_profile(&self, profile_id: &str, owner_pin: &str) {
         let limiter = Arc::clone(&self.limiter);
         let ui = self.ui.clone();
@@ -474,8 +499,8 @@ impl ProfileController {
                         "failed to remove integration credentials after deleting profile"
                     );
                     cleanup_incomplete = true;
-                } else if !integration_refs.is_empty() {
-                    if let Err(error) = core_env::resolve_pending_credential_refs(
+                } else if !integration_refs.is_empty()
+                    && let Err(error) = core_env::resolve_pending_credential_refs(
                         profile_id.as_str(),
                         &integration_refs,
                     )
@@ -488,7 +513,6 @@ impl ProfileController {
                         );
                         cleanup_incomplete = true;
                     }
-                }
                 if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await {
                     tracing::warn!(
                         %error,
@@ -502,7 +526,7 @@ impl ProfileController {
             .await;
             match result {
                 Ok(false) => {
-                    refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await
+                    refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await;
                 }
                 Ok(true) => {
                     schedule_pending_credential_delete_retry();
@@ -513,7 +537,7 @@ impl ProfileController {
                                 .to_owned(),
                         ),
                     )
-                    .await
+                    .await;
                 }
                 Err(error) => ui.emit(UiEvent::ProfileManagerError(error.to_string())),
             }
@@ -643,35 +667,35 @@ impl IntegrationController {
                             profile.as_str(),
                             debrid::ProviderKind::RealDebrid,
                         )
-                        .await?
+                        .await?;
                     }
                     "AllDebrid" => {
                         integrations::disconnect_debrid(
                             profile.as_str(),
                             debrid::ProviderKind::AllDebrid,
                         )
-                        .await?
+                        .await?;
                     }
                     "Premiumize" => {
                         integrations::disconnect_debrid(
                             profile.as_str(),
                             debrid::ProviderKind::Premiumize,
                         )
-                        .await?
+                        .await?;
                     }
                     "Debrid-Link" => {
                         integrations::disconnect_debrid(
                             profile.as_str(),
                             debrid::ProviderKind::DebridLink,
                         )
-                        .await?
+                        .await?;
                     }
                     "TorBox" => {
                         integrations::disconnect_debrid(
                             profile.as_str(),
                             debrid::ProviderKind::TorBox,
                         )
-                        .await?
+                        .await?;
                     }
                     "TMDB" | "OMDb" | "MDBList" | "Fanart.tv" | "RPDB" => {
                         integrations::disconnect_metadata_provider(
@@ -685,14 +709,14 @@ impl IntegrationController {
                             profile.as_str(),
                             integrations::NotificationKind::Webhook,
                         )
-                        .await?
+                        .await?;
                     }
                     "Telegram" => {
                         integrations::disconnect_notification(
                             profile.as_str(),
                             integrations::NotificationKind::Telegram,
                         )
-                        .await?
+                        .await?;
                     }
                     _ => return Err(anyhow::anyhow!("unknown integration provider")),
                 }
@@ -724,6 +748,10 @@ pub struct OperationsController {
 }
 
 impl OperationsController {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "include_secrets is the backup form's independent checkbox value"
+    )]
     pub fn create_backup(&self, path: &str, include_secrets: bool, passphrase: &str) {
         let ui = self.ui.clone();
         let path = PathBuf::from(path);
@@ -924,7 +952,7 @@ impl OperationsController {
         }
         let mut config = config::load_config();
         config.region = region.trim().to_ascii_uppercase();
-        config.download_bandwidth_limit_bps = (mbps * 1_000_000.0 / 8.0) as u64;
+        config.download_bandwidth_limit_bps = mbps_to_bytes_per_second(mbps);
         self.downloads.set_bandwidth_limit(
             (config.download_bandwidth_limit_bps > 0)
                 .then_some(config.download_bandwidth_limit_bps),
@@ -1084,7 +1112,6 @@ impl OperationsController {
 pub struct StreamActionController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     playback_selections: Arc<PlaybackSelections>,
-    native_playback_bridge: Option<NativePlaybackBridge>,
     navigation: NavigationController,
     download_manager: Arc<DownloadManager>,
     ui: UiHandle,
@@ -1109,19 +1136,22 @@ impl StreamActionController {
         persist_profile_setting("stream-ranking-mode", ranking_mode_name(mode));
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "show is the direct value of the stream-filter visibility setting"
+    )]
     pub fn show_filtered_changed(&self, show: bool) {
         self.playback_selections.set_show_filtered(show);
         self.project_current_streams();
         persist_profile_setting("stream-show-filtered", if show { "true" } else { "false" });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stream selection is an ordered playback transaction with cancellation and UI state updates"
+    )]
     pub fn play_stream(&self, selection_id: &str) {
-        let switching_in_player = self.navigation.is_player_visible();
-        tracing::info!(
-            %selection_id,
-            native_playback_available = self.native_playback_bridge.is_some(),
-            "playback selection requested"
-        );
+        tracing::info!(%selection_id, "playback selection requested");
         let Some((selected, stream_name)) = self.playback_selections.resolve(selection_id) else {
             tracing::warn!(%selection_id, "playback selection expired");
             self.ui.emit(UiEvent::ErrorMessage(
@@ -1135,9 +1165,6 @@ impl StreamActionController {
                 .play_commit_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if switching_in_player && let Some(bridge) = self.native_playback_bridge.as_ref() {
-                bridge.prepare_stream_switch();
-            }
 
             let request_gen = self
                 .play_generation
@@ -1159,7 +1186,6 @@ impl StreamActionController {
         let navigation = self.navigation.clone();
         let play_generation = Arc::clone(&self.play_generation);
         let play_commit_lock = Arc::clone(&self.play_commit_lock);
-        let playback_bridge = self.native_playback_bridge.clone();
         tokio::spawn(async move {
             let selected = integrations::resolve_explicit_selection(selected).await;
 
@@ -1170,9 +1196,6 @@ impl StreamActionController {
                 return;
             }
             if navigation.snapshot().revision != expected_nav_revision {
-                if switching_in_player && let Some(bridge) = playback_bridge.as_ref() {
-                    bridge.clear_pending_stream_switch();
-                }
                 return;
             }
 
@@ -1246,9 +1269,6 @@ impl StreamActionController {
                     Some((title, is_series, video_id, poster))
                 })
             else {
-                if switching_in_player && let Some(bridge) = playback_bridge.as_ref() {
-                    bridge.clear_pending_stream_switch();
-                }
                 return;
             };
 
@@ -1371,16 +1391,14 @@ impl StreamActionController {
                             } => format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash)),
                             _ => String::new(),
                         });
-                if !link.is_empty() {
-                    if let Ok(mut cb) = clipboard.lock()
-                        && let Some(cb) = cb.as_mut()
-                    {
-                        let _ = cb.set_text(link);
-                    }
-                } else {
+                if link.is_empty() {
                     ui.emit(UiEvent::ErrorMessage(
                         "No magnet link available for this stream.".to_owned(),
                     ));
+                } else if let Ok(mut cb) = clipboard.lock()
+                    && let Some(cb) = cb.as_mut()
+                {
+                    let _ = cb.set_text(link);
                 }
             }
         });
@@ -1400,12 +1418,10 @@ impl StreamActionController {
                 (
                     model.ctx.profile.settings.clone(),
                     model.streaming_server.base_url.clone(),
-                    model
-                        .meta_details
-                        .selected
-                        .as_ref()
-                        .map(|selected| selected.meta_path.id.clone())
-                        .unwrap_or_else(|| "Stremio download".to_owned()),
+                    model.meta_details.selected.as_ref().map_or_else(
+                        || "Stremio download".to_owned(),
+                        |selected| selected.meta_path.id.clone(),
+                    ),
                 )
             };
 
@@ -1573,8 +1589,7 @@ impl WindowController {
         let has_auth = self
             .runtime
             .model()
-            .ok()
-            .is_some_and(|model| model.ctx.profile.auth.is_some());
+            .is_ok_and(|model| model.ctx.profile.auth.is_some());
         for action in [
             Some(ActionCtx::PullAddonsFromAPI),
             has_auth.then_some(ActionCtx::PullUserFromAPI { token: None }),
@@ -1640,7 +1655,6 @@ pub struct AppSession {
     pub playback_selections: Arc<PlaybackSelections>,
     pub download_manager: Arc<DownloadManager>,
     pub discord_rpc: Arc<discord::DiscordRpc>,
-    native_playback: Option<NativePlayback>,
     pub updater: UpdaterHandle,
     pub auth: AuthController,
     pub board: BoardController,
@@ -1667,9 +1681,24 @@ pub struct AppSession {
     download_ui_task: tokio::task::JoinHandle<()>,
 }
 
+impl_opaque_debug!(
+    StartupStorage,
+    SessionStartOptions,
+    ProfileController,
+    IntegrationController,
+    OperationsController,
+    StreamActionController,
+    WindowController,
+    AppSession,
+);
+
 impl AppSession {
     /// Runs asynchronous startup, profile preflight, storage hydration, embedded server
     /// launch, and runtime initialization, returning the live [`AppSession`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "startup stages share ownership and ordering constraints across runtime, server, and UI initialization"
+    )]
     pub async fn start(options: SessionStartOptions) -> anyhow::Result<Self> {
         let SessionStartOptions {
             ui,
@@ -1678,7 +1707,7 @@ impl AppSession {
             initial_command,
             commands,
             profile_selection_rx,
-            media_session,
+            media_session: _,
             updater_installer_request,
         } = options;
 
@@ -1736,10 +1765,7 @@ impl AppSession {
             operations_bandwidth_mbps: if config.download_bandwidth_limit_bps == 0 {
                 "0".to_owned()
             } else {
-                format!(
-                    "{:.1}",
-                    config.download_bandwidth_limit_bps as f64 * 8.0 / 1_000_000.0
-                )
+                format_bandwidth_mbps(config.download_bandwidth_limit_bps)
             },
             operations_backup_path: paths::get()
                 .root()
@@ -1773,7 +1799,7 @@ impl AppSession {
         tracing::info!("launching stream-server engine");
         let server_task = tokio::task::spawn_blocking(move || stream_server::start(server_cfg));
         let storage_task = tokio::spawn(load_startup_storage());
-        let playback_files_task = tokio::spawn(mpv_integration::prepare_playback_files());
+        let _playback_files_task = tokio::task::spawn(async {});
 
         let server_handle = server_task
             .await
@@ -1829,8 +1855,8 @@ impl AppSession {
                 search_history,
                 dismissed_events,
             ),
-            auth_link: Default::default(),
-            data_export: Default::default(),
+            auth_link: stremio_core::models::link::Link::default(),
+            data_export: stremio_core::models::data_export::DataExport::default(),
             continue_watching_preview,
             board: CatalogsWithExtra::default(),
             discover: discover_model,
@@ -1839,14 +1865,14 @@ impl AppSession {
             search: CatalogsWithExtra::default(),
             local_search,
             calendar: Calendar::default(),
-            meta_details: Default::default(),
+            meta_details: stremio_core::models::meta_details::MetaDetails::default(),
             player: Player {
                 collect_seek_logs: true,
                 ..Default::default()
             },
             remote_addons,
             installed_addons,
-            addon_details: Default::default(),
+            addon_details: stremio_core::models::addon_details::AddonDetails::default(),
             streaming_server,
         };
 
@@ -1889,61 +1915,16 @@ impl AppSession {
             show_filtered,
         });
 
-        let hardware_decoding = runtime
-            .model()
-            .ok()
-            .map(|model| model.ctx.profile.settings.hardware_decoding)
-            .unwrap_or(config.hardware_acceleration);
-        let prepared_playback_files = match playback_files_task.await {
-            Ok(Ok(files)) => Some(files),
-            Ok(Err(error)) => {
-                tracing::error!(%error, "native MPV file preparation failed");
-                None
-            }
-            Err(error) => {
-                tracing::error!(%error, "native MPV file preparation task stopped");
-                None
-            }
-        };
-        let native_playback = prepared_playback_files.and_then(|prepared_files| {
-            match NativePlayback::start(
-                ui.clone(),
-                &runtime,
-                hardware_decoding,
-                Arc::clone(&discord_rpc),
-                Arc::clone(&media_session),
-                tokio::runtime::Handle::current(),
-                prepared_files,
-            ) {
-                Ok(playback) => Some(playback),
-                Err(error) => {
-                    tracing::error!(%error, "native MPV playback is unavailable");
-                    None
-                }
-            }
-        });
-        let native_playback_bridge = native_playback.as_ref().map(NativePlayback::bridge);
-
-        let (hover_preview_enabled, preview_player) = match native_playback_bridge.as_ref() {
-            Some(bridge) => {
-                let previews = bridge.previews();
-                (previews.is_enabled(), previews)
-            }
-            None => (
-                false,
-                crate::preview_player::PreviewPlayer::new(false, ui.clone()),
-            ),
-        };
         ui.emit(UiEvent::HoverPreviewConfig {
-            enabled: hover_preview_enabled,
-            delay_ms: i32::try_from(config.hover_trailer_preview_delay_ms)
-                .unwrap_or(DEFAULT_HOVER_PREVIEW_DELAY_MS as i32),
+            enabled: false,
+            delay_ms: i32::try_from(config.hover_trailer_preview_delay_ms).unwrap_or_else(|_| {
+                i32::try_from(DEFAULT_HOVER_PREVIEW_DELAY_MS).unwrap_or(i32::MAX)
+            }),
         });
 
         let hover_preview = HoverPreviewController::new(
             Arc::clone(&runtime),
             Arc::clone(&playback_selections),
-            preview_player,
             navigation.clone(),
             ui.clone(),
         );
@@ -1954,7 +1935,6 @@ impl AppSession {
             ui.clone(),
             Arc::clone(&ui_state),
             Arc::clone(&playback_selections),
-            native_playback_bridge.clone(),
             navigation.clone(),
             Arc::clone(&discord_rpc),
         );
@@ -1996,10 +1976,7 @@ impl AppSession {
         );
         let community_addons = CommunityAddonsController::new();
         let details = DetailsController::new(Arc::clone(&runtime), navigation.clone(), ui.clone());
-        let playback_port: Option<Arc<dyn crate::models::settings::PlaybackSettingsPort>> =
-            native_playback_bridge.clone().map(|bridge| {
-                Arc::new(bridge) as Arc<dyn crate::models::settings::PlaybackSettingsPort>
-            });
+        let playback_port: Option<Arc<dyn crate::models::settings::PlaybackSettingsPort>> = None;
         let (settings, settings_bootstrap) = SettingsController::new(
             Arc::clone(&runtime),
             config.clone(),
@@ -2012,7 +1989,6 @@ impl AppSession {
 
         let profiles_controller = ProfileController {
             runtime: Arc::clone(&runtime),
-            playback: native_playback_bridge.clone(),
             playback_selections: Arc::clone(&playback_selections),
             navigation: navigation.clone(),
             download_manager: Arc::clone(&download_manager),
@@ -2043,7 +2019,6 @@ impl AppSession {
         let streams_controller = StreamActionController {
             runtime: Arc::clone(&runtime),
             playback_selections: Arc::clone(&playback_selections),
-            native_playback_bridge,
             navigation: navigation.clone(),
             download_manager: Arc::clone(&download_manager),
             ui: ui.clone(),
@@ -2112,7 +2087,6 @@ impl AppSession {
             playback_selections,
             download_manager,
             discord_rpc,
-            native_playback,
             updater,
             auth,
             board,
@@ -2140,20 +2114,6 @@ impl AppSession {
         })
     }
 
-    /// Returns a cloneable handle onto the native playback bridge when initialized.
-    #[must_use]
-    pub fn playback_bridge(&self) -> Option<NativePlaybackBridge> {
-        self.native_playback.as_ref().map(NativePlayback::bridge)
-    }
-
-    /// Returns the OpenGL `RenderSource` for embedding the video surface into a frontend.
-    #[must_use]
-    pub fn render_source(&self) -> Option<playback_mpv::RenderSource> {
-        self.native_playback
-            .as_ref()
-            .map(NativePlayback::render_source)
-    }
-
     /// Returns a sender for dispatching Lua plugin events when plugins are enabled.
     #[cfg(feature = "plugins")]
     #[must_use]
@@ -2172,21 +2132,18 @@ impl AppSession {
     }
 
     /// Shuts down updaters, background tasks, MPV, `stream-server`, and Turso checkpoints.
-    pub fn shutdown(mut self) -> anyhow::Result<()> {
+    /// Shuts down background tasks, the embedded server, and checkpoints the database.
+    pub fn shutdown(self) -> anyhow::Result<()> {
         self.updater.shutdown();
         self.command_task.abort();
         self.event_loop_task.abort();
         self.download_ui_task.abort();
-        let playback_result = match self.native_playback.take() {
-            Some(playback) => playback.shutdown(),
-            None => Ok(()),
-        };
         if let Err(error) = self.server_handle.shutdown() {
             tracing::warn!(%error, "stream-server was already stopped");
         }
         let server_result = self.server_handle.join();
 
-        let mut first_error = playback_result.err();
+        let mut first_error: Option<anyhow::Error> = None;
         match server_result {
             Ok(Some(source)) => tracing::info!(?source, "stream-server stopped"),
             Ok(None) => tracing::info!("stream-server stopped"),
@@ -2252,7 +2209,9 @@ pub fn trigger_initial_load(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
                     request: LibraryRequest {
                         r#type: None,
                         sort: Sort::LastWatched,
-                        page: Default::default(),
+                        page:
+                            stremio_core::models::library_with_filters::LibraryRequestPage::default(
+                            ),
                     },
                 },
             )),
@@ -2269,6 +2228,10 @@ pub fn trigger_initial_load(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
 }
 
 /// Synchronizes a single tab view immediately from the current runtime model snapshot.
+#[expect(
+    clippy::too_many_lines,
+    reason = "this exhaustive tab projection keeps related frontend state updates in one ordered dispatch"
+)]
 pub fn sync_tab_from_model(
     tab: Tab,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
@@ -2325,7 +2288,7 @@ pub fn sync_tab_from_model(
                     let ((has_next_page, authenticated), maybe_view) = models::library::build_sync(
                         &continue_watching_library,
                         runtime,
-                        true,
+                        models::library::LibraryViewMode::ContinueWatching,
                         logical_width,
                     );
                     if let Some(view) = maybe_view {
@@ -2337,8 +2300,12 @@ pub fn sync_tab_from_model(
                         });
                     }
                 } else {
-                    let ((has_next_page, authenticated), maybe_view) =
-                        models::library::build_sync(&library, runtime, false, logical_width);
+                    let ((has_next_page, authenticated), maybe_view) = models::library::build_sync(
+                        &library,
+                        runtime,
+                        models::library::LibraryViewMode::FullLibrary,
+                        logical_width,
+                    );
                     if let Some(view) = maybe_view {
                         ui.emit(UiEvent::LibrarySynced(view));
                     } else {
@@ -2678,6 +2645,10 @@ async fn load_profile_customization(ui: &UiHandle, profile: &profiles::ProfileId
     }
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "restore_ready is forwarded unchanged to the matching UI event field"
+)]
 fn emit_operations_status(ui: &UiHandle, message: String, restore_ready: bool) {
     ui.emit(UiEvent::OperationsStatus {
         message,

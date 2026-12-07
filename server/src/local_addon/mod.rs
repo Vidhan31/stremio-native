@@ -39,26 +39,23 @@ async fn handle_catalog(
     path: Path<(String, String)>,
 ) -> Json<CatalogResponse> {
     let (type_, id_ext) = path.0;
-    let id = id_ext.strip_suffix(".json").unwrap_or(&id_ext).to_string();
-    dispatch_catalog(state, type_, id, None)
+    let id = id_ext.strip_suffix(".json").unwrap_or(&id_ext);
+    dispatch_catalog(state, &type_, id, None)
 }
 
 async fn handle_catalog_extra(
     state: State<AppState>,
     Path((type_, id, extra_ext)): Path<(String, String, String)>,
 ) -> Json<CatalogResponse> {
-    let extra = extra_ext
-        .strip_suffix(".json")
-        .unwrap_or(&extra_ext)
-        .to_string();
-    dispatch_catalog(state, type_, id, Some(extra))
+    let extra = extra_ext.strip_suffix(".json").unwrap_or(&extra_ext);
+    dispatch_catalog(state, &type_, &id, Some(extra))
 }
 
 fn dispatch_catalog(
     State(state): State<AppState>,
-    type_: String,
-    _id: String,
-    _extra: Option<String>,
+    type_: &str,
+    _id: &str,
+    _extra: Option<&str>,
 ) -> Json<CatalogResponse> {
     // Simple catalog: Return everything matching the type
     let items = state
@@ -103,8 +100,8 @@ async fn handle_meta(
     if id.starts_with("bt:") {
         let info_hash = id.strip_prefix("bt:").unwrap_or(&id).to_lowercase();
         if let Some(engine) = state.stream_engine().get_engine(&info_hash).await {
-            let stats = engine.get_statistics().await;
-            let videos: Vec<MetaVideo> = stats
+            let engine_stats = engine.get_statistics().await;
+            let videos: Vec<MetaVideo> = engine_stats
                 .files
                 .iter()
                 .enumerate()
@@ -124,10 +121,10 @@ async fn handle_meta(
             let meta = MetaDetail {
                 id,
                 r#type: type_,
-                name: Some(if stats.name.is_empty() {
+                name: Some(if engine_stats.name.is_empty() {
                     "Torrent".to_string()
                 } else {
-                    stats.name
+                    engine_stats.name
                 }),
                 poster: None,
                 description: Some("Torrent stream".to_string()),
@@ -199,129 +196,142 @@ async fn handle_stream(
 
     // Handle bt: prefix - query engine directly
     if parts[0] == "bt" {
-        let info_hash = parts[1].to_lowercase();
-        let file_idx: usize = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
-
-        if let Some(engine) = state.stream_engine().get_engine(&info_hash).await {
-            let stats = engine.get_statistics().await;
-            let file_name = stats
-                .files
-                .get(file_idx)
-                .map_or_else(|| "Unknown".to_string(), |f| f.name.clone());
-            return Json(StreamResponse {
-                streams: vec![StreamItem {
-                    title: file_name,
-                    info_hash: Some(info_hash),
-                    file_idx: Some(file_idx),
-                    url: None,
-                    behavior_hints: StreamBehaviorHints {
-                        not_web_ready: false,
-                        binge_group: None,
-                    },
-                }],
-            });
-        }
-        return Json(StreamResponse {
-            streams: Vec::new(),
-        });
+        return stream_bt(&state, &parts).await;
     }
 
     // Handle local: prefix - use local index
     let base_id = format!("{}:{}", parts[0], parts[1]); // local:ttXXXX
 
-    let items_map = state
-        .local_index
-        .items
-        .read()
-        .expect("local index items lock poisoned");
-    if let Some(items) = items_map.get(&base_id) {
-        // Filter by S:E if present
-        let target_season = parts.get(2).and_then(|s| s.parse::<i32>().ok());
-        let target_episode = parts.get(3).and_then(|s| s.parse::<i32>().ok());
+    let matched_item = {
+        let items_map = state
+            .local_index
+            .items
+            .read()
+            .expect("local index items lock poisoned");
+        items_map.get(&base_id).and_then(|items| {
+            let target_season = parts.get(2).and_then(|s| s.parse::<i32>().ok());
+            let target_episode = parts.get(3).and_then(|s| s.parse::<i32>().ok());
 
-        let matched_item = items.iter().find(|it| {
-            if target_season.is_some() {
-                it.metadata.season == target_season
-                    && it
-                        .metadata
-                        .episode
-                        .as_ref()
-                        .is_some_and(|e| e.contains(&target_episode.unwrap_or(1)))
-            } else {
-                true // Movie match
-            }
-        });
-
-        if let Some(item) = matched_item {
-            if let (Some(info_hash), Some(file_idx)) = (&item.info_hash, item.file_idx) {
-                // Torrent Stream
-                return Json(StreamResponse {
-                    streams: vec![StreamItem {
-                        title: item
-                            .metadata
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| "Torrent File".to_string()),
-                        info_hash: Some(info_hash.clone()),
-                        file_idx: Some(file_idx),
-                        url: None,
-                        behavior_hints: StreamBehaviorHints {
-                            not_web_ready: false, // Can stream via enginefs
-                            binge_group: None,
-                        },
-                    }],
-                });
-            }
-
-            // Check for archive path
-            if item.path.starts_with("archive:") {
-                // path format: archive:{abs_path}|{internal_path}
-                let content = item.path.strip_prefix("archive:").unwrap_or(&item.path);
-                if let Some((archive_path, internal_path)) = content.split_once('|') {
-                    // Use /zip/stream generic endpoint (works for all supported types via factory)
-                    let url = format!(
-                        "{}/zip/stream?archive={}&file={}",
-                        state.base_url,
-                        urlencoding::encode(archive_path),
-                        urlencoding::encode(internal_path)
-                    );
-
-                    return Json(StreamResponse {
-                        streams: vec![StreamItem {
-                            title: item
+            items
+                .iter()
+                .find(|it| {
+                    if target_season.is_some() {
+                        it.metadata.season == target_season
+                            && it
                                 .metadata
-                                .name
-                                .clone()
-                                .unwrap_or_else(|| "Archive File".to_string()),
-                            info_hash: None,
-                            file_idx: None,
-                            url: Some(url),
-                            behavior_hints: StreamBehaviorHints {
-                                not_web_ready: false, // It IS web ready via our HTTP proxy
-                                binge_group: Some(format!("archive:{archive_path}")),
-                            },
-                        }],
-                    });
-                }
-            }
+                                .episode
+                                .as_ref()
+                                .is_some_and(|e| e.contains(&target_episode.unwrap_or(1)))
+                    } else {
+                        true // Movie match
+                    }
+                })
+                .cloned()
+        })
+    };
 
-            // Local File Stream
-            return Json(StreamResponse {
-                streams: vec![StreamItem {
-                    title: "Local File".to_string(),
-                    info_hash: None,
-                    file_idx: None,
-                    url: Some(format!("file://{}", item.path)),
-                    behavior_hints: StreamBehaviorHints {
-                        not_web_ready: true,
-                        binge_group: None,
-                    },
-                }],
-            });
-        }
+    if let Some(item) = matched_item {
+        return Json(stream_local_item(&state, &item));
     }
 
     Json(StreamResponse {
         streams: Vec::new(),
     })
+}
+
+async fn stream_bt(state: &AppState, parts: &[&str]) -> Json<StreamResponse> {
+    let info_hash = parts[1].to_lowercase();
+    let file_idx: usize = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    if let Some(engine) = state.stream_engine().get_engine(&info_hash).await {
+        let engine_stats = engine.get_statistics().await;
+        let file_name = engine_stats
+            .files
+            .get(file_idx)
+            .map_or_else(|| "Unknown".to_string(), |f| f.name.clone());
+        return Json(StreamResponse {
+            streams: vec![StreamItem {
+                title: file_name,
+                info_hash: Some(info_hash),
+                file_idx: Some(file_idx),
+                url: None,
+                behavior_hints: StreamBehaviorHints {
+                    not_web_ready: false,
+                    binge_group: None,
+                },
+            }],
+        });
+    }
+
+    Json(StreamResponse {
+        streams: Vec::new(),
+    })
+}
+
+fn stream_local_item(
+    state: &AppState,
+    item: &crate::local_addon::index::IndexItem,
+) -> StreamResponse {
+    if let (Some(info_hash), Some(file_idx)) = (&item.info_hash, item.file_idx) {
+        return StreamResponse {
+            streams: vec![StreamItem {
+                title: item
+                    .metadata
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "Torrent File".to_string()),
+                info_hash: Some(info_hash.clone()),
+                file_idx: Some(file_idx),
+                url: None,
+                behavior_hints: StreamBehaviorHints {
+                    not_web_ready: false, // Can stream via enginefs
+                    binge_group: None,
+                },
+            }],
+        };
+    }
+
+    // Check for archive path: archive:{abs_path}|{internal_path}
+    if let Some(content) = item.path.strip_prefix("archive:")
+        && let Some((archive_path, internal_path)) = content.split_once('|')
+    {
+        // Use /zip/stream generic endpoint (works for all supported types via factory)
+        let url = format!(
+            "{}/zip/stream?archive={}&file={}",
+            state.base_url,
+            urlencoding::encode(archive_path),
+            urlencoding::encode(internal_path)
+        );
+
+        return StreamResponse {
+            streams: vec![StreamItem {
+                title: item
+                    .metadata
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| "Archive File".to_string()),
+                info_hash: None,
+                file_idx: None,
+                url: Some(url),
+                behavior_hints: StreamBehaviorHints {
+                    not_web_ready: false, // It IS web ready via our HTTP proxy
+                    binge_group: Some(format!("archive:{archive_path}")),
+                },
+            }],
+        };
+    }
+
+    // Local File Stream
+    StreamResponse {
+        streams: vec![StreamItem {
+            title: "Local File".to_string(),
+            info_hash: None,
+            file_idx: None,
+            url: Some(format!("file://{}", item.path)),
+            behavior_hints: StreamBehaviorHints {
+                not_web_ready: true,
+                binge_group: None,
+            },
+        }],
+    }
 }

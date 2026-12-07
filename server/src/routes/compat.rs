@@ -17,7 +17,7 @@ pub(crate) struct FileCandidate {
 }
 
 pub(crate) fn query_values(query: Option<&str>, name: &str) -> Vec<String> {
-    query.map_or_default(|q| {
+    query.map_or_else(Vec::new, |q| {
         url::form_urlencoded::parse(q.as_bytes())
             .filter_map(|(k, v)| (k == name).then(|| v.into_owned()))
             .collect()
@@ -92,17 +92,16 @@ pub(crate) fn content_disposition_attachment(path: &str) -> HeaderValue {
     let fallback = ascii_fallback(&cleaned);
     let encoded = urlencoding::encode(&cleaned);
     HeaderValue::from_str(&format!(
-        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-        fallback, encoded
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
     ))
     .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"download\""))
 }
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "Retained for inline response disposition routes")]
 pub(crate) fn content_disposition_inline(path: &str) -> HeaderValue {
     let cleaned = clean_filename_component(basename(path));
     let fallback = ascii_fallback(&cleaned);
-    HeaderValue::from_str(&format!("inline; filename=\"{}\"", fallback))
+    HeaderValue::from_str(&format!("inline; filename=\"{fallback}\""))
         .unwrap_or_else(|_| HeaderValue::from_static("inline; filename=\"download\""))
 }
 
@@ -186,7 +185,7 @@ fn parse_regex_filter(filter: &str) -> Option<(&str, &str)> {
 
 pub(crate) fn parse_media_url(media_url: &str) -> Result<(String, String), String> {
     let normalized = if media_url.starts_with('/') {
-        format!("{}{}", LOCAL_BASE_URL, media_url)
+        format!("{LOCAL_BASE_URL}{media_url}")
     } else {
         media_url.to_string()
     };
@@ -195,7 +194,7 @@ pub(crate) fn parse_media_url(media_url: &str) -> Result<(String, String), Strin
         .map_err(|err| format!("Invalid media URL: {err}"))?;
     let segments = parsed
         .path_segments()
-        .map_or_default(std::iter::Iterator::collect::<Vec<_>>);
+        .map_or_else(Vec::new, std::iter::Iterator::collect::<Vec<_>>);
 
     let info_pos = segments
         .iter()

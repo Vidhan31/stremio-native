@@ -47,6 +47,8 @@ pub struct DiscoverController {
     ui_state: Arc<AppUiState>,
 }
 
+impl_opaque_debug!(DiscoverController);
+
 impl DiscoverController {
     #[must_use]
     pub fn new(
@@ -297,7 +299,7 @@ impl DiscoverController {
         if transition.changed {
             self.ui
                 .emit(UiEvent::NavigationChanged(transition.after.clone()));
-            let cached_ready = self.runtime.model().ok().is_some_and(|model| {
+            let cached_ready = self.runtime.model().is_ok_and(|model| {
                 if !crate::models::details::selected_details_are_ready(&model, &id) {
                     return false;
                 }
@@ -309,7 +311,11 @@ impl DiscoverController {
                     .is_some_and(|item| !item.removed);
                 crate::models::details::sync(
                     &model.meta_details,
-                    is_in_library,
+                    if is_in_library {
+                        crate::models::details::LibraryMembership::InLibrary
+                    } else {
+                        crate::models::details::LibraryMembership::NotInLibrary
+                    },
                     &self.navigation,
                     &self.ui,
                     crate::models::details::current_filter_revision(),
@@ -329,10 +335,10 @@ impl DiscoverController {
     }
 
     pub fn activate_item(&self, id: String, media_type: String, video_id: String) {
-        let details_ready =
-            self.runtime.model().ok().is_some_and(|model| {
-                crate::models::details::selected_details_are_ready(&model, &id)
-            });
+        let details_ready = self
+            .runtime
+            .model()
+            .is_ok_and(|model| crate::models::details::selected_details_are_ready(&model, &id));
         crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
         if !details_ready {
             crate::models::details::load_meta_details_for_video(
@@ -377,8 +383,7 @@ impl DiscoverController {
                     .library
                     .items
                     .get(&id)
-                    .map(|item| !item.removed)
-                    .unwrap_or(false);
+                    .is_some_and(|item| !item.removed);
                 drop(model);
 
                 if is_in_library {
@@ -403,6 +408,10 @@ impl DiscoverController {
 }
 
 #[tracing::instrument(skip_all)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "this projects the selected catalog, filters, and pagination as one consistent discover snapshot"
+)]
 pub fn build_sync(
     discover: &CatalogWithFilters<MetaItemPreview>,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
@@ -470,19 +479,17 @@ pub fn build_sync(
     let columns = metrics.columns.saturating_sub(2).max(4);
     let poster_shape = raw_items
         .first()
-        .map(|item| match item.poster_shape {
+        .map_or("poster", |item| match item.poster_shape {
             PosterShape::Landscape => "landscape",
             PosterShape::Square => "square",
             PosterShape::Poster => "poster",
         })
-        .unwrap_or("poster")
         .to_owned();
 
     let active_type_raw = discover
         .selected
         .as_ref()
-        .map(|s| s.request.path.r#type.clone())
-        .unwrap_or_else(|| "movie".to_owned());
+        .map_or_else(|| "movie".to_owned(), |s| s.request.path.r#type.clone());
     let active_type = {
         let mut value = active_type_raw;
         if let Some(first) = value.get_mut(0..1) {
@@ -512,7 +519,7 @@ pub fn build_sync(
             if opt.selected
                 && let Some(val) = &opt.value
             {
-                active_genre = val.clone();
+                val.clone_into(&mut active_genre);
             }
         }
     }
@@ -533,43 +540,43 @@ pub fn build_sync(
         })
         .unwrap_or_default();
 
-    let (selected_addon_installed, selected_addon_name) = model_guard
-        .as_deref()
-        .map(|model| {
-            let selected_base = discover
-                .selected
-                .as_ref()
-                .map(|selected| &selected.request.base);
-            let installed = selected_base.is_none_or(|base| {
-                model
-                    .ctx
-                    .profile
-                    .addons
-                    .iter()
-                    .any(|addon| &addon.transport_url == base)
-            });
-            let name = selected_base
-                .and_then(|base| {
+    let (selected_addon_installed, selected_addon_name) =
+        model_guard
+            .as_deref()
+            .map_or((true, String::new()), |model| {
+                let selected_base = discover
+                    .selected
+                    .as_ref()
+                    .map(|selected| &selected.request.base);
+                let installed = selected_base.is_none_or(|base| {
                     model
-                        .remote_addons
-                        .catalog
+                        .ctx
+                        .profile
+                        .addons
                         .iter()
-                        .filter_map(|page| page.content.as_ref().and_then(Loadable::ready))
-                        .flatten()
-                        .find(|addon| &addon.transport_url == base)
-                        .map(|addon| addon.manifest.name.clone())
-                })
-                .unwrap_or_default();
-            (installed, name)
-        })
-        .unwrap_or((true, String::new()));
+                        .any(|addon| &addon.transport_url == base)
+                });
+                let name = selected_base
+                    .and_then(|base| {
+                        model
+                            .remote_addons
+                            .catalog
+                            .iter()
+                            .filter_map(|page| page.content.as_ref().and_then(Loadable::ready))
+                            .flatten()
+                            .find(|addon| &addon.transport_url == base)
+                            .map(|addon| addon.manifest.name.clone())
+                    })
+                    .unwrap_or_default();
+                (installed, name)
+            });
     let watched_flags: Vec<bool> = raw_items
         .iter()
         .map(|item| {
             model_guard
                 .as_deref()
                 .and_then(|model| model.ctx.library.items.get(&item.id))
-                .is_some_and(|lib_item| lib_item.watched())
+                .is_some_and(stremio_core::types::library::LibraryItem::watched)
         })
         .collect();
     drop(model_guard);
@@ -584,7 +591,7 @@ pub fn build_sync(
     fingerprint.str(&active_search);
     fingerprint.str(&active_type);
     fingerprint.str(&active_catalog);
-    fingerprint.u64(active_catalog_index as u64);
+    fingerprint.u64(u64::try_from(active_catalog_index).unwrap_or(u64::MAX));
     fingerprint.str(&active_genre);
     fingerprint.bool(selected_addon_installed);
     fingerprint.str(&selected_addon_name);

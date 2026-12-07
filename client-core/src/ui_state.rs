@@ -54,6 +54,10 @@ impl AppUiState {
         f32::from_bits(self.logical_width_bits.load(Ordering::Acquire))
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "this stores the binary continue-watching mode exposed by the UI"
+    )]
     pub fn set_continue_watching_mode(&self, enabled: bool) {
         self.continue_watching_mode
             .store(enabled, Ordering::Release);
@@ -75,6 +79,10 @@ impl AppUiState {
             .swap(false, Ordering::AcqRel)
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "this stores the binary open state of the addon details drawer"
+    )]
     pub fn set_addon_details_open(&self, open: bool) {
         self.addon_details_open.store(open, Ordering::Release);
     }
@@ -84,6 +92,10 @@ impl AppUiState {
         self.addon_details_open.load(Ordering::Acquire)
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "this stores the binary guest-mode state from authentication transitions"
+    )]
     pub fn set_guest_mode(&self, guest: bool) {
         self.guest_mode.store(guest, Ordering::Release);
     }
@@ -93,6 +105,10 @@ impl AppUiState {
         self.guest_mode.load(Ordering::Acquire)
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "this stores the binary cancellation state from authentication transitions"
+    )]
     pub fn set_auth_cancelled(&self, cancelled: bool) {
         self.auth_cancelled.store(cancelled, Ordering::Release);
     }

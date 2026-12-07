@@ -2,8 +2,15 @@ use std::io::SeekFrom;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tracing::{debug, info};
 
+fn saturating_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
 /// EBML Element IDs for Matroska (defined for reference, parsing uses byte patterns)
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "Reference constants for Matroska EBML element IDs"
+)]
 mod ebml_ids {
     pub(super) const SEGMENT: u32 = 0x1853_8067;
     pub(super) const SEEK_HEAD: u32 = 0x114D_9B74;
@@ -18,9 +25,14 @@ mod ebml_ids {
     pub(super) const CLUSTER: u32 = 0x1F43_B675;
 }
 
+/// Detected media container format for metadata inspection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerType {
+    /// ISO Base Media File Format (`MP4` / `M4V` / `MOV`).
     Mp4,
+    /// Matroska / `WebM` container.
     Matroska,
+    /// Unrecognized container format.
     Unknown,
 }
 
@@ -33,10 +45,14 @@ enum ChunkOffsetFormat {
 /// Represents a keyframe/cue point with its byte offset
 #[derive(Debug, Clone)]
 pub struct KeyframeInfo {
+    /// Presentation timestamp in milliseconds.
     pub timestamp_ms: u64,
+    /// Byte offset of the keyframe/cluster within the file.
     pub byte_offset: u64,
 }
 
+/// Inspects `MP4` and `Matroska` headers to locate seek indexes and keyframes.
+#[derive(Debug)]
 pub struct MetadataInspector;
 
 impl MetadataInspector {
@@ -153,7 +169,7 @@ impl MetadataInspector {
         reader.seek(SeekFrom::Start(0)).await?;
 
         // Read first 100KB to find SeekHead
-        let read_size = 102_400.min(total_size) as usize;
+        let read_size = saturating_usize(102_400.min(total_size));
         let mut buffer = vec![0u8; read_size];
         reader.read_exact(&mut buffer).await?;
 
@@ -186,7 +202,7 @@ impl MetadataInspector {
             {
                 // Found Segment
                 if let Some((_, header_size)) = Self::parse_ebml_element_header(&buffer[pos..]) {
-                    segment_data_start = (pos + header_size) as u64;
+                    segment_data_start = u64::try_from(pos + header_size).unwrap_or(u64::MAX);
                     pos += header_size;
                     break;
                 }
@@ -206,7 +222,7 @@ impl MetadataInspector {
 
                 if let Some((size, header_size)) = Self::parse_ebml_element_header(&buffer[pos..]) {
                     let seek_head_data = &buffer[pos + header_size..];
-                    let seek_head_size = (size as usize).min(seek_head_data.len());
+                    let seek_head_size = saturating_usize(size).min(seek_head_data.len());
 
                     // Parse SeekHead to find Cues offset
                     if let Some(cues_pos) = Self::parse_seek_head(&seek_head_data[..seek_head_size])
@@ -255,7 +271,7 @@ impl MetadataInspector {
         }
 
         let first = data[0];
-        let len = first.leading_zeros() as usize + 1;
+        let len = usize::try_from(first.leading_zeros()).unwrap_or(8) + 1;
 
         if len > 8 || data.len() < len {
             return None;
@@ -279,14 +295,16 @@ impl MetadataInspector {
                 && let Some((size, header_size)) = Self::parse_ebml_element_header(&data[pos..])
             {
                 let seek_data = &data[pos + header_size..];
-                let seek_size = (size as usize).min(seek_data.len());
+                let seek_size = saturating_usize(size).min(seek_data.len());
 
                 // Parse Seek element to find Cues reference
                 if let Some(cues_pos) = Self::parse_seek_element(&seek_data[..seek_size]) {
                     return Some(cues_pos);
                 }
 
-                pos += header_size + size as usize;
+                pos = pos
+                    .saturating_add(header_size)
+                    .saturating_add(saturating_usize(size));
                 continue;
             }
             pos += 1;
@@ -307,15 +325,16 @@ impl MetadataInspector {
                 && let Some((size, header_size)) = Self::parse_ebml_element_header(&data[pos..])
             {
                 let id_data = &data[pos + header_size..];
-                if size as usize <= id_data.len() {
+                let size_usize = saturating_usize(size);
+                if size_usize <= id_data.len() {
                     // Parse the ID bytes
                     let mut id = 0u32;
-                    for &byte in id_data.iter().take(size as usize) {
+                    for &byte in id_data.iter().take(size_usize) {
                         id = (id << 8) | u32::from(byte);
                     }
                     seek_id = Some(id);
                 }
-                pos += header_size + size as usize;
+                pos = pos.saturating_add(header_size).saturating_add(size_usize);
                 continue;
             }
 
@@ -325,14 +344,15 @@ impl MetadataInspector {
                 && let Some((size, header_size)) = Self::parse_ebml_element_header(&data[pos..])
             {
                 let pos_data = &data[pos + header_size..];
-                if size as usize <= pos_data.len() {
+                let size_usize = saturating_usize(size);
+                if size_usize <= pos_data.len() {
                     let mut position = 0u64;
-                    for &byte in pos_data.iter().take(size as usize) {
+                    for &byte in pos_data.iter().take(size_usize) {
                         position = (position << 8) | u64::from(byte);
                     }
                     seek_position = Some(position);
                 }
-                pos += header_size + size as usize;
+                pos = pos.saturating_add(header_size).saturating_add(size_usize);
                 continue;
             }
 
@@ -360,7 +380,7 @@ impl MetadataInspector {
             reader.seek(SeekFrom::Start(cues_offset)).await?;
 
             // Read Cues data (up to 1MB)
-            let read_size = 1_048_576.min(total_size - cues_offset) as usize;
+            let read_size = saturating_usize(1_048_576.min(total_size - cues_offset));
             let mut buffer = vec![0u8; read_size];
             let bytes_read = reader.read(&mut buffer).await?;
             buffer.truncate(bytes_read);
@@ -400,14 +420,15 @@ impl MetadataInspector {
                 && let Some((size, header_size)) = Self::parse_ebml_element_header(&data[pos..])
             {
                 let cue_data = &data[pos + header_size..];
-                let cue_size = (size as usize).min(cue_data.len());
+                let size_usize = saturating_usize(size);
+                let cue_size = size_usize.min(cue_data.len());
 
                 // Parse CuePoint to find CueClusterPosition
                 if let Some(cluster_pos) = Self::parse_cue_point(&cue_data[..cue_size]) {
                     positions.push(cluster_pos);
                 }
 
-                pos += header_size + size as usize;
+                pos = pos.saturating_add(header_size).saturating_add(size_usize);
                 continue;
             }
             pos += 1;
@@ -425,28 +446,30 @@ impl MetadataInspector {
                 && let Some((size, header_size)) = Self::parse_ebml_element_header(&data[pos..])
             {
                 let track_data = &data[pos + header_size..];
-                let track_size = (size as usize).min(track_data.len());
+                let size_usize = saturating_usize(size);
+                let track_size = size_usize.min(track_data.len());
 
                 // Look for CueClusterPosition (0xF1)
-                let mut tpos = 0;
-                while tpos + 1 < track_size {
-                    if track_data[tpos] == 0xF1
+                let mut typos = 0;
+                while typos + 1 < track_size {
+                    if track_data[typos] == 0xF1
                         && let Some((psize, pheader)) =
-                            Self::parse_ebml_element_header(&track_data[tpos..])
+                            Self::parse_ebml_element_header(&track_data[typos..])
                     {
-                        let pdata = &track_data[tpos + pheader..];
-                        if psize as usize <= pdata.len() {
+                        let pdata = &track_data[typos + pheader..];
+                        let psize_usize = saturating_usize(psize);
+                        if psize_usize <= pdata.len() {
                             let mut cluster_pos = 0u64;
-                            for &byte in pdata.iter().take(psize as usize) {
+                            for &byte in pdata.iter().take(psize_usize) {
                                 cluster_pos = (cluster_pos << 8) | u64::from(byte);
                             }
                             return Some(cluster_pos);
                         }
                     }
-                    tpos += 1;
+                    typos += 1;
                 }
 
-                pos += header_size + size as usize;
+                pos = pos.saturating_add(header_size).saturating_add(size_usize);
                 continue;
             }
             pos += 1;
@@ -545,7 +568,7 @@ impl MetadataInspector {
         let start_pos = total_size - check_size;
         reader.seek(SeekFrom::Start(start_pos)).await?;
 
-        let mut buffer = vec![0u8; check_size as usize];
+        let mut buffer = vec![0u8; saturating_usize(check_size)];
         let bytes_read = reader.read(&mut buffer).await?;
         buffer.truncate(bytes_read);
 
@@ -557,7 +580,7 @@ impl MetadataInspector {
                     buffer[i + 2],
                     buffer[i + 3],
                 ]));
-                let global_pos = start_pos + i as u64;
+                let global_pos = start_pos + u64::try_from(i).unwrap_or(u64::MAX);
                 info!(
                     "MetadataInspector: Found 'moov' at end: {} size {}",
                     global_pos, box_size
@@ -584,7 +607,7 @@ impl MetadataInspector {
 
         // Read moov atom
         reader.seek(SeekFrom::Start(moov_offset)).await?;
-        let read_size = moov_size.min(20_000_000) as usize; // Cap at 20MB
+        let read_size = saturating_usize(moov_size.min(20_000_000)); // Cap at 20MB
         let mut moov_data = vec![0u8; read_size];
         let bytes_read = reader.read(&mut moov_data).await?;
         moov_data.truncate(bytes_read);
@@ -638,7 +661,7 @@ impl MetadataInspector {
             for &kf_idx in keyframe_indices.iter().take(20) {
                 // Simple estimation: assume ~1 sample per chunk initially
                 let chunk_idx = if samples_per_chunk.is_empty() {
-                    (kf_idx as usize).saturating_sub(1)
+                    saturating_usize(u64::from(kf_idx)).saturating_sub(1)
                 } else {
                     // More accurate: use stsc data
                     Self::sample_to_chunk(kf_idx, &samples_per_chunk).saturating_sub(1)
@@ -671,7 +694,9 @@ impl MetadataInspector {
             return Vec::new();
         }
 
-        let entry_count = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
+        let entry_count = saturating_usize(u64::from(u32::from_be_bytes([
+            data[12], data[13], data[14], data[15],
+        ])));
         let mut indices = Vec::with_capacity(entry_count.min(100));
 
         let entries_start = 16;
@@ -697,7 +722,9 @@ impl MetadataInspector {
             return Vec::new();
         }
 
-        let entry_count = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
+        let entry_count = saturating_usize(u64::from(u32::from_be_bytes([
+            data[12], data[13], data[14], data[15],
+        ])));
         let entry_size = match format {
             ChunkOffsetFormat::Co64 => 8,
             ChunkOffsetFormat::Stco32 => 4,
@@ -742,7 +769,9 @@ impl MetadataInspector {
             return Vec::new();
         }
 
-        let entry_count = u32::from_be_bytes([data[12], data[13], data[14], data[15]]) as usize;
+        let entry_count = saturating_usize(u64::from(u32::from_be_bytes([
+            data[12], data[13], data[14], data[15],
+        ])));
         let mut entries = Vec::with_capacity(entry_count.min(100));
 
         let entries_start = 16;
@@ -771,7 +800,7 @@ impl MetadataInspector {
 
     fn sample_to_chunk(sample_number: u32, stsc: &[(u32, u32)]) -> usize {
         if stsc.is_empty() {
-            return sample_number as usize;
+            return saturating_usize(u64::from(sample_number));
         }
 
         let mut chunk = 1u32;
@@ -793,6 +822,6 @@ impl MetadataInspector {
             chunk += 1;
         }
 
-        chunk as usize
+        saturating_usize(u64::from(chunk))
     }
 }

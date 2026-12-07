@@ -1,6 +1,6 @@
-//! Async RAR archive operations
+//! Async RAR archive operations.
 //!
-//! Provides async wrappers using tokio::spawn_blocking for non-blocking operations.
+//! Provides async wrappers using `tokio::spawn_blocking` for non-blocking operations.
 
 use std::path::Path;
 use tokio::sync::mpsc;
@@ -13,12 +13,17 @@ use crate::error::{RarError, Result};
 ///
 /// This type wraps the synchronous `RarArchive` and runs all blocking
 /// operations on Tokio's blocking thread pool.
+#[derive(Debug)]
 pub struct AsyncRarArchive {
     inner: Option<RarArchive>,
 }
 
 impl AsyncRarArchive {
-    /// Open a RAR archive asynchronously
+    /// Open a RAR archive asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError`] if opening the archive or joining the blocking task fails.
     ///
     /// # Example
     /// ```no_run
@@ -39,7 +44,11 @@ impl AsyncRarArchive {
         })
     }
 
-    /// Open a RAR archive for listing only
+    /// Open a RAR archive for listing only.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError`] if opening the archive or joining the blocking task fails.
     pub async fn open_for_list(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_owned();
         let archive =
@@ -50,7 +59,11 @@ impl AsyncRarArchive {
         })
     }
 
-    /// Set password for encrypted archives
+    /// Set password for encrypted archives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError`] if the archive is closed, the password is invalid, or the task fails.
     pub async fn set_password(&mut self, password: String) -> Result<()> {
         let mut archive = self.take_inner()?;
 
@@ -64,7 +77,11 @@ impl AsyncRarArchive {
         result
     }
 
-    /// List all entries in the archive
+    /// List all entries in the archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError`] if the archive is closed or listing entries fails.
     pub async fn list_entries(&mut self) -> Result<Vec<RarEntry>> {
         let mut archive = self.take_inner()?;
 
@@ -79,7 +96,11 @@ impl AsyncRarArchive {
         entries
     }
 
-    /// Extract all files to a destination directory
+    /// Extract all files to a destination directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError`] if the archive is closed or extraction fails.
     pub async fn extract_all(&mut self, dest: impl AsRef<Path>) -> Result<()> {
         let mut archive = self.take_inner()?;
         let dest = dest.as_ref().to_owned();
@@ -104,8 +125,16 @@ impl AsyncRarArchive {
         self.inner.take().ok_or(RarError::ArchiveClosed)
     }
 
-    /// Stream an entry's data
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    /// Stream an entry's data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError::ArchiveClosed`] if the inner archive handle was already consumed.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "Async signature kept for API consistency with other AsyncRarArchive methods"
+    )]
     pub async fn stream_entry(&mut self, entry_name: String) -> Result<mpsc::Receiver<Vec<u8>>> {
         let mut archive = self.take_inner()?;
         let (tx, rx) = mpsc::channel(32);
@@ -134,7 +163,11 @@ impl AsyncRarArchive {
     }
 }
 
-/// List entries in a RAR archive without keeping it open
+/// List entries in a RAR archive without keeping it open.
+///
+/// # Errors
+///
+/// Returns [`RarError`] if opening or listing the archive fails.
 pub async fn list_entries(path: impl AsRef<Path>) -> Result<Vec<RarEntry>> {
     let path = path.as_ref().to_owned();
     task::spawn_blocking(move || {
@@ -144,7 +177,11 @@ pub async fn list_entries(path: impl AsRef<Path>) -> Result<Vec<RarEntry>> {
     .await?
 }
 
-/// Extract all files from a RAR archive to a destination
+/// Extract all files from a RAR archive to a destination.
+///
+/// # Errors
+///
+/// Returns [`RarError`] if opening or extracting the archive fails.
 pub async fn extract_all(archive_path: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<()> {
     let archive_path = archive_path.as_ref().to_owned();
     let dest = dest.as_ref().to_owned();
@@ -156,7 +193,11 @@ pub async fn extract_all(archive_path: impl AsRef<Path>, dest: impl AsRef<Path>)
     .await?
 }
 
-/// Extract all files from a password-protected RAR archive
+/// Extract all files from a password-protected RAR archive.
+///
+/// # Errors
+///
+/// Returns [`RarError`] if opening, unlocking, or extracting the archive fails.
 pub async fn extract_all_with_password(
     archive_path: impl AsRef<Path>,
     dest: impl AsRef<Path>,

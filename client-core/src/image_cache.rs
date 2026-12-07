@@ -17,6 +17,7 @@ use crate::ui::{RgbaImage, UiEvent, UiHandle};
 
 type ImageEntry = RgbaImage;
 type RefreshFn = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+type PendingImageWaiters = Mutex<HashMap<String, Vec<oneshot::Sender<Result<ImageEntry, String>>>>>;
 
 #[derive(Clone)]
 enum DownloadState {
@@ -35,9 +36,7 @@ static DECODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static REFRESH_CALLBACK: OnceLock<RefreshFn> = OnceLock::new();
 static UI_HANDLE: OnceLock<Mutex<Option<UiHandle>>> = OnceLock::new();
 static REFRESH_URLS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-static PENDING_IMAGE_WAITERS: OnceLock<
-    Mutex<HashMap<String, Vec<oneshot::Sender<Result<ImageEntry, String>>>>>,
-> = OnceLock::new();
+static PENDING_IMAGE_WAITERS: OnceLock<PendingImageWaiters> = OnceLock::new();
 static READY_CACHE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static MAINTENANCE_STARTED: AtomicBool = AtomicBool::new(false);
@@ -46,8 +45,9 @@ const MEMORY_CAPACITY_BYTES: u64 = 32 * 1024 * 1024;
 const REQUIRED_IMAGE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
 const REQUIRED_IMAGE_IDLE_TTL: Duration = Duration::from_secs(60);
 const DISK_CAPACITY_BYTES: u64 = 1536 * 1024 * 1024;
-const DISK_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const DISK_TTL: Duration = Duration::from_hours(30 * 24);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_BYTES_U64: u64 = 16 * 1024 * 1024;
 const MAX_DECODE_WIDTH: u32 = 1920;
 const MAX_DECODE_HEIGHT: u32 = 1920;
 const MAX_CONCURRENT_DOWNLOADS: usize = 8;
@@ -79,26 +79,26 @@ pub fn set_ui_handle(ui: UiHandle) {
 }
 
 pub fn get_poster_image(url: Option<&Url>) -> Option<RgbaImage> {
-    url.and_then(|url| get_image(url.as_str(), true))
+    url.and_then(|url| get_image(url.as_str(), CacheMissBehavior::FetchOnMiss))
 }
 
 /// Returns an already-decoded image without initiating I/O.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn get_cached_image(url: Option<&Url>) -> Option<RgbaImage> {
-    url.and_then(|url| get_image(url.as_str(), false))
+    url.and_then(|url| get_image(url.as_str(), CacheMissBehavior::CachedOnly))
 }
 
 pub fn get_cached_image_url(url: &str) -> Option<RgbaImage> {
     if url.is_empty() {
         None
     } else {
-        get_image(url, false)
+        get_image(url, CacheMissBehavior::CachedOnly)
     }
 }
 
 pub fn request_image(url: &str) {
     if !url.is_empty() {
-        let _ = get_image(url, true);
+        let _ = get_image(url, CacheMissBehavior::FetchOnMiss);
     }
 }
 
@@ -107,7 +107,7 @@ pub async fn request_image_async(url: String) -> Result<RgbaImage, String> {
     if url.is_empty() {
         return Err("empty image URL".to_owned());
     }
-    if let Some(buffer) = get_image(&url, false) {
+    if let Some(buffer) = get_image(&url, CacheMissBehavior::CachedOnly) {
         return Ok(buffer);
     }
     let (tx, rx) = oneshot::channel();
@@ -116,7 +116,7 @@ pub async fn request_image_async(url: String) -> Result<RgbaImage, String> {
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(buffer) = get_image(&url, false) {
+        if let Some(buffer) = get_image(&url, CacheMissBehavior::CachedOnly) {
             return Ok(buffer);
         }
         if let Some(DownloadState::Failed { retry_at, .. }) = download_state().get(&url)
@@ -130,24 +130,31 @@ pub async fn request_image_async(url: String) -> Result<RgbaImage, String> {
 
     match rx.await {
         Ok(result) => result,
-        Err(_) => get_image(&url, false).ok_or_else(|| "image request cancelled".to_owned()),
+        Err(_) => get_image(&url, CacheMissBehavior::CachedOnly)
+            .ok_or_else(|| "image request cancelled".to_owned()),
     }
 }
 
-fn get_image(url: &str, request_on_miss: bool) -> Option<RgbaImage> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheMissBehavior {
+    FetchOnMiss,
+    CachedOnly,
+}
+
+fn get_image(url: &str, on_miss: CacheMissBehavior) -> Option<RgbaImage> {
     if let Some(buffer) = required_image_cache().get(url) {
         crate::performance::counters().record_image_memory_hit();
         return Some(buffer);
     }
     if let Some(buffer) = image_cache().get(url) {
         crate::performance::counters().record_image_memory_hit();
-        if request_on_miss {
+        if on_miss == CacheMissBehavior::FetchOnMiss {
             required_image_cache().insert(url.to_owned(), buffer.clone());
         }
         return Some(buffer);
     }
 
-    if request_on_miss {
+    if on_miss == CacheMissBehavior::FetchOnMiss {
         schedule_fetch(url.to_owned());
     }
 
@@ -175,7 +182,7 @@ fn image_cache() -> &'static Cache<String, ImageEntry> {
             .weigher(|_key: &String, value: &ImageEntry| {
                 value.width.saturating_mul(value.height).saturating_mul(4)
             })
-            .time_to_idle(Duration::from_secs(10 * 60))
+            .time_to_idle(Duration::from_mins(10))
             .build()
     })
 }
@@ -184,7 +191,7 @@ fn download_state() -> &'static Cache<String, DownloadState> {
     DOWNLOAD_STATE.get_or_init(|| {
         Cache::builder()
             .max_capacity(10_000)
-            .time_to_idle(Duration::from_secs(30 * 60))
+            .time_to_idle(Duration::from_mins(30))
             .build()
     })
 }
@@ -245,7 +252,7 @@ fn schedule_fetch(url: String) {
     let workers_to_start = {
         let mut queue = fetch_queue()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.jobs.push_back(FetchJob {
             url,
             previous_attempts,
@@ -269,14 +276,12 @@ async fn fetch_worker() {
         let job = {
             let mut queue = fetch_queue()
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match queue.jobs.pop_front() {
-                Some(job) => job,
-                None => {
-                    queue.active_workers = queue.active_workers.saturating_sub(1);
-                    return;
-                }
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(job) = queue.jobs.pop_front() else {
+                queue.active_workers = queue.active_workers.saturating_sub(1);
+                return;
+            };
+            job
         };
         process_fetch(job).await;
     }
@@ -296,7 +301,7 @@ async fn process_fetch(job: FetchJob) {
             required_image_cache().insert(job.url.clone(), buffer.clone());
             image_cache().insert(job.url.clone(), buffer.clone());
             download_state().invalidate(&job.url);
-            resolve_pending_waiters(&job.url, Ok(buffer));
+            resolve_pending_waiters(&job.url, &Ok(buffer));
             notify_ui_refresh(job.url);
         }
         Err(error) => {
@@ -310,7 +315,7 @@ async fn process_fetch(job: FetchJob) {
                     retry_at: Instant::now() + Duration::from_secs(backoff_seconds),
                 },
             );
-            resolve_pending_waiters(&job.url, Err(error.clone()));
+            resolve_pending_waiters(&job.url, &Err(error.clone()));
             tracing::warn!(
                 url = %sanitized_url_for_log(&job.url),
                 %error,
@@ -322,20 +327,21 @@ async fn process_fetch(job: FetchJob) {
 }
 
 fn sanitized_url_for_log(raw: &str) -> String {
-    url::Url::parse(raw)
-        .map(|parsed| format!("{}/<redacted>", parsed.origin().ascii_serialization()))
-        .unwrap_or_else(|_| "<invalid-url>".to_owned())
+    url::Url::parse(raw).map_or_else(
+        |_| "<invalid-url>".to_owned(),
+        |parsed| format!("{}/<redacted>", parsed.origin().ascii_serialization()),
+    )
 }
 
 #[tracing::instrument(skip_all)]
 async fn load_from_disk(url: &str) -> Option<ImageEntry> {
-    let _permit = disk_semaphore().clone().acquire_owned().await.ok()?;
+    let _permit = Arc::clone(disk_semaphore()).acquire_owned().await.ok()?;
     let path = cache_path(url);
     let bytes = tokio::task::spawn_blocking(move || {
         let mut file = std::fs::File::open(&path).ok()?;
         let metadata = file.metadata().ok()?;
         let age = metadata.modified().ok()?.elapsed().ok()?;
-        if age > DISK_TTL || metadata.len() > MAX_RESPONSE_BYTES as u64 {
+        if age > DISK_TTL || metadata.len() > MAX_RESPONSE_BYTES_U64 {
             drop(file);
             let _ = std::fs::remove_file(&path);
             return None;
@@ -354,8 +360,7 @@ async fn load_from_disk(url: &str) -> Option<ImageEntry> {
 
 #[tracing::instrument(skip_all)]
 async fn download_and_cache(url: &str) -> Result<ImageEntry, String> {
-    let _permit = network_semaphore()
-        .clone()
+    let _permit = Arc::clone(network_semaphore())
         .acquire_owned()
         .await
         .map_err(|_| "image network queue closed".to_owned())?;
@@ -398,7 +403,7 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
 
         if response
             .content_length()
-            .is_some_and(|size| size > MAX_RESPONSE_BYTES as u64)
+            .is_some_and(|size| size > MAX_RESPONSE_BYTES_U64)
         {
             return Err(format!("image exceeds {MAX_RESPONSE_BYTES} byte limit"));
         }
@@ -412,7 +417,12 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
             return Err(format!("unsupported image content type: {content_type}"));
         }
 
-        let mut body = Vec::with_capacity(response.content_length().unwrap_or(0) as usize);
+        let initial_cap = response
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(0)
+            .min(MAX_RESPONSE_BYTES);
+        let mut body = Vec::with_capacity(initial_cap);
         let mut stream = response.bytes_stream();
         let mut failed = None;
         while let Some(chunk) = stream.next().await {
@@ -437,7 +447,7 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
         if !body.is_empty() {
             return Ok(body);
         }
-        last_error = "empty image response".to_owned();
+        "empty image response".clone_into(&mut last_error);
     }
 
     Err(last_error)
@@ -445,8 +455,7 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
 
 #[tracing::instrument(skip_all, fields(size = bytes.len()))]
 async fn decode(bytes: Vec<u8>) -> Result<(ImageEntry, Vec<u8>), String> {
-    let _permit = decode_semaphore()
-        .clone()
+    let _permit = Arc::clone(decode_semaphore())
         .acquire_owned()
         .await
         .map_err(|_| "image decode queue closed".to_owned())?;
@@ -470,10 +479,14 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
     // Decode posters straight into Slint's backing allocation instead of building
     // an intermediate `DynamicImage` and copying out of it. Posters are already
     // small, so only the oversized fallback below needs to resize.
-    if width <= MAX_DECODE_WIDTH && height <= MAX_DECODE_HEIGHT {
+    if width <= MAX_DECODE_WIDTH
+        && height <= MAX_DECODE_HEIGHT
+        && let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height))
+    {
+        let pixel_count = w * h;
         match decoder.color_type() {
             image::ColorType::Rgba8 => {
-                let mut rgba = vec![0u8; width as usize * height as usize * 4];
+                let mut rgba = vec![0u8; pixel_count * 4];
                 decoder
                     .read_image(&mut rgba)
                     .map_err(|error| error.to_string())?;
@@ -484,16 +497,16 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
             // one pass, avoiding the generic decode path's alpha-conversion and its
             // extra full-image copy.
             image::ColorType::Rgb8 => {
-                let mut rgb = vec![0u8; width as usize * height as usize * 3];
+                let mut rgb = vec![0u8; pixel_count * 3];
                 decoder
                     .read_image(&mut rgb)
                     .map_err(|error| error.to_string())?;
-                let mut rgba = vec![0u8; width as usize * height as usize * 4];
-                let (rgb_pixels, rgb_remainder) = rgb.as_chunks::<3>();
-                debug_assert!(rgb_remainder.is_empty());
-                let (rgba_pixels, rgba_remainder) = rgba.as_chunks_mut::<4>();
-                debug_assert!(rgba_remainder.is_empty());
-                for (src, dst) in rgb_pixels.iter().zip(rgba_pixels) {
+                let mut rgba = vec![0u8; pixel_count * 4];
+                let (src_chunks, src_rem) = rgb.as_chunks::<3>();
+                debug_assert_eq!(src_rem.len(), 0);
+                let (dst_chunks, dst_rem) = rgba.as_chunks_mut::<4>();
+                debug_assert_eq!(dst_rem.len(), 0);
+                for (src, dst) in src_chunks.iter().zip(dst_chunks) {
                     dst[..3].copy_from_slice(src);
                     dst[3] = 255;
                 }
@@ -621,7 +634,7 @@ fn ensure_cache_dir(path: &Path) -> std::io::Result<()> {
     let ready_dirs = READY_CACHE_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
     if ready_dirs
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(path)
     {
         return Ok(());
@@ -630,7 +643,7 @@ fn ensure_cache_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     ready_dirs
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(path.to_owned());
     Ok(())
 }
@@ -690,7 +703,7 @@ fn maintain_disk_cache() -> std::io::Result<()> {
     Ok(())
 }
 
-fn resolve_pending_waiters(url: &str, result: Result<ImageEntry, String>) {
+fn resolve_pending_waiters(url: &str, result: &Result<ImageEntry, String>) {
     let waiters = PENDING_IMAGE_WAITERS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -707,7 +720,7 @@ fn notify_ui_refresh(url: String) {
     REFRESH_URLS
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(url);
 
     if REFRESH_PENDING
@@ -749,7 +762,7 @@ fn drain_refresh_urls() -> Vec<String> {
     REFRESH_URLS
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .drain()
         .collect()
 }
@@ -759,7 +772,7 @@ fn finish_ui_refresh() {
     let has_pending_urls = !REFRESH_URLS
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_empty();
     if has_pending_urls
         && REFRESH_PENDING

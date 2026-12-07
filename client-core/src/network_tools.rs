@@ -36,6 +36,11 @@ pub enum NetworkToolError {
     ResponseTooLarge,
 }
 
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "network throughput is an approximate floating-point display metric"
+)]
 pub async fn run_speed_test(
     disclosure: SpeedTestDisclosure,
 ) -> Result<SpeedTestResult, NetworkToolError> {
@@ -66,7 +71,8 @@ pub async fn run_speed_test(
         .await
         .map_err(|_| NetworkToolError::Unavailable)?
     {
-        bytes_received = bytes_received.saturating_add(chunk.len() as u64);
+        bytes_received =
+            bytes_received.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if bytes_received > MAX_BYTES {
             return Err(NetworkToolError::ResponseTooLarge);
         }

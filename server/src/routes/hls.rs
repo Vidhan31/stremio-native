@@ -193,7 +193,7 @@ pub(crate) async fn probe_by_url(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load engine: {}", e),
+                format!("Failed to load engine: {e}"),
             )
                 .into_response();
         }
@@ -212,7 +212,7 @@ pub(crate) async fn probe_by_url(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Probe failed: {}", e),
+                format!("Probe failed: {e}"),
             )
                 .into_response();
         }
@@ -222,7 +222,7 @@ pub(crate) async fn probe_by_url(
     tracing::info!(
         info_hash = %info_hash,
         file_idx,
-        elapsed_ms = elapsed.as_millis() as u64,
+        elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         "HLS probe request completed"
     );
 
@@ -259,7 +259,7 @@ pub(crate) async fn master_playlist_by_url(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load engine: {}", e),
+                format!("Failed to load engine: {e}"),
             )
                 .into_response();
         }
@@ -282,7 +282,7 @@ pub(crate) async fn master_playlist_by_url(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Probe failed: {}", e),
+                format!("Probe failed: {e}"),
             )
                 .into_response();
         }
@@ -324,7 +324,7 @@ pub(crate) async fn get_master_playlist(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load engine: {}", e),
+                format!("Failed to load engine: {e}"),
             )
                 .into_response();
         }
@@ -396,7 +396,6 @@ pub(crate) async fn handle_hls_resource(
         if let Some(segment) = hls_v2_segment_alias(&resource) {
             return get_segment(
                 State(state),
-                _headers,
                 real_info_hash,
                 real_file_idx,
                 segment,
@@ -409,7 +408,7 @@ pub(crate) async fn handle_hls_resource(
             return compat::unsupported("hlsv2 fMP4 media segments");
         }
 
-        if resource.ends_with(".m3u8") {
+        if has_extension_ci(&resource, "m3u8") {
             return get_stream_playlist(
                 State(state),
                 real_info_hash,
@@ -426,18 +425,10 @@ pub(crate) async fn handle_hls_resource(
     // Parse file_idx - default to 0 if non-numeric (e.g., "subtitle4", "audio-1")
     let file_idx: usize = file_idx_str.parse().unwrap_or(0);
 
-    if resource.ends_with(".m3u8") {
+    if has_extension_ci(&resource, "m3u8") {
         get_stream_playlist(State(state), info_hash, file_idx, resource, raw_query).await
     } else {
-        get_segment(
-            State(state),
-            _headers,
-            info_hash,
-            file_idx,
-            resource,
-            raw_query,
-        )
-        .await
+        get_segment(State(state), info_hash, file_idx, resource, raw_query).await
     }
 }
 
@@ -450,17 +441,9 @@ pub(crate) async fn handle_hls_fmp4_segment(
 ) -> Response {
     let file_idx: usize = file_idx_str.parse().unwrap_or(0);
     // Combine track and segment into resource path format expected by get_segment
-    let resource = format!("{}/{}", track, segment);
+    let resource = format!("{track}/{segment}");
 
-    get_segment(
-        State(state),
-        _headers,
-        info_hash,
-        file_idx,
-        resource,
-        raw_query,
-    )
-    .await
+    get_segment(State(state), info_hash, file_idx, resource, raw_query).await
 }
 
 async fn get_stream_playlist(
@@ -475,7 +458,7 @@ async fn get_stream_playlist(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load engine: {}", e),
+                format!("Failed to load engine: {e}"),
             )
                 .into_response();
         }
@@ -532,7 +515,6 @@ async fn get_stream_playlist(
 
 async fn get_segment(
     State(state): State<AppState>,
-    _headers: axum::http::HeaderMap,
     info_hash: String,
     file_idx: usize,
     segment: String,
@@ -544,7 +526,7 @@ async fn get_segment(
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to load engine: {}", e),
+                format!("Failed to load engine: {e}"),
             )
                 .into_response();
         }
@@ -570,8 +552,8 @@ async fn get_segment(
     let is_fully_downloaded = if engine.handle.manages_playback_lifecycle() {
         engine.handle.is_file_complete(file_idx).await
     } else {
-        let stats = engine.handle.stats().await;
-        stats
+        let engine_stats = engine.handle.stats().await;
+        engine_stats
             .files
             .get(file_idx)
             .is_some_and(|f| f.progress >= 0.99)
@@ -593,9 +575,8 @@ async fn get_segment(
     };
 
     let segments = enginefs::hls::HlsEngine::get_segments(probe.duration);
-    let (start, duration) = match segments.get(seg_index) {
-        Some(&s) => s,
-        None => return (StatusCode::NOT_FOUND, "Segment out of bounds").into_response(),
+    let Some(&(start, duration)) = segments.get(seg_index) else {
+        return (StatusCode::NOT_FOUND, "Segment out of bounds").into_response();
     };
 
     // Get transcode_profile from settings and probe available hardware accelerators
@@ -611,105 +592,23 @@ async fn get_segment(
         transcode_profile.as_deref(),
     );
     config.is_high_bit_depth = probe.has_high_bit_depth_video();
-    // Dispatch to video or audio transcoding based on segment type
-    let mut child = if let Some(audio_idx) = audio_track_idx {
-        // Audio-only segment
-        tracing::debug!(
-            "Transcoding audio segment: track={}, segment={}, start={:.2}s, input={}",
-            audio_idx,
-            seg_index,
-            start,
-            transcode_input_path
-        );
-        match enginefs::hls::HlsEngine::transcode_audio_segment(
-            &transcode_input_path,
-            start,
-            duration,
-            audio_idx,
-            &config,
-        ) {
-            Ok(c) => c,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        }
-    } else {
-        // Video-only segment
-        tracing::debug!(
-            "Transcoding video segment: segment={}, start={:.2}s",
-            seg_index,
-            start
-        );
 
-        match enginefs::hls::HlsEngine::transcode_video_segment(
-            &transcode_input_path,
-            start,
-            duration,
-            &config,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                if config.uses_hardware_encoder() {
-                    tracing::warn!(error = %e, "Hardware transcoding spawn failed, falling back to software");
-                    config.force_software_encoder("hardware spawn failed");
-                    match enginefs::hls::HlsEngine::transcode_video_segment(
-                        &transcode_input_path,
-                        start,
-                        duration,
-                        &config,
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                                .into_response();
-                        }
-                    }
-                } else {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-                }
-            }
-        }
+    let child = match spawn_segment_transcode(
+        &transcode_input_path,
+        start,
+        duration,
+        seg_index,
+        audio_track_idx,
+        &mut config,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(msg) => return (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response(),
     };
 
-    // If using hardware encoder, verify the process did not crash immediately during startup
-    if audio_track_idx.is_none() && config.uses_hardware_encoder() {
-        let mut startup_failed = false;
-        for _ in 0..10 {
-            match child.inner.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        startup_failed = true;
-                    }
-                    break;
-                }
-                Ok(None) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                Err(_) => {
-                    startup_failed = true;
-                    break;
-                }
-            }
-        }
-
-        if startup_failed {
-            tracing::warn!("Hardware transcoding crashed on startup, retrying with software");
-            config.force_software_encoder("hardware process crashed on startup");
-            child = match enginefs::hls::HlsEngine::transcode_video_segment(
-                &transcode_input_path,
-                start,
-                duration,
-                &config,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-                }
-            };
-        }
-    }
-
-    let stdout = match enginefs::hls::TranscodeStream::new(child) {
-        Some(s) => s,
-        None => return (StatusCode::INTERNAL_SERVER_ERROR, "No stdout").into_response(),
+    let Some(stdout) = enginefs::hls::TranscodeStream::new(child) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "No stdout").into_response();
     };
 
     let stream = ReaderStream::new(stdout);
@@ -737,13 +636,100 @@ async fn get_segment(
         .into_response()
 }
 
+async fn spawn_segment_transcode(
+    transcode_input_path: &str,
+    start: f64,
+    duration: f64,
+    seg_index: usize,
+    audio_track_idx: Option<usize>,
+    config: &mut enginefs::hls::TranscodeConfig,
+) -> Result<enginefs::hls::TranscodeProcess, String> {
+    let mut child = if let Some(audio_idx) = audio_track_idx {
+        tracing::debug!(
+            "Transcoding audio segment: track={}, segment={}, start={:.2}s, input={}",
+            audio_idx,
+            seg_index,
+            start,
+            transcode_input_path
+        );
+        enginefs::hls::HlsEngine::transcode_audio_segment(
+            transcode_input_path,
+            start,
+            duration,
+            audio_idx,
+            config,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        tracing::debug!(
+            "Transcoding video segment: segment={}, start={:.2}s",
+            seg_index,
+            start
+        );
+        match enginefs::hls::HlsEngine::transcode_video_segment(
+            transcode_input_path,
+            start,
+            duration,
+            config,
+        ) {
+            Ok(c) => c,
+            Err(e) if config.uses_hardware_encoder() => {
+                tracing::warn!(error = %e, "Hardware transcoding spawn failed, falling back to software");
+                config.force_software_encoder("hardware spawn failed");
+                enginefs::hls::HlsEngine::transcode_video_segment(
+                    transcode_input_path,
+                    start,
+                    duration,
+                    config,
+                )
+                .map_err(|err| err.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+
+    if audio_track_idx.is_none() && config.uses_hardware_encoder() {
+        let mut startup_failed = false;
+        for _ in 0..10 {
+            match child.inner.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        startup_failed = true;
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(_) => {
+                    startup_failed = true;
+                    break;
+                }
+            }
+        }
+
+        if startup_failed {
+            tracing::warn!("Hardware transcoding crashed on startup, retrying with software");
+            config.force_software_encoder("hardware process crashed on startup");
+            child = enginefs::hls::HlsEngine::transcode_video_segment(
+                transcode_input_path,
+                start,
+                duration,
+                config,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(child)
+}
+
 pub(crate) async fn get_probe(
     State(state): State<AppState>,
     Path((info_hash, file_idx)): Path<(String, usize)>,
 ) -> Response {
-    let engine = match state.stream_engine().get_engine(&info_hash).await {
-        Some(e) => e,
-        None => return (StatusCode::NOT_FOUND, "Engine not found").into_response(),
+    let Some(engine) = state.stream_engine().get_engine(&info_hash).await else {
+        return (StatusCode::NOT_FOUND, "Engine not found").into_response();
     };
 
     state
@@ -773,7 +759,7 @@ async fn resolve_hls_file_idx<H: TorrentHandle>(
 ) -> Result<usize, String> {
     let filters = url::Url::parse(media_url)
         .ok()
-        .map_or_default(|url| compat::query_values(url.query(), "f"));
+        .map_or_else(Vec::new, |url| compat::query_values(url.query(), "f"));
     let files = engine.handle.get_files().await;
     let candidates = files
         .iter()
@@ -796,9 +782,8 @@ pub(crate) async fn get_tracks_by_url(
         .unwrap_or(url);
 
     if let Some((info_hash, file_idx)) = parse_tracks_path(&decoded) {
-        let engine = match state.stream_engine().get_engine(&info_hash).await {
-            Some(engine) => engine,
-            None => return (StatusCode::NOT_FOUND, "Engine not found").into_response(),
+        let Some(engine) = state.stream_engine().get_engine(&info_hash).await else {
+            return (StatusCode::NOT_FOUND, "Engine not found").into_response();
         };
 
         state
@@ -822,9 +807,8 @@ pub(crate) async fn get_tracks_by_url(
         }
     };
 
-    let engine = match state.stream_engine().get_engine(&info_hash).await {
-        Some(engine) => engine,
-        None => return Json(Vec::<enginefs::hls::VideoStream>::new()).into_response(),
+    let Some(engine) = state.stream_engine().get_engine(&info_hash).await else {
+        return Json(Vec::<enginefs::hls::VideoStream>::new()).into_response();
     };
     let file_idx = match resolve_hls_file_idx(&engine, &requested_idx, &media_url).await {
         Ok(idx) => idx,
@@ -893,20 +877,12 @@ pub(crate) async fn hls_v2_resource(
 
     if resource == "init.mp4" || resource.starts_with("segment") {
         if let Some(segment) = hls_v2_segment_alias(&resource) {
-            return get_segment(
-                State(state),
-                headers,
-                info_hash,
-                file_idx,
-                segment,
-                raw_query.0,
-            )
-            .await;
+            return get_segment(State(state), info_hash, file_idx, segment, raw_query.0).await;
         }
         return compat::unsupported("hlsv2 fMP4 media segments");
     }
 
-    if !resource.ends_with(".m3u8") {
+    if !has_extension_ci(&resource, "m3u8") {
         return (StatusCode::NOT_FOUND, "HLS resource not found").into_response();
     }
 
@@ -992,10 +968,9 @@ pub(crate) async fn legacy_hls_resource(
         resource if resource.starts_with("mp4stream") => {
             compat::unsupported("legacy HLS MP4 segments")
         }
-        resource if resource.ends_with(".ts") => {
+        resource if has_extension_ci(resource, "ts") => {
             get_segment(
                 State(state),
-                headers,
                 info_hash,
                 file_idx,
                 resource.to_string(),
@@ -1053,7 +1028,7 @@ pub(crate) async fn legacy_hls_segment(
     }
 
     if variant == "stream" || variant.starts_with("stream-") || variant.starts_with("stream-q-") {
-        return get_segment(State(state), headers, info_hash, file_idx, seg, raw_query.0).await;
+        return get_segment(State(state), info_hash, file_idx, seg, raw_query.0).await;
     }
 
     compat::unsupported("legacy HLS segment variant")
@@ -1087,7 +1062,7 @@ async fn resolve_legacy_file_idx(
             Box::new(
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to load engine: {}", e),
+                    format!("Failed to load engine: {e}"),
                 )
                     .into_response(),
             )
@@ -1097,13 +1072,20 @@ async fn resolve_legacy_file_idx(
         .map_err(|err| Box::new((StatusCode::NOT_FOUND, err).into_response()))
 }
 
+fn has_extension_ci(path: &str, ext: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
 fn legacy_stream_playlist(resource: &str) -> bool {
-    resource.ends_with(".m3u8")
+    has_extension_ci(resource, "m3u8")
         && (resource.starts_with("stream-") || resource.starts_with("stream-q-"))
 }
 
 fn hls_v2_segment_alias(resource: &str) -> Option<String> {
-    if !resource.ends_with(".ts") {
+    if !has_extension_ci(resource, "ts") {
         return None;
     }
     let segment = resource.strip_prefix("segment").unwrap_or(resource);

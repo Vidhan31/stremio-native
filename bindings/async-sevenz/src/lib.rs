@@ -1,4 +1,10 @@
-#![allow(unreachable_pub, clippy::unwrap_used)]
+//! Async Rust bindings for 7-Zip (`async-sevenz`).
+
+#![allow(
+    unreachable_pub,
+    clippy::unwrap_used,
+    reason = "Re-exports FFI module items and uses unwrap in tests"
+)]
 
 mod ffi;
 
@@ -14,11 +20,16 @@ use tokio::task;
 // and shared stream reader context would cause data races.
 unsafe impl Send for ffi::SevenZArchive {}
 
+/// Metadata for an entry inside a 7-Zip archive.
 #[derive(Debug, Clone)]
 pub struct ArchiveEntry {
+    /// Entry path inside the archive.
     pub name: String,
+    /// Uncompressed size in bytes.
     pub size: u64,
+    /// Whether this entry is a directory.
     pub is_dir: bool,
+    /// Zero-based entry index within the archive.
     pub index: u32,
 }
 
@@ -42,8 +53,15 @@ impl Drop for NativeArchive {
     }
 }
 
+/// Async handle to an opened 7-Zip archive.
 pub struct SevenZ {
     inner: Arc<Mutex<NativeArchive>>,
+}
+
+impl std::fmt::Debug for SevenZ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SevenZ").finish_non_exhaustive()
+    }
 }
 
 // SAFETY: SevenZ wraps an Arc<Mutex<NativeArchive>> and can be moved across threads.
@@ -51,6 +69,15 @@ pub struct SevenZ {
 unsafe impl Send for SevenZ {}
 
 impl SevenZ {
+    /// Opens a 7-Zip archive from an async seekable reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the native archive fails to open or the blocking task fails.
+    #[expect(
+        clippy::as_conversions,
+        reason = "Transfers pointer addresses as usize across spawn_blocking boundary"
+    )]
     pub async fn open<R>(mut reader: R) -> Result<Self, Box<dyn std::error::Error + Send + Sync>>
     where
         R: AsyncRead + AsyncSeek + Unpin + Send + 'static,
@@ -63,7 +90,7 @@ impl SevenZ {
             while let Some((req, resp_tx)) = rx.recv().await {
                 match req {
                     ReaderRequest::Read(size) => {
-                        let mut buf = vec![0u8; size as usize];
+                        let mut buf = vec![0u8; usize::try_from(size).unwrap_or(usize::MAX)];
                         let result = reader.read(&mut buf).await;
                         match result {
                             Ok(n) => {
@@ -77,7 +104,13 @@ impl SevenZ {
                     }
                     ReaderRequest::Seek(offset, origin) => {
                         let seek_from = match origin {
-                            0 => std::io::SeekFrom::Start(offset as u64),
+                            0 => {
+                                let Ok(pos) = u64::try_from(offset) else {
+                                    let _ = resp_tx.send(ReaderResponse::Error);
+                                    continue;
+                                };
+                                std::io::SeekFrom::Start(pos)
+                            }
                             1 => std::io::SeekFrom::Current(offset),
                             2 => std::io::SeekFrom::End(offset),
                             _ => {
@@ -134,6 +167,11 @@ impl SevenZ {
         })
     }
 
+    /// Lists all entries in the archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the archive mutex is poisoned or the blocking task fails.
     pub async fn entries(
         &mut self,
     ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error + Send + Sync>> {
@@ -146,38 +184,47 @@ impl SevenZ {
             let archive = guard.archive;
 
             // SAFETY: guard holds mutual exclusion on the valid SevenZArchive pointer.
-            unsafe {
-                let count = ffi::GetArchiveItemCount(archive).0;
-                let mut entries = Vec::with_capacity(count as usize);
+            let count = unsafe { ffi::GetArchiveItemCount(archive).0 };
+            let mut entries = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
 
-                for i in 0..count {
-                    let name_ptr = ffi::GetArchiveItemName(archive, autocxx::c_uint(i));
-                    let name = if name_ptr.is_null() {
-                        format!("{i}")
-                    } else {
-                        let c_str = CStr::from_ptr(name_ptr);
-                        let s = c_str.to_string_lossy().to_string();
-                        ffi::FreeString(name_ptr);
-                        s
-                    };
+            for i in 0..count {
+                // SAFETY: archive is valid and `i < count`.
+                let name_ptr = unsafe { ffi::GetArchiveItemName(archive, autocxx::c_uint(i)) };
+                let name = if name_ptr.is_null() {
+                    format!("{i}")
+                } else {
+                    // SAFETY: `name_ptr` is a non-null C string allocated by `GetArchiveItemName`.
+                    let s = unsafe { CStr::from_ptr(name_ptr) }
+                        .to_string_lossy()
+                        .to_string();
+                    // SAFETY: `name_ptr` is freed once after copying.
+                    unsafe { ffi::FreeString(name_ptr) };
+                    s
+                };
 
-                    let is_dir =
-                        ffi::IsArchiveItemFolder(archive, autocxx::c_uint(i)) != autocxx::c_int(0);
-                    let size = ffi::GetArchiveItemSize(archive, autocxx::c_uint(i)).0;
+                // SAFETY: archive is valid and `i < count`.
+                let is_dir = unsafe { ffi::IsArchiveItemFolder(archive, autocxx::c_uint(i)) }
+                    != autocxx::c_int(0);
+                // SAFETY: archive is valid and `i < count`.
+                let size = unsafe { ffi::GetArchiveItemSize(archive, autocxx::c_uint(i)).0 };
 
-                    entries.push(ArchiveEntry {
-                        name,
-                        size,
-                        is_dir,
-                        index: i,
-                    });
-                }
-                Ok(entries)
+                entries.push(ArchiveEntry {
+                    name,
+                    size,
+                    is_dir,
+                    index: i,
+                });
             }
+            Ok(entries)
         })
         .await?
     }
 
+    /// Looks up the entry index for `name`, if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` contains NUL bytes, the mutex is poisoned, or the task fails.
     pub async fn get_entry_index(
         &mut self,
         name: &str,
@@ -192,20 +239,17 @@ impl SevenZ {
             let archive = guard.archive;
 
             // SAFETY: archive is valid and name_c is a valid null-terminated C string.
-            unsafe {
-                let idx = ffi::GetArchiveItemIndex(archive, name_c.as_ptr());
-                let idx_val = idx.0;
-                if idx_val >= 0 {
-                    Ok(Some(idx_val as u32))
-                } else {
-                    Ok(None)
-                }
-            }
+            let idx = unsafe { ffi::GetArchiveItemIndex(archive, name_c.as_ptr()) };
+            Ok(u32::try_from(idx.0).ok())
         })
         .await?
     }
 
-    /// Get the uncompressed size of an entry by its index
+    /// Gets the uncompressed size of an entry by its index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the archive mutex is poisoned or the blocking task fails.
     pub async fn get_entry_size(
         &mut self,
         index: u32,
@@ -246,23 +290,35 @@ pub unsafe extern "C" fn rust_write_cb(
     size: autocxx::c_uint,
     processed: *mut autocxx::c_uint,
 ) -> autocxx::c_int {
-    // SAFETY: Caller contract requires ctx points to a live RustWriterContext and buf has size bytes.
-    unsafe {
-        let ctx = &mut *ctx.cast::<RustWriterContext>();
-        let buf_slice = std::slice::from_raw_parts(buf.cast::<u8>(), size.0 as usize);
-        match ctx.writer.write_all(buf_slice) {
-            Ok(()) => {
-                if !processed.is_null() {
+    // SAFETY: Caller contract requires ctx points to a live RustWriterContext.
+    let ctx = unsafe { &mut *ctx.cast::<RustWriterContext>() };
+    // SAFETY: Caller contract requires buf is readable for `size` bytes.
+    let buf_slice = unsafe {
+        std::slice::from_raw_parts(
+            buf.cast::<u8>(),
+            usize::try_from(size.0).unwrap_or(usize::MAX),
+        )
+    };
+    match ctx.writer.write_all(buf_slice) {
+        Ok(()) => {
+            if !processed.is_null() {
+                // SAFETY: Caller contract requires non-null `processed` to be writable.
+                unsafe {
                     *processed = size;
                 }
-                autocxx::c_int(0)
             }
-            Err(_) => autocxx::c_int(1),
+            autocxx::c_int(0)
         }
+        Err(_) => autocxx::c_int(1),
     }
 }
 
 impl SevenZ {
+    /// Extracts the entry at `index` into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if extraction fails, the mutex is poisoned, or the task fails.
     pub async fn extract<W>(
         &mut self,
         index: u32,
