@@ -14,3 +14,6 @@
   - `app/`: Legacy Slint UI. Leave it untouched.
 - Follow the `stremio-build` skill for all builds, checks, and tests.
 - Prefer `QtQuick.Templates` over `QtQuick.Controls`.
+- Do the things QT QML way, don't copy Slint.
+- Keep styling centralized as much as possible.
+-
