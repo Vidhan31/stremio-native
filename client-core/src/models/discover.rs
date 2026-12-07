@@ -233,13 +233,27 @@ impl DiscoverController {
         tokio::spawn(async move {
             let model = rt.model().expect("model read failed");
             if query.is_empty() {
-                let request = model
-                    .discover
-                    .selectable
-                    .types
-                    .first()
-                    .map(|t| t.request.clone())
-                    .or_else(|| model.discover.selected.as_ref().map(|s| s.request.clone()));
+                let request = if let Some(selected) = model.discover.selected.as_ref() {
+                    if !selected
+                        .request
+                        .path
+                        .extra
+                        .iter()
+                        .any(|extra| extra.name == "search")
+                    {
+                        return;
+                    }
+                    let mut request = selected.request.clone();
+                    request.path.extra.retain(|extra| extra.name != "search");
+                    Some(request)
+                } else {
+                    model
+                        .discover
+                        .selectable
+                        .types
+                        .first()
+                        .map(|t| t.request.clone())
+                };
                 drop(model);
                 if let Some(request) = request {
                     rt.dispatch(RuntimeAction {
@@ -251,13 +265,7 @@ impl DiscoverController {
                 }
                 return;
             }
-            if model
-                .discover
-                .selectable
-                .extra
-                .iter()
-                .any(|e| e.name == "search")
-            {
+            if catalog_supports_search(&model.discover, Some(&model)) {
                 let mut request = model
                     .discover
                     .selected
@@ -455,9 +463,24 @@ pub fn build_sync(
         }
     }
 
-    let (selected_addon_installed, selected_addon_name) = runtime
-        .model()
-        .ok()
+    let model_guard = runtime.model().ok();
+    let supports_search = catalog_supports_search(discover, model_guard.as_deref());
+    let active_search = discover
+        .selected
+        .as_ref()
+        .and_then(|selected| {
+            selected
+                .request
+                .path
+                .extra
+                .iter()
+                .find(|extra| extra.name == "search")
+                .map(|extra| extra.value.clone())
+        })
+        .unwrap_or_default();
+
+    let (selected_addon_installed, selected_addon_name) = model_guard
+        .as_deref()
         .map(|model| {
             let selected_base = discover
                 .selected
@@ -486,9 +509,12 @@ pub fn build_sync(
             (installed, name)
         })
         .unwrap_or((true, String::new()));
+    drop(model_guard);
 
     let mut fingerprint = Fingerprint::new();
     fingerprint.usize(columns);
+    fingerprint.bool(supports_search);
+    fingerprint.str(&active_search);
     fingerprint.str(&active_type);
     fingerprint.str(&active_catalog);
     fingerprint.str(&active_genre);
@@ -599,6 +625,8 @@ pub fn build_sync(
         has_next_page,
         Some(DiscoverSyncView {
             has_next_page,
+            supports_search,
+            active_search,
             types,
             active_type,
             catalogs,
@@ -612,6 +640,49 @@ pub fn build_sync(
             items: visible_items,
         }),
     )
+}
+
+fn catalog_supports_search(
+    discover: &CatalogWithFilters<MetaItemPreview>,
+    model: Option<&AppModel>,
+) -> bool {
+    if discover
+        .selectable
+        .extra
+        .iter()
+        .any(|extra| extra.name == "search")
+    {
+        return true;
+    }
+    let Some(selected) = discover.selected.as_ref() else {
+        return false;
+    };
+    let Some(model) = model else {
+        return false;
+    };
+    let base = &selected.request.base;
+    let cat_id = &selected.request.path.id;
+    let cat_type = &selected.request.path.r#type;
+    model
+        .ctx
+        .profile
+        .addons
+        .iter()
+        .chain(
+            model
+                .remote_addons
+                .catalog
+                .iter()
+                .filter_map(|page| page.content.as_ref().and_then(Loadable::ready))
+                .flatten(),
+        )
+        .filter(|addon| &addon.transport_url == base)
+        .flat_map(|addon| addon.manifest.catalogs.iter())
+        .any(|catalog| {
+            &catalog.id == cat_id
+                && &catalog.r#type == cat_type
+                && catalog.extra.iter().any(|extra| extra.name == "search")
+        })
 }
 
 fn prettify_extra_name(name: &str) -> String {

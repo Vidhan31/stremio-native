@@ -84,12 +84,18 @@ void BoardSectionModel::setSections(const QVector<BoardSectionEntry>& sections) 
         }
         endInsertRows();
     } else if (newCount < m_sections.size()) {
+        QVector<MediaCardListModel*> retired;
+        retired.reserve(m_sections.size() - newCount);
         beginRemoveRows(QModelIndex(), static_cast<int>(newCount), static_cast<int>(m_sections.size() - 1));
         while (m_sections.size() > newCount) {
-            auto removed = m_sections.takeLast();
-            delete removed.cardsModel;
+            retired.append(m_sections.takeLast().cardsModel);
         }
         endRemoveRows();
+        for (auto* model : retired) {
+            if (model != nullptr) {
+                model->deleteLater();
+            }
+        }
     }
 
     if (count() != prevCount) {
@@ -101,12 +107,19 @@ void BoardSectionModel::clear() {
     if (m_sections.isEmpty()) {
         return;
     }
+    QVector<MediaCardListModel*> retired;
+    retired.reserve(m_sections.size());
     beginResetModel();
     for (auto& sec : m_sections) {
-        delete sec.cardsModel;
+        retired.append(sec.cardsModel);
     }
     m_sections.clear();
     endResetModel();
+    for (auto* model : retired) {
+        if (model != nullptr) {
+            model->deleteLater();
+        }
+    }
     emit countChanged();
 }
 

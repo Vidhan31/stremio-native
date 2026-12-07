@@ -244,6 +244,57 @@ private slots:
         QCOMPARE(details.episodesModel()->count(), 1);
         QVERIFY(details.isInLibrary());
 
+        // Stream provider filtering, ranking mode default, and AniList/Kitsu ratings.
+        QCOMPARE(details.rankingMode(), QStringLiteral("Smart"));
+        QCOMPARE(details.activeProvider(), QStringLiteral("All"));
+
+        stremio::qt::StreamEntry s1;
+        s1.streamId = QStringLiteral("s1");
+        s1.name = QStringLiteral("1080p");
+        s1.provider = QStringLiteral("Torrentio");
+        s1.score = 20;
+
+        stremio::qt::StreamEntry s2;
+        s2.streamId = QStringLiteral("s2");
+        s2.name = QStringLiteral("720p");
+        s2.provider = QStringLiteral("MediaFusion");
+        s2.score = 10;
+
+        emit bridge.streamsSynced({s1, s2},
+                                  {QStringLiteral("All"), QStringLiteral("Torrentio"), QStringLiteral("MediaFusion")});
+        QCOMPARE(details.streamsModel()->count(), 2);
+
+        details.setActiveProvider(QStringLiteral("Torrentio"));
+        QCOMPARE(details.activeProvider(), QStringLiteral("Torrentio"));
+        QCOMPARE(details.streamsModel()->count(), 1);
+        QCOMPARE(details.streamsModel()
+                     ->data(details.streamsModel()->index(0), stremio::qt::StreamListModel::StreamIdRole)
+                     .toString(),
+                 QStringLiteral("s1"));
+
+        stremio::qt::RatingsEntry ratings;
+        ratings.mediaId = QStringLiteral("tt02");
+        ratings.anilist = QStringLiteral("88%");
+        ratings.kitsu = QStringLiteral("85%");
+        emit bridge.ratingsUpdated(ratings);
+        QCOMPARE(details.anilist(), QStringLiteral("88%"));
+        QCOMPARE(details.kitsu(), QStringLiteral("85%"));
+
+        // Discover searchable catalog state syncs and resets on profile switch.
+        stremio::qt::DiscoverController discover(&bridge);
+        stremio::qt::DiscoverSyncState discoverState;
+        discoverState.supportsSearch = true;
+        discoverState.activeSearch = QStringLiteral("dune");
+        emit bridge.discoverSynced(discoverState);
+        QVERIFY(discover.supportsSearch());
+        QCOMPARE(discover.activeSearch(), QStringLiteral("dune"));
+
+        emit bridge.profileSwitchedCleanup();
+        QVERIFY(!discover.supportsSearch());
+        QVERIFY(discover.activeSearch().isEmpty());
+        QCOMPARE(details.activeProvider(), QStringLiteral("All"));
+        QCOMPARE(details.streamsModel()->count(), 0);
+
         stremio::qt::StremioIconProvider iconProvider;
         QSize iconSize;
         const QImage rendered =

@@ -9,6 +9,9 @@ Item {
     id: detailsPageRoot
 
     property bool showEpisodesTab: DetailsController.isSeries
+    property int manualSeason: 1
+    property int manualEpisode: 1
+    readonly property list<string> rankingModes: ["Smart", "Quality", "Smallest", "Seeders", "Original"]
 
     Connections {
         target: DetailsController
@@ -16,6 +19,15 @@ Item {
         function onDetailsChanged(): void {
             if (!DetailsController.isSeries) {
                 detailsPageRoot.showEpisodesTab = false;
+            }
+            if (DetailsController.activeSeason >= 0) {
+                detailsPageRoot.manualSeason = DetailsController.activeSeason;
+            }
+        }
+
+        function onSeasonChanged(): void {
+            if (DetailsController.activeSeason >= 0) {
+                detailsPageRoot.manualSeason = DetailsController.activeSeason;
             }
         }
     }
@@ -87,309 +99,362 @@ Item {
         spacing: Theme.space2xl
 
         // Left metadata & actions column
-        Flickable {
+        Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            contentWidth: width
-            contentHeight: leftMetaCol.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
 
-            T.ScrollBar.vertical: AppScrollBar {}
+            Flickable {
+                anchors.fill: parent
+                visible: DetailsController.hasContent
+                contentWidth: width
+                contentHeight: leftMetaCol.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
 
-            ColumnLayout {
-                id: leftMetaCol
+                T.ScrollBar.vertical: AppScrollBar {}
 
-                width: Math.min(parent.width, 540)
-                spacing: Theme.spaceXl
+                ColumnLayout {
+                    id: leftMetaCol
 
-                Item {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: heroLogo.visible ? 120 : heroTitle.implicitHeight
+                    width: Math.min(parent.width, 540)
+                    spacing: Theme.spaceXl
 
-                    Image {
-                        id: heroLogo
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: heroLogo.visible ? 120 : heroTitle.implicitHeight
 
-                        anchors.left: parent.left
-                        width: Math.min(parent.width, 400)
-                        height: 120
-                        source: DetailsController.logoSource
-                        fillMode: Image.PreserveAspectFit
-                        horizontalAlignment: Image.AlignLeft
-                        asynchronous: true
-                        cache: true
-                        sourceSize.width: 800
-                        sourceSize.height: 240
-                        visible: DetailsController.logoSource.length > 0 && status === Image.Ready
-                    }
+                        Image {
+                            id: heroLogo
 
-                    Text {
-                        id: heroTitle
-
-                        anchors.left: parent.left
-                        anchors.right: parent.right
-                        visible: !heroLogo.visible
-                        text: DetailsController.title
-                        color: Theme.textPrimary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontDisplay
-                        font.weight: Font.Bold
-                        font.capitalization: Font.AllUppercase
-                        font.letterSpacing: 3.0
-                        wrapMode: Text.WordWrap
-                    }
-                }
-
-                Item {
-                    Layout.preferredHeight: Theme.spaceLg
-                }
-
-                // Meta info line: year, runtime, IMDb, third-party ratings
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: Theme.spaceLg
-
-                    Text {
-                        visible: DetailsController.year.length > 0
-                        text: DetailsController.year
-                        color: Theme.textPrimary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontBody
-                        font.weight: Font.Medium
-                    }
-
-                    Text {
-                        visible: DetailsController.runtime.length > 0
-                        text: DetailsController.runtime
-                        color: Theme.textPrimary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontBody
-                        font.weight: Font.Medium
-                    }
-
-                    RowLayout {
-                        visible: DetailsController.rating.length > 0
-                        spacing: Theme.spaceXs
+                            anchors.left: parent.left
+                            width: Math.min(parent.width, 400)
+                            height: 120
+                            source: DetailsController.logoSource
+                            fillMode: Image.PreserveAspectFit
+                            horizontalAlignment: Image.AlignLeft
+                            asynchronous: true
+                            cache: true
+                            sourceSize.width: 800
+                            sourceSize.height: 240
+                            visible: DetailsController.logoSource.length > 0 && status === Image.Ready
+                        }
 
                         Text {
-                            text: DetailsController.rating
+                            id: heroTitle
+
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            visible: !heroLogo.visible
+                            text: DetailsController.title
+                            color: Theme.textPrimary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontDisplay
+                            font.weight: Font.Bold
+                            font.capitalization: Font.AllUppercase
+                            font.letterSpacing: 3.0
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+
+                    Item {
+                        Layout.preferredHeight: Theme.spaceLg
+                    }
+
+                    // Meta info line: year, runtime, IMDb, third-party ratings
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceLg
+
+                        Text {
+                            visible: DetailsController.year.length > 0
+                            text: DetailsController.year
                             color: Theme.textPrimary
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontBody
-                            font.weight: Font.DemiBold
+                            font.weight: Font.Medium
                         }
 
-                        Rectangle {
-                            radius: 3
-                            color: Theme.imdbYellow
-                            implicitWidth: imdbTag.implicitWidth + 8
-                            implicitHeight: imdbTag.implicitHeight + 4
+                        Text {
+                            visible: DetailsController.runtime.length > 0
+                            text: DetailsController.runtime
+                            color: Theme.textPrimary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontBody
+                            font.weight: Font.Medium
+                        }
+
+                        RowLayout {
+                            visible: DetailsController.rating.length > 0
+                            spacing: Theme.spaceXs
 
                             Text {
-                                id: imdbTag
-
-                                anchors.centerIn: parent
-                                text: "IMDb"
-                                color: Theme.textOnLight
+                                text: DetailsController.rating
+                                color: Theme.textPrimary
                                 font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontMicro
-                                font.weight: Font.Black
+                                font.pixelSize: Theme.fontBody
+                                font.weight: Font.DemiBold
+                            }
+
+                            Rectangle {
+                                radius: 3
+                                color: Theme.imdbYellow
+                                implicitWidth: imdbTag.implicitWidth + 8
+                                implicitHeight: imdbTag.implicitHeight + 4
+
+                                Text {
+                                    id: imdbTag
+
+                                    anchors.centerIn: parent
+                                    text: "IMDb"
+                                    color: Theme.textOnLight
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontMicro
+                                    font.weight: Font.Black
+                                }
+                            }
+                        }
+
+                        AppChip {
+                            visible: DetailsController.rottenTomatoes.length > 0
+                            text: "RT " + DetailsController.rottenTomatoes
+                            enabled: false
+                        }
+
+                        AppChip {
+                            visible: DetailsController.metacritic.length > 0
+                            text: "MC " + DetailsController.metacritic
+                            enabled: false
+                        }
+
+                        AppChip {
+                            visible: DetailsController.letterboxd.length > 0
+                            text: "LB " + DetailsController.letterboxd
+                            enabled: false
+                        }
+
+                        AppChip {
+                            visible: DetailsController.anilist.length > 0
+                            text: qsTr("AniList %1").arg(DetailsController.anilist)
+                            enabled: false
+                        }
+
+                        AppChip {
+                            visible: DetailsController.kitsu.length > 0
+                            text: qsTr("Kitsu %1").arg(DetailsController.kitsu)
+                            enabled: false
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: DetailsController.description.length > 0
+                        text: DetailsController.description
+                        color: Theme.textPrimary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontBody
+                        lineHeight: 1.45
+                        wrapMode: Text.WordWrap
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        visible: DetailsController.genres.length > 0
+                        spacing: Theme.spaceSm
+
+                        Text {
+                            text: qsTr("GENRES")
+                            color: Theme.textMuted
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontMicro
+                            font.weight: Font.Bold
+                            font.letterSpacing: 1.0
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: Theme.spaceSm
+
+                            Repeater {
+                                model: DetailsController.genres
+
+                                delegate: AppChip {
+                                    required property string modelData
+                                    text: modelData
+                                    enabled: false
+                                }
                             }
                         }
                     }
 
-                    AppChip {
-                        visible: DetailsController.rottenTomatoes.length > 0
-                        text: "RT " + DetailsController.rottenTomatoes
-                        enabled: false
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        visible: DetailsController.cast.length > 0
+                        spacing: Theme.spaceSm
+
+                        Text {
+                            text: qsTr("CAST")
+                            color: Theme.textMuted
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontMicro
+                            font.weight: Font.Bold
+                            font.letterSpacing: 1.0
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: Theme.spaceSm
+
+                            Repeater {
+                                model: DetailsController.cast
+
+                                delegate: AppChip {
+                                    required property string modelData
+                                    text: modelData
+                                    enabled: false
+                                }
+                            }
+                        }
                     }
 
-                    AppChip {
-                        visible: DetailsController.metacritic.length > 0
-                        text: "MC " + DetailsController.metacritic
-                        enabled: false
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        visible: DetailsController.directors.length > 0
+                        spacing: Theme.spaceSm
+
+                        Text {
+                            text: qsTr("DIRECTORS")
+                            color: Theme.textMuted
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontMicro
+                            font.weight: Font.Bold
+                            font.letterSpacing: 1.0
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: Theme.spaceSm
+
+                            Repeater {
+                                model: DetailsController.directors
+
+                                delegate: AppChip {
+                                    required property string modelData
+                                    text: modelData
+                                    enabled: false
+                                }
+                            }
+                        }
                     }
 
-                    AppChip {
-                        visible: DetailsController.letterboxd.length > 0
-                        text: "LB " + DetailsController.letterboxd
-                        enabled: false
+                    // Bottom action row: Trailer, Library, Watched, Notifications, Share
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceMd
+
+                        AppButton {
+                            visible: DetailsController.hasTrailer
+                            enabled: DetailsController.trailerSelectionId.length > 0
+                            variant: "secondary"
+                            iconName: "trailer"
+                            text: qsTr("Trailer")
+                            buttonRadius: Theme.radiusPill
+                            onClicked: DetailsController.playTrailer()
+                        }
+
+                        Rectangle {
+                            implicitHeight: Theme.controlHeight
+                            implicitWidth: actionGroupRow.implicitWidth + 12
+                            radius: Theme.radiusPill
+                            color: Theme.controlBackground
+                            border.color: Theme.border
+                            border.width: 1
+
+                            RowLayout {
+                                id: actionGroupRow
+
+                                anchors.centerIn: parent
+                                spacing: 4
+
+                                AppIconButton {
+                                    iconName: DetailsController.isInLibrary ? "remove-from-library" : "add-to-library"
+                                    iconSize: 16
+                                    buttonSize: 34
+                                    iconColor: DetailsController.isInLibrary ? Theme.accent : Theme.textPrimary
+                                    tooltipText: DetailsController.isInLibrary ? qsTr("Remove from Library") : qsTr(
+                                                                                     "Add to Library")
+                                    onClicked: DetailsController.toggleLibrary()
+                                }
+
+                                AppIconButton {
+                                    iconName: DetailsController.isWatched ? "eye-off" : "eye"
+                                    iconSize: 16
+                                    buttonSize: 34
+                                    iconColor: DetailsController.isWatched ? Theme.accent : Theme.textPrimary
+                                    tooltipText: DetailsController.isWatched ? qsTr("Mark Unwatched") : qsTr(
+                                                                                   "Mark Watched")
+                                    onClicked: DetailsController.toggleWatched()
+                                }
+
+                                AppIconButton {
+                                    visible: DetailsController.isSeries && DetailsController.isInLibrary
+                                    iconName: DetailsController.notificationsEnabled ? "notifications" :
+                                                                                       "notifications-outline"
+                                    iconSize: 16
+                                    buttonSize: 34
+                                    iconColor: DetailsController.notificationsEnabled ? Theme.accent : Theme.textPrimary
+                                    tooltipText: DetailsController.notificationsEnabled ? qsTr("Disable notifications") :
+                                                                                          qsTr("Enable notifications")
+                                    onClicked: DetailsController.setNotificationsEnabled(
+                                                   !DetailsController.notificationsEnabled)
+                                }
+                            }
+                        }
+
+                        AppIconButton {
+                            visible: DetailsController.shareUrl.length > 0
+                            iconName: "share"
+                            iconSize: 16
+                            buttonSize: Theme.controlHeight
+                            fillColor: Theme.controlBackground
+                            tooltipText: qsTr("Share")
+                            onClicked: shareDialog.open()
+                        }
                     }
+                }
+            }
+
+            ColumnLayout {
+                anchors.centerIn: parent
+                width: Math.min(parent.width - Theme.space2xl, 420)
+                visible: !DetailsController.hasContent
+                spacing: Theme.spaceMd
+
+                AppIcon {
+                    Layout.alignment: Qt.AlignHCenter
+                    iconName: DetailsController.loading ? "play" : "library-outline"
+                    iconSize: 36
+                    tintColor: DetailsController.loading ? Theme.accent : Theme.textMuted
                 }
 
                 Text {
                     Layout.fillWidth: true
-                    visible: DetailsController.description.length > 0
-                    text: DetailsController.description
+                    horizontalAlignment: Text.AlignHCenter
+                    text: DetailsController.loading ? qsTr("Loading details...") : qsTr("Details unavailable")
                     color: Theme.textPrimary
                     font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontBody
-                    lineHeight: 1.45
+                    font.pixelSize: Theme.fontH2
+                    font.weight: Font.DemiBold
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    visible: DetailsController.genres.length > 0
-                    spacing: Theme.spaceSm
-
-                    Text {
-                        text: qsTr("GENRES")
-                        color: Theme.textMuted
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontMicro
-                        font.weight: Font.Bold
-                        font.letterSpacing: 1.0
-                    }
-
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: Theme.spaceSm
-
-                        Repeater {
-                            model: DetailsController.genres
-
-                            delegate: AppChip {
-                                required property string modelData
-                                text: modelData
-                                enabled: false
-                            }
-                        }
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    visible: DetailsController.cast.length > 0
-                    spacing: Theme.spaceSm
-
-                    Text {
-                        text: qsTr("CAST")
-                        color: Theme.textMuted
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontMicro
-                        font.weight: Font.Bold
-                        font.letterSpacing: 1.0
-                    }
-
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: Theme.spaceSm
-
-                        Repeater {
-                            model: DetailsController.cast
-
-                            delegate: AppChip {
-                                required property string modelData
-                                text: modelData
-                                enabled: false
-                            }
-                        }
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    visible: DetailsController.directors.length > 0
-                    spacing: Theme.spaceSm
-
-                    Text {
-                        text: qsTr("DIRECTORS")
-                        color: Theme.textMuted
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontMicro
-                        font.weight: Font.Bold
-                        font.letterSpacing: 1.0
-                    }
-
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: Theme.spaceSm
-
-                        Repeater {
-                            model: DetailsController.directors
-
-                            delegate: AppChip {
-                                required property string modelData
-                                text: modelData
-                                enabled: false
-                            }
-                        }
-                    }
-                }
-
-                // Bottom action row: Trailer, Library, Watched, Notifications, Share
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Theme.spaceMd
-
-                    AppButton {
-                        visible: DetailsController.hasTrailer
-                        enabled: DetailsController.trailerSelectionId.length > 0
-                        variant: "secondary"
-                        iconName: "trailer"
-                        text: qsTr("Trailer")
-                        buttonRadius: Theme.radiusPill
-                        onClicked: DetailsController.playTrailer()
-                    }
-
-                    Rectangle {
-                        implicitHeight: Theme.controlHeight
-                        implicitWidth: actionGroupRow.implicitWidth + 12
-                        radius: Theme.radiusPill
-                        color: Theme.controlBackground
-                        border.color: Theme.border
-                        border.width: 1
-
-                        RowLayout {
-                            id: actionGroupRow
-
-                            anchors.centerIn: parent
-                            spacing: 4
-
-                            AppIconButton {
-                                iconName: DetailsController.isInLibrary ? "remove-from-library" : "add-to-library"
-                                iconSize: 16
-                                buttonSize: 34
-                                iconColor: DetailsController.isInLibrary ? Theme.accent : Theme.textPrimary
-                                tooltipText: DetailsController.isInLibrary ? qsTr("Remove from Library") : qsTr(
-                                                                                 "Add to Library")
-                                onClicked: DetailsController.toggleLibrary()
-                            }
-
-                            AppIconButton {
-                                iconName: DetailsController.isWatched ? "eye-off" : "eye"
-                                iconSize: 16
-                                buttonSize: 34
-                                iconColor: DetailsController.isWatched ? Theme.accent : Theme.textPrimary
-                                tooltipText: DetailsController.isWatched ? qsTr("Mark Unwatched") : qsTr("Mark Watched")
-                                onClicked: DetailsController.toggleWatched()
-                            }
-
-                            AppIconButton {
-                                visible: DetailsController.isSeries && DetailsController.isInLibrary
-                                iconName: DetailsController.notificationsEnabled ? "notifications" :
-                                                                                   "notifications-outline"
-                                iconSize: 16
-                                buttonSize: 34
-                                iconColor: DetailsController.notificationsEnabled ? Theme.accent : Theme.textPrimary
-                                tooltipText: DetailsController.notificationsEnabled ? qsTr("Disable notifications") :
-                                                                                      qsTr("Enable notifications")
-                                onClicked: DetailsController.setNotificationsEnabled(
-                                               !DetailsController.notificationsEnabled)
-                            }
-                        }
-                    }
-
-                    AppIconButton {
-                        visible: DetailsController.shareUrl.length > 0
-                        iconName: "share"
-                        iconSize: 16
-                        buttonSize: Theme.controlHeight
-                        fillColor: Theme.controlBackground
-                        tooltipText: qsTr("Copy Share Link")
-                        onClicked: DetailsController.copyShareLink()
-                    }
+                    text: DetailsController.loading ? qsTr("Fetching title metadata and episode information...") : qsTr(
+                                                          "Metadata could not be loaded for this title. Any available addon streams still appear on the right.")
+                    color: Theme.textSecondary
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontBody
                 }
             }
         }
@@ -646,13 +711,6 @@ Item {
                             font.letterSpacing: 1.0
                         }
 
-                        AppChip {
-                            text: DetailsController.rankingMode === "best" ? qsTr("Ranked") : qsTr("Addon order")
-                            selected: DetailsController.rankingMode === "best"
-                            onClicked: DetailsController.setRankingMode(DetailsController.rankingMode === "best"
-                                                                        ? "default" : "best")
-                        }
-
                         AppIconButton {
                             iconName: "filters"
                             iconSize: 14
@@ -660,6 +718,42 @@ Item {
                             iconColor: DetailsController.showFilteredStreams ? Theme.accent : Theme.textSecondary
                             tooltipText: qsTr("Show filtered streams")
                             onClicked: DetailsController.setShowFilteredStreams(!DetailsController.showFilteredStreams)
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceSm
+
+                        AppComboBox {
+                            visible: DetailsController.providers.length > 0
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 110
+                            prefixText: qsTr("Addon")
+                            model: DetailsController.providers
+                            currentIndex: Math.max(0, DetailsController.providers.indexOf(
+                                                       DetailsController.activeProvider))
+                            Accessible.name: qsTr("Filter streams by addon")
+                            onActivated: idx => {
+                                if (idx >= 0 && idx < DetailsController.providers.length) {
+                                    DetailsController.setActiveProvider(DetailsController.providers[idx]);
+                                }
+                            }
+                        }
+
+                        AppComboBox {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 110
+                            prefixText: qsTr("Sort")
+                            model: detailsPageRoot.rankingModes
+                            currentIndex: Math.max(0, detailsPageRoot.rankingModes.indexOf(
+                                                       DetailsController.rankingMode))
+                            Accessible.name: qsTr("Stream ranking mode")
+                            onActivated: idx => {
+                                if (idx >= 0 && idx < detailsPageRoot.rankingModes.length) {
+                                    DetailsController.setRankingMode(detailsPageRoot.rankingModes[idx]);
+                                }
+                            }
                         }
                     }
 
@@ -683,10 +777,13 @@ Item {
                             required property string name
                             required property string description
                             required property string provider
+                            required property int score
                             required property string scoreSummary
+                            required property bool filtered
 
                             width: streamsList.width
-                            implicitHeight: Math.max(76, streamRow.implicitHeight + Theme.spaceMd * 2)
+                            implicitHeight: Math.max(88, streamCol.implicitHeight + Theme.spaceMd * 2)
+                            padding: Theme.spaceMd
                             focusPolicy: Qt.StrongFocus
                             onClicked: DetailsController.playStream(streamDelegate.streamId)
 
@@ -699,17 +796,16 @@ Item {
                                 border.width: streamDelegate.activeFocus ? 2 : 1
                             }
 
-                            contentItem: RowLayout {
-                                id: streamRow
+                            contentItem: ColumnLayout {
+                                id: streamCol
 
-                                spacing: Theme.spaceMd
+                                spacing: Theme.spaceXs
 
-                                ColumnLayout {
-                                    Layout.preferredWidth: 88
-                                    spacing: 4
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Theme.spaceSm
 
                                     Text {
-                                        Layout.fillWidth: true
                                         text: streamDelegate.provider
                                         color: Theme.textPrimary
                                         font.family: Theme.fontFamily
@@ -725,29 +821,45 @@ Item {
                                         font.family: Theme.fontFamily
                                         font.pixelSize: Theme.fontMicro
                                         font.weight: Font.Medium
-                                        wrapMode: Text.WordWrap
-                                        maximumLineCount: 2
                                         elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        visible: streamDelegate.filtered
+                                        text: qsTr("Filtered")
+                                        color: Theme.warning
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
+                                        font.weight: Font.Bold
+                                    }
+
+                                    Text {
+                                        visible: DetailsController.rankingMode !== "Original"
+                                        text: (streamDelegate.score >= 0 ? "+" : "") + streamDelegate.score
+                                        color: streamDelegate.score >= 0 ? Theme.success : Theme.textMuted
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
+                                        font.weight: Font.Bold
                                     }
                                 }
 
-                                ColumnLayout {
+                                Text {
                                     Layout.fillWidth: true
-                                    spacing: 4
+                                    visible: streamDelegate.description.length > 0
+                                    text: streamDelegate.description
+                                    color: Theme.textPrimary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontCaption
+                                    wrapMode: Text.WordWrap
+                                    maximumLineCount: 3
+                                    elide: Text.ElideRight
+                                }
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Theme.spaceXs
 
                                     Text {
-                                        Layout.fillWidth: true
-                                        text: streamDelegate.description
-                                        color: Theme.textPrimary
-                                        font.family: Theme.fontFamily
-                                        font.pixelSize: Theme.fontCaption
-                                        wrapMode: Text.WordWrap
-                                        maximumLineCount: 4
-                                        elide: Text.ElideRight
-                                    }
-
-                                    Text {
-                                        visible: streamDelegate.scoreSummary.length > 0
                                         Layout.fillWidth: true
                                         text: streamDelegate.scoreSummary
                                         color: Theme.textMuted
@@ -755,24 +867,38 @@ Item {
                                         font.pixelSize: Theme.fontMicro
                                         elide: Text.ElideRight
                                     }
-                                }
-
-                                RowLayout {
-                                    spacing: 2
 
                                     AppIconButton {
                                         iconName: "link"
                                         iconSize: 13
-                                        buttonSize: 28
+                                        buttonSize: 26
                                         iconColor: Theme.textSecondary
                                         tooltipText: qsTr("Copy stream link")
                                         onClicked: DetailsController.copyStreamLink(streamDelegate.streamId)
                                     }
 
                                     AppIconButton {
+                                        iconName: "magnet-link"
+                                        iconSize: 13
+                                        buttonSize: 26
+                                        iconColor: Theme.textSecondary
+                                        tooltipText: qsTr("Copy magnet link")
+                                        onClicked: DetailsController.copyMagnetLink(streamDelegate.streamId)
+                                    }
+
+                                    AppIconButton {
+                                        iconName: "download"
+                                        iconSize: 13
+                                        buttonSize: 26
+                                        iconColor: Theme.textSecondary
+                                        tooltipText: qsTr("Download stream")
+                                        onClicked: DetailsController.downloadStream(streamDelegate.streamId)
+                                    }
+
+                                    AppIconButton {
                                         iconName: "external-player"
                                         iconSize: 13
-                                        buttonSize: 28
+                                        buttonSize: 26
                                         iconColor: Theme.textSecondary
                                         tooltipText: qsTr("Play stream")
                                         onClicked: DetailsController.playStream(streamDelegate.streamId)
@@ -782,7 +908,7 @@ Item {
                         }
                     }
 
-                    // Empty stream state matching WatchHub + "Install addons" in screenshot 3
+                    // Empty stream state matching WatchHub + manual episode lookup + "Install addons"
                     Item {
                         visible: DetailsController.streamsModel.count === 0
                         Layout.fillWidth: true
@@ -794,10 +920,15 @@ Item {
                             spacing: Theme.spaceMd
 
                             Text {
-                                Layout.alignment: Qt.AlignHCenter
-                                text: DetailsController.streamLoadingCount > 0 ? qsTr(
-                                                                                     "Searching addons for streams...") :
-                                                                                 qsTr("No streams found for this item")
+                                Layout.fillWidth: true
+                                text: {
+                                    if (DetailsController.activeProvider !== "All") {
+                                        return qsTr("No streams from %1").arg(DetailsController.activeProvider);
+                                    }
+                                    return DetailsController.streamLoadingCount > 0 ? qsTr(
+                                                                                          "Searching addons for streams...") :
+                                                                                      qsTr("No streams found for this item");
+                                }
                                 color: Theme.textSecondary
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontBody
@@ -807,7 +938,124 @@ Item {
 
                             AppButton {
                                 Layout.alignment: Qt.AlignHCenter
-                                visible: DetailsController.streamLoadingCount === 0
+                                visible: DetailsController.activeProvider !== "All"
+                                variant: "secondary"
+                                text: qsTr("Show all addons")
+                                buttonRadius: Theme.radiusPill
+                                onClicked: DetailsController.setActiveProvider("All")
+                            }
+
+                            ColumnLayout {
+                                visible: DetailsController.isSeries && DetailsController.activeProvider === "All"
+                                Layout.fillWidth: true
+                                spacing: Theme.spaceSm
+
+                                RowLayout {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    spacing: Theme.spaceMd
+
+                                    RowLayout {
+                                        spacing: Theme.spaceXxs
+
+                                        Text {
+                                            text: qsTr("S")
+                                            color: Theme.textMuted
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontCaption
+                                            font.weight: Font.Bold
+                                        }
+
+                                        AppIconButton {
+                                            iconName: "chevron-back"
+                                            iconSize: 12
+                                            buttonSize: 28
+                                            fillColor: Theme.controlBackground
+                                            enabled: detailsPageRoot.manualSeason > 0
+                                            tooltipText: qsTr("Decrease season")
+                                            onClicked: detailsPageRoot.manualSeason = Math.max(0,
+                                                                                               detailsPageRoot.manualSeason
+                                                                                               - 1)
+                                        }
+
+                                        Text {
+                                            Layout.minimumWidth: 24
+                                            horizontalAlignment: Text.AlignHCenter
+                                            text: qsTr("%1").arg(detailsPageRoot.manualSeason)
+                                            color: Theme.textPrimary
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontBody
+                                            font.weight: Font.DemiBold
+                                        }
+
+                                        AppIconButton {
+                                            iconName: "chevron-forward"
+                                            iconSize: 12
+                                            buttonSize: 28
+                                            fillColor: Theme.controlBackground
+                                            tooltipText: qsTr("Increase season")
+                                            onClicked: detailsPageRoot.manualSeason += 1
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        spacing: Theme.spaceXxs
+
+                                        Text {
+                                            text: qsTr("E")
+                                            color: Theme.textMuted
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontCaption
+                                            font.weight: Font.Bold
+                                        }
+
+                                        AppIconButton {
+                                            iconName: "chevron-back"
+                                            iconSize: 12
+                                            buttonSize: 28
+                                            fillColor: Theme.controlBackground
+                                            enabled: detailsPageRoot.manualEpisode > 1
+                                            tooltipText: qsTr("Decrease episode")
+                                            onClicked: detailsPageRoot.manualEpisode = Math.max(1,
+                                                                                                detailsPageRoot.manualEpisode
+                                                                                                - 1)
+                                        }
+
+                                        Text {
+                                            Layout.minimumWidth: 24
+                                            horizontalAlignment: Text.AlignHCenter
+                                            text: qsTr("%1").arg(detailsPageRoot.manualEpisode)
+                                            color: Theme.textPrimary
+                                            font.family: Theme.fontFamily
+                                            font.pixelSize: Theme.fontBody
+                                            font.weight: Font.DemiBold
+                                        }
+
+                                        AppIconButton {
+                                            iconName: "chevron-forward"
+                                            iconSize: 12
+                                            buttonSize: 28
+                                            fillColor: Theme.controlBackground
+                                            tooltipText: qsTr("Increase episode")
+                                            onClicked: detailsPageRoot.manualEpisode += 1
+                                        }
+                                    }
+                                }
+
+                                AppButton {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    variant: "primary"
+                                    iconName: "play"
+                                    text: qsTr("Show streams")
+                                    buttonRadius: Theme.radiusPill
+                                    onClicked: DetailsController.selectManualEpisode(detailsPageRoot.manualSeason,
+                                                                                     detailsPageRoot.manualEpisode)
+                                }
+                            }
+
+                            AppButton {
+                                Layout.alignment: Qt.AlignHCenter
+                                visible: DetailsController.streamLoadingCount === 0 && DetailsController.activeProvider
+                                         === "All"
                                 variant: "secondary"
                                 iconName: "addons"
                                 text: qsTr("Install addons")
@@ -819,5 +1067,9 @@ Item {
                 }
             }
         }
+    }
+
+    ShareDialog {
+        id: shareDialog
     }
 }

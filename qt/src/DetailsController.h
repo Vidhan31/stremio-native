@@ -50,6 +50,7 @@ class DetailsController final : public QObject {
     Q_PROPERTY(int activeEpisodeIdx READ activeEpisodeIdx NOTIFY detailsChanged FINAL)
     Q_PROPERTY(int streamLoadingCount READ streamLoadingCount NOTIFY streamsChanged FINAL)
     Q_PROPERTY(QStringList providers READ providers NOTIFY streamsChanged FINAL)
+    Q_PROPERTY(QString activeProvider READ activeProvider NOTIFY streamsChanged FINAL)
     Q_PROPERTY(QString rankingMode READ rankingMode NOTIFY rankingChanged FINAL)
     Q_PROPERTY(bool showFilteredStreams READ showFilteredStreams NOTIFY rankingChanged FINAL)
     Q_PROPERTY(QString rottenTomatoes READ rottenTomatoes NOTIFY ratingsChanged FINAL)
@@ -93,6 +94,7 @@ public:
     int activeEpisodeIdx() const;
     int streamLoadingCount() const;
     QStringList providers() const;
+    QString activeProvider() const;
     QString rankingMode() const;
     bool showFilteredStreams() const;
     QString rottenTomatoes() const;
@@ -119,6 +121,7 @@ public:
     Q_INVOKABLE void shareSocial(const QString& platform);
     Q_INVOKABLE void playTrailer();
     Q_INVOKABLE void playStream(const QString& streamId);
+    Q_INVOKABLE void setActiveProvider(const QString& provider);
     Q_INVOKABLE void setRankingMode(const QString& mode);
     Q_INVOKABLE void setShowFilteredStreams(bool show);
     Q_INVOKABLE void copyStreamLink(const QString& streamId);
@@ -149,6 +152,7 @@ private:
     void handleRatingsUpdated(const RatingsEntry& ratings);
     void handlePlayerOpening(const PlayerOpeningEntry& data);
     void handleProfileSwitchedCleanup();
+    void applyStreamFilter();
 
     QPointer<BridgeClient> m_bridge;
     EpisodeListModel* m_episodesModel = nullptr;
@@ -158,8 +162,10 @@ private:
     DetailsSyncState m_details;
     QString m_trailerSelectionId;
     int m_streamLoadingCount = 0;
+    QVector<StreamEntry> m_allStreams;
     QStringList m_providers;
-    QString m_rankingMode = QStringLiteral("default");
+    QString m_activeProvider = QStringLiteral("All");
+    QString m_rankingMode = QStringLiteral("Smart");
     bool m_showFilteredStreams = false;
     RatingsEntry m_ratings;
     PlayerOpeningEntry m_playerOpening;

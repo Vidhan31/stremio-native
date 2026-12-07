@@ -147,6 +147,10 @@ QStringList DetailsController::providers() const {
     return m_providers;
 }
 
+QString DetailsController::activeProvider() const {
+    return m_activeProvider;
+}
+
 QString DetailsController::rankingMode() const {
     return m_rankingMode;
 }
@@ -294,6 +298,16 @@ void DetailsController::playStream(const QString& streamId) {
     m_bridge->withActiveSession([&utf8](const auto& session) { session.stream_play(toRustStr(utf8)); });
 }
 
+void DetailsController::setActiveProvider(const QString& provider) {
+    const QString next = provider.isEmpty() ? QStringLiteral("All") : provider;
+    if (m_activeProvider == next) {
+        return;
+    }
+    m_activeProvider = next;
+    applyStreamFilter();
+    emit streamsChanged();
+}
+
 void DetailsController::setRankingMode(const QString& mode) {
     if (m_bridge.isNull()) {
         return;
@@ -347,6 +361,11 @@ void DetailsController::handleDetailsSynced(const DetailsSyncState& state) {
     } else if (state.routeReset) {
         m_episodesModel->clear();
     }
+    if (state.routeReset && m_activeProvider != QStringLiteral("All")) {
+        m_activeProvider = QStringLiteral("All");
+        applyStreamFilter();
+        emit streamsChanged();
+    }
     emit detailsChanged();
     emit flagsChanged();
     emit seasonChanged();
@@ -376,8 +395,12 @@ void DetailsController::handleTrailerIdUpdated(const QString& selectionId) {
 }
 
 void DetailsController::handleStreamsSynced(const QVector<StreamEntry>& streams, const QStringList& providers) {
-    m_streamsModel->setStreams(streams);
+    m_allStreams = streams;
     m_providers = providers;
+    if (!m_providers.contains(m_activeProvider)) {
+        m_activeProvider = QStringLiteral("All");
+    }
+    applyStreamFilter();
     emit streamsChanged();
 }
 
@@ -418,7 +441,11 @@ void DetailsController::handleProfileSwitchedCleanup() {
     m_details = DetailsSyncState {};
     m_trailerSelectionId.clear();
     m_streamLoadingCount = 0;
+    m_allStreams.clear();
     m_providers.clear();
+    m_activeProvider = QStringLiteral("All");
+    m_rankingMode = QStringLiteral("Smart");
+    m_showFilteredStreams = false;
     m_ratings = RatingsEntry {};
     m_playerOpening = PlayerOpeningEntry {};
     m_episodesModel->clear();
@@ -429,8 +456,24 @@ void DetailsController::handleProfileSwitchedCleanup() {
     emit seasonChanged();
     emit trailerChanged();
     emit streamsChanged();
+    emit rankingChanged();
     emit ratingsChanged();
     emit playerOpeningChanged();
+}
+
+void DetailsController::applyStreamFilter() {
+    if (m_activeProvider.isEmpty() || m_activeProvider == QStringLiteral("All")) {
+        m_streamsModel->setStreams(m_allStreams);
+        return;
+    }
+    QVector<StreamEntry> filtered;
+    filtered.reserve(m_allStreams.size());
+    for (const auto& entry : m_allStreams) {
+        if (entry.provider == m_activeProvider) {
+            filtered.append(entry);
+        }
+    }
+    m_streamsModel->setStreams(filtered);
 }
 
 } // namespace stremio::qt

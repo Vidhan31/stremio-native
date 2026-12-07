@@ -10,7 +10,7 @@ T.ComboBox {
 
     property string prefixText: ""
 
-    implicitWidth: Math.max(150, implicitContentWidth + leftPadding + rightPadding)
+    implicitWidth: Math.max(150, triggerRow.implicitWidth + leftPadding + rightPadding)
     implicitHeight: Theme.controlHeight
     leftPadding: Theme.spaceLg
     rightPadding: Theme.spaceMd
@@ -29,9 +29,12 @@ T.ComboBox {
         border.width: appComboBoxRoot.activeFocus ? 2 : 1
     }
 
-    contentItem: RowLayout {
+    RowLayout {
         id: triggerRow
 
+        anchors.fill: parent
+        anchors.leftMargin: appComboBoxRoot.leftPadding
+        anchors.rightMargin: appComboBoxRoot.rightPadding
         spacing: Theme.spaceSm
 
         Text {

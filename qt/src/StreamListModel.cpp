@@ -4,6 +4,34 @@
 
 namespace stremio::qt {
 
+namespace {
+
+QString formatStreamDescription(const QString& raw) {
+    if (raw.isEmpty()) {
+        return raw;
+    }
+    QString out = raw;
+    out.replace(QStringLiteral("\U0001F464 "), QStringLiteral("Peers "));
+    out.replace(QStringLiteral("\U0001F464"), QStringLiteral("Peers "));
+    out.replace(QStringLiteral("\U0001F4BE "), QStringLiteral(" \u00B7 "));
+    out.replace(QStringLiteral("\U0001F4BE"), QStringLiteral(" \u00B7 "));
+    out.replace(QStringLiteral("\u2699\uFE0F "), QStringLiteral(" \u00B7 "));
+    out.replace(QStringLiteral("\u2699\uFE0F"), QStringLiteral(" \u00B7 "));
+    out.replace(QStringLiteral("\u2699 "), QStringLiteral(" \u00B7 "));
+    out.replace(QStringLiteral("\u2699"), QStringLiteral(" \u00B7 "));
+    out.replace(QStringLiteral("\u2261 "), QStringLiteral(" \u00B7 "));
+    out.replace(QStringLiteral("\u2261"), QStringLiteral(" \u00B7 "));
+    out.replace(QStringLiteral("\n \u00B7 "), QStringLiteral("\n"));
+    out.replace(QStringLiteral("  \u00B7 "), QStringLiteral(" \u00B7 "));
+    out = out.trimmed();
+    while (out.startsWith(QStringLiteral("\u00B7 "))) {
+        out = out.mid(2).trimmed();
+    }
+    return out;
+}
+
+} // namespace
+
 StreamListModel::StreamListModel(QObject* parent)
     : QAbstractListModel(parent) { }
 
@@ -22,7 +50,7 @@ QVariant StreamListModel::data(const QModelIndex& index, int role) const {
         case NameRole:
             return s.name;
         case DescriptionRole:
-            return s.description;
+            return formatStreamDescription(s.description);
         case ProviderRole:
             return s.provider;
         case ThumbnailSourceRole:

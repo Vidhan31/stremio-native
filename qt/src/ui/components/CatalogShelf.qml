@@ -17,6 +17,7 @@ ColumnLayout {
     required property MediaCardListModel cardsModel
 
     property bool showSeeAll: true
+    property bool shelfCompleted: false
 
     signal visibleTriggered(int index)
     signal seeAllTriggered
@@ -30,8 +31,29 @@ ColumnLayout {
                                                                                             Theme.cardPosterHeight))
                                      + 44
 
+    function emitVisibleIfNeeded(): void {
+        if (catalogShelfRoot.shelfCompleted && catalogShelfRoot.catalogIndex >= 0 && catalogShelfRoot.cardsModel
+                !== null && catalogShelfRoot.cardsModel.count === 0) {
+            catalogShelfRoot.visibleTriggered(catalogShelfRoot.catalogIndex);
+        }
+    }
+
     spacing: Theme.spaceMd
-    Component.onCompleted: catalogShelfRoot.visibleTriggered(catalogShelfRoot.catalogIndex)
+    Component.onCompleted: {
+        catalogShelfRoot.shelfCompleted = true;
+        catalogShelfRoot.emitVisibleIfNeeded();
+    }
+    onCatalogIndexChanged: catalogShelfRoot.emitVisibleIfNeeded()
+    onLoadingChanged: {
+        if (catalogShelfRoot.loading) {
+            catalogShelfRoot.emitVisibleIfNeeded();
+        }
+    }
+    onVisibleChanged: {
+        if (catalogShelfRoot.visible) {
+            catalogShelfRoot.emitVisibleIfNeeded();
+        }
+    }
 
     RowLayout {
         Layout.fillWidth: true
@@ -50,7 +72,8 @@ ColumnLayout {
         T.Button {
             id: seeAllButton
 
-            visible: catalogShelfRoot.showSeeAll && catalogShelfRoot.cardsModel.count > 0
+            visible: catalogShelfRoot.showSeeAll && catalogShelfRoot.cardsModel !== null
+                     && catalogShelfRoot.cardsModel.count > 0
             text: qsTr("See All")
             focusPolicy: Qt.StrongFocus
             padding: 4
@@ -95,7 +118,8 @@ ColumnLayout {
     }
 
     RowLayout {
-        visible: catalogShelfRoot.loading && catalogShelfRoot.cardsModel.count === 0
+        visible: catalogShelfRoot.loading && (catalogShelfRoot.cardsModel === null || catalogShelfRoot.cardsModel.count
+                                              === 0)
         spacing: Theme.spaceMd
 
         Repeater {
@@ -117,7 +141,7 @@ ColumnLayout {
     ListView {
         id: shelfList
 
-        visible: catalogShelfRoot.cardsModel.count > 0
+        visible: catalogShelfRoot.cardsModel !== null && catalogShelfRoot.cardsModel.count > 0
         Layout.fillWidth: true
         Layout.preferredHeight: catalogShelfRoot.rowHeight
         orientation: ListView.Horizontal

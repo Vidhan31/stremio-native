@@ -29,17 +29,30 @@ Item {
                 font.weight: Font.Bold
             }
 
-            T.BusyIndicator {
+            Item {
                 visible: SearchController.loading
-                running: SearchController.loading
                 implicitWidth: 20
                 implicitHeight: 20
 
-                contentItem: Rectangle {
+                Rectangle {
+                    anchors.fill: parent
                     radius: width / 2
                     color: "transparent"
-                    border.color: Theme.accent
+                    border.color: Theme.border
                     border.width: 2
+                }
+
+                Item {
+                    anchors.fill: parent
+
+                    Rectangle {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.top: parent.top
+                        width: 6
+                        height: 6
+                        radius: 3
+                        color: Theme.accent
+                    }
 
                     RotationAnimator on rotation {
                         from: 0

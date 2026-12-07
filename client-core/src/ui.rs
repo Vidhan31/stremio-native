@@ -95,6 +95,8 @@ pub struct DiscoverFilterOptionView {
 #[derive(Clone, Debug)]
 pub struct DiscoverSyncView {
     pub has_next_page: bool,
+    pub supports_search: bool,
+    pub active_search: String,
     pub types: Vec<String>,
     pub active_type: String,
     pub catalogs: Vec<String>,
@@ -606,7 +608,7 @@ pub trait UiSink: Send + Sync + 'static {
     fn quit(&self);
 }
 
-/// Cheaply clonable handle used by `client-core` services to notify the UI.
+/// Cheaply cloneable handle used by `client-core` services to notify the UI.
 #[derive(Clone)]
 pub struct UiHandle(Arc<dyn UiSink>);
 

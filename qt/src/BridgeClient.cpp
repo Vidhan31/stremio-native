@@ -961,6 +961,8 @@ void on_discover_synced(std::size_t receiver, const DiscoverSyncData& data) {
     stremio::qt::CallbackAccess::onDiscoverSynced(
         receiver, stremio::qt::DiscoverSyncState {
                       .hasNextPage = data.has_next_page,
+                      .supportsSearch = data.supports_search,
+                      .activeSearch = stremio::qt::toQString(data.active_search),
                       .types = stremio::qt::toStringList(data.types),
                       .activeType = stremio::qt::toQString(data.active_type),
                       .catalogs = stremio::qt::toStringList(data.catalogs),

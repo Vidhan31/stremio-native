@@ -82,6 +82,8 @@ struct DiscoverExtraOptionEntry {
 
 struct DiscoverSyncState {
     bool hasNextPage = false;
+    bool supportsSearch = false;
+    QString activeSearch;
     QStringList types;
     QString activeType;
     QStringList catalogs;

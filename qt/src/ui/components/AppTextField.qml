@@ -13,11 +13,13 @@ ColumnLayout {
     property string placeholderText: ""
     property bool isPassword: false
     property bool passwordVisible: false
+    property bool clearable: false
     property bool hasError: false
     property string leadingIcon: ""
     property alias inputEnabled: input.enabled
 
     signal submitted
+    signal cleared
     signal textEditedByUser(string value)
 
     spacing: Theme.spaceXs
@@ -81,6 +83,21 @@ ColumnLayout {
                                                                      appTextFieldRoot.placeholderText
                 onTextEdited: appTextFieldRoot.textEditedByUser(input.text)
                 onAccepted: appTextFieldRoot.submitted()
+            }
+
+            AppIconButton {
+                visible: appTextFieldRoot.clearable && input.text.length > 0
+                iconName: "close"
+                iconSize: 13
+                buttonSize: 28
+                iconColor: Theme.textMuted
+                tooltipText: qsTr("Clear")
+                Layout.alignment: Qt.AlignVCenter
+                onClicked: {
+                    input.clear();
+                    appTextFieldRoot.textEditedByUser("");
+                    appTextFieldRoot.cleared();
+                }
             }
 
             AppIconButton {

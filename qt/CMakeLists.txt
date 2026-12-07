@@ -245,6 +245,7 @@ set(STREMIO_QML_FILES
     src/ui/components/NavRailButton.qml
     src/ui/components/PasswordResetDialog.qml
     src/ui/components/ProfilePickerView.qml
+    src/ui/components/ShareDialog.qml
     src/ui/components/TopBar.qml
     src/ui/pages/AuthPage.qml
     src/ui/pages/BoardPage.qml

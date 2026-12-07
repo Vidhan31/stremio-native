@@ -32,6 +32,14 @@ bool DiscoverController::hasNextPage() const {
     return m_hasNextPage;
 }
 
+bool DiscoverController::supportsSearch() const {
+    return m_supportsSearch;
+}
+
+QString DiscoverController::activeSearch() const {
+    return m_activeSearch;
+}
+
 QStringList DiscoverController::types() const {
     return m_types;
 }
@@ -173,6 +181,8 @@ void DiscoverController::toggleLibraryPreview() {
 
 void DiscoverController::handleDiscoverSynced(const DiscoverSyncState& state) {
     m_hasNextPage = state.hasNextPage;
+    m_supportsSearch = state.supportsSearch;
+    m_activeSearch = state.activeSearch;
     m_types = state.types;
     m_activeType = state.activeType;
     m_catalogs = state.catalogs;
@@ -201,6 +211,8 @@ void DiscoverController::handleResetScroll() {
 
 void DiscoverController::handleProfileSwitchedCleanup() {
     m_hasNextPage = false;
+    m_supportsSearch = false;
+    m_activeSearch.clear();
     m_types.clear();
     m_activeType.clear();
     m_catalogs.clear();

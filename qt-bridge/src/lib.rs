@@ -153,6 +153,8 @@ mod bridge_impl {
         #[derive(Debug, Clone, PartialEq)]
         struct DiscoverSyncData {
             has_next_page: bool,
+            supports_search: bool,
+            active_search: String,
             types: Vec<String>,
             active_type: String,
             catalogs: Vec<String>,

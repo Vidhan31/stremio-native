@@ -103,6 +103,8 @@ pub(crate) fn to_board_sync(view: &BoardSyncView) -> ffi::BoardSyncData {
 pub(crate) fn to_discover_sync(view: &DiscoverSyncView) -> ffi::DiscoverSyncData {
     ffi::DiscoverSyncData {
         has_next_page: view.has_next_page,
+        supports_search: view.supports_search,
+        active_search: view.active_search.clone(),
         types: view.types.clone(),
         active_type: view.active_type.clone(),
         catalogs: view.catalogs.clone(),
@@ -678,6 +680,8 @@ mod tests {
 
         let discover = to_discover_sync(&DiscoverSyncView {
             has_next_page: true,
+            supports_search: true,
+            active_search: "odyssey".to_owned(),
             types: vec!["movie".to_owned()],
             active_type: "movie".to_owned(),
             catalogs: vec!["Popular".to_owned()],

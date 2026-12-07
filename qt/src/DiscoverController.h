@@ -23,6 +23,8 @@ class DiscoverController final : public QObject {
     QML_SINGLETON
 
     Q_PROPERTY(bool hasNextPage READ hasNextPage NOTIFY discoverChanged FINAL)
+    Q_PROPERTY(bool supportsSearch READ supportsSearch NOTIFY discoverChanged FINAL)
+    Q_PROPERTY(QString activeSearch READ activeSearch NOTIFY discoverChanged FINAL)
     Q_PROPERTY(QStringList types READ types NOTIFY discoverChanged FINAL)
     Q_PROPERTY(QString activeType READ activeType NOTIFY discoverChanged FINAL)
     Q_PROPERTY(QStringList catalogs READ catalogs NOTIFY discoverChanged FINAL)
@@ -40,6 +42,8 @@ public:
     static DiscoverController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
 
     bool hasNextPage() const;
+    bool supportsSearch() const;
+    QString activeSearch() const;
     QStringList types() const;
     QString activeType() const;
     QStringList catalogs() const;
@@ -78,6 +82,8 @@ private:
     DiscoverFilterModel* m_extraOptionsModel = nullptr;
     MediaCardListModel* m_itemsModel = nullptr;
     bool m_hasNextPage = false;
+    bool m_supportsSearch = false;
+    QString m_activeSearch;
     QStringList m_types;
     QString m_activeType;
     QStringList m_catalogs;
