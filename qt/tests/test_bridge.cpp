@@ -1,6 +1,7 @@
 #include "AuthController.h"
 #include "BoardController.h"
 #include "BridgeClient.h"
+#include "CalendarController.h"
 #include "DetailsController.h"
 #include "DiscoverController.h"
 #include "LibraryController.h"
@@ -553,6 +554,90 @@ private slots:
         QVERIFY(!library.continueWatchingMode());
         QCOMPARE(library.activeType(), QStringLiteral("All"));
         QCOMPARE(library.activeSort(), QStringLiteral("Last Watched"));
+    }
+
+    void calendarControllerTracksMonthGridAndSelectedDay() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::CalendarController calendar(&bridge);
+
+        QVERIFY(!calendar.loading());
+        QCOMPARE(calendar.cellsModel()->count(), 0);
+        QCOMPARE(calendar.selectedDayItemsModel()->count(), 0);
+
+        emit bridge.calendarLoadingChanged(true);
+        QVERIFY(calendar.loading());
+
+        stremio::qt::CalendarSyncState state;
+        state.selectedYear = 2026;
+        state.selectedMonth = QStringLiteral("December");
+        state.previousMonth = QStringLiteral("November");
+        state.nextMonth = QStringLiteral("January");
+        state.rowCount = 1;
+        state.cells = {
+            stremio::qt::CalendarCellEntry {
+                .blank = true,
+                .day = 0,
+                .today = false,
+                .items = {},
+            },
+            stremio::qt::CalendarCellEntry {
+                .blank = false,
+                .day = 7,
+                .today = true,
+                .items =
+                    {
+                        stremio::qt::CalendarMediaItemEntry {
+                            .metaId = QStringLiteral("tt0944947"),
+                            .mediaType = QStringLiteral("series"),
+                            .videoId = QStringLiteral("tt0944947:1:1"),
+                            .title = QStringLiteral("Game of Thrones"),
+                            .posterUrl = QStringLiteral("https://example.com/got.jpg"),
+                        },
+                    },
+            },
+            stremio::qt::CalendarCellEntry {
+                .blank = false,
+                .day = 8,
+                .today = false,
+                .items = {},
+            },
+        };
+
+        emit bridge.calendarSynced(state);
+        QVERIFY(!calendar.loading());
+        QCOMPARE(calendar.selectedYear(), 2026);
+        QCOMPARE(calendar.selectedMonth(), QStringLiteral("December"));
+        QCOMPARE(calendar.previousMonth(), QStringLiteral("November"));
+        QCOMPARE(calendar.nextMonth(), QStringLiteral("January"));
+        QCOMPARE(calendar.rowCount(), 1);
+        QCOMPARE(calendar.cellsModel()->count(), 3);
+        // Auto-selects today (day 7)
+        QCOMPARE(calendar.selectedDay(), 7);
+        QVERIFY(calendar.selectedDayIsToday());
+        QCOMPARE(calendar.selectedDayItemsModel()->count(), 1);
+        QCOMPARE(calendar.selectedDayItemsModel()
+                     ->data(calendar.selectedDayItemsModel()->index(0), stremio::qt::CalendarItemListModel::TitleRole)
+                     .toString(),
+                 QStringLiteral("Game of Thrones"));
+
+        // Selecting day 8 updates selectedDay and clears selectedDayItemsModel
+        calendar.selectDay(8);
+        QCOMPARE(calendar.selectedDay(), 8);
+        QVERIFY(!calendar.selectedDayIsToday());
+        QCOMPARE(calendar.selectedDayItemsModel()->count(), 0);
+        QVERIFY(calendar.cellsModel()
+                    ->data(calendar.cellsModel()->index(2), stremio::qt::CalendarCellListModel::SelectedRole)
+                    .toBool());
+
+        // Blank day selection is ignored
+        calendar.selectDay(0);
+        QCOMPARE(calendar.selectedDay(), 8);
+
+        emit bridge.profileSwitchedCleanup();
+        QCOMPARE(calendar.cellsModel()->count(), 0);
+        QCOMPARE(calendar.selectedDayItemsModel()->count(), 0);
+        QCOMPARE(calendar.selectedDay(), 0);
+        QCOMPARE(calendar.selectedYear(), 0);
     }
 };
 

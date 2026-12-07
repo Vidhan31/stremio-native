@@ -34,8 +34,9 @@ mod bridge_impl {
         app_session::{AppSession, SessionStartOptions, StreamActionController, WindowController},
         media_session::MediaSession,
         models::{
-            auth::AuthController, board::BoardController, details::DetailsController,
-            discover::DiscoverController, library::LibraryController, search::SearchController,
+            auth::AuthController, board::BoardController, calendar::CalendarController,
+            details::DetailsController, discover::DiscoverController, library::LibraryController,
+            search::SearchController,
         },
         navigation::NavigationController,
         paths,
@@ -181,6 +182,41 @@ mod bridge_impl {
             active_sort: String,
             column_count: usize,
             items: Vec<MediaCardData>,
+        }
+
+        /// Single airing item on a calendar day.
+        #[derive(Debug, Clone, PartialEq)]
+        struct CalendarMediaItemData {
+            meta_id: String,
+            media_type: String,
+            video_id: String,
+            title: String,
+            poster_url: String,
+        }
+
+        /// Single day cell in the calendar month grid.
+        #[derive(Debug, Clone, PartialEq)]
+        struct CalendarCellData {
+            blank: bool,
+            day: i32,
+            today: bool,
+            items: Vec<CalendarMediaItemData>,
+        }
+
+        /// Single week row (7 cells) in the calendar month grid.
+        #[derive(Debug, Clone, PartialEq)]
+        struct CalendarRowData {
+            cells: Vec<CalendarCellData>,
+        }
+
+        /// Full Calendar month projection snapshot.
+        #[derive(Debug, Clone, PartialEq)]
+        struct CalendarSyncData {
+            selected_year: i32,
+            selected_month: String,
+            previous_month: String,
+            next_month: String,
+            rows: Vec<CalendarRowData>,
         }
 
         /// Single episode entry projected for series Details view.
@@ -335,6 +371,9 @@ mod bridge_impl {
             fn on_library_reset_scroll(receiver: usize);
             fn on_select_library_continue_watching(receiver: usize);
 
+            fn on_calendar_loading(receiver: usize, loading: bool);
+            fn on_calendar_synced(receiver: usize, data: &CalendarSyncData);
+
             fn on_details_loading(receiver: usize, loading: bool);
             fn on_details_synced(receiver: usize, data: &DetailsSyncData);
             fn on_details_library_flags(
@@ -449,6 +488,16 @@ mod bridge_impl {
             fn library_dismiss_item(&self, id: &str) -> Result<()>;
             fn library_play_item(&self, id: &str) -> Result<()>;
 
+            // Calendar
+            fn calendar_previous(&self) -> Result<()>;
+            fn calendar_next(&self) -> Result<()>;
+            fn calendar_select_item(
+                &self,
+                id: &str,
+                media_type: &str,
+                video_id: &str,
+            ) -> Result<()>;
+
             // Details & Streams
             fn details_toggle_library(&self) -> Result<()>;
             fn details_toggle_watched(&self) -> Result<()>;
@@ -489,6 +538,7 @@ mod bridge_impl {
         pub(crate) board: BoardController,
         pub(crate) discover: DiscoverController,
         pub(crate) library: LibraryController,
+        pub(crate) calendar: CalendarController,
         pub(crate) details: DetailsController,
         pub(crate) search: SearchController,
         pub(crate) streams: StreamActionController,
@@ -505,6 +555,7 @@ mod bridge_impl {
                 board: session.board.clone(),
                 discover: session.discover.clone(),
                 library: session.library.clone(),
+                calendar: session.calendar.clone(),
                 details: session.details.clone(),
                 search: session.search.clone(),
                 streams: session.streams.clone(),
@@ -964,6 +1015,26 @@ mod bridge_impl {
 
         fn search_catalog_visible(&self, index: i32) -> Result<(), String> {
             self.with_controllers(|c| c.search.catalog_visible(index))
+        }
+
+        fn calendar_previous(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.calendar.previous())
+        }
+
+        fn calendar_next(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.calendar.next())
+        }
+
+        fn calendar_select_item(
+            &self,
+            id: &str,
+            media_type: &str,
+            video_id: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.calendar
+                    .select_item(id.to_owned(), media_type.to_owned(), video_id.to_owned());
+            })
         }
     }
 

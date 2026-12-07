@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 use client_core::{
     navigation::{DetailsPresentation, NavigationController, NavigationSnapshot, Route},
     ui::{
-        BoardSectionView, BoardSyncView, DetailsSyncView, DiscoverSyncView, EpisodeItemView,
-        LibrarySyncView, MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView,
-        SearchSuggestionView, StreamLinkView, UiEvent,
+        BoardSectionView, BoardSyncView, CalendarCellView, CalendarMediaItemView, CalendarRowView,
+        CalendarSyncView, DetailsSyncView, DiscoverSyncView, EpisodeItemView, LibrarySyncView,
+        MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView, SearchSuggestionView,
+        StreamLinkView, UiEvent,
     },
     ui_state::AppUiState,
 };
@@ -138,6 +139,41 @@ pub(crate) fn to_library_sync(view: &LibrarySyncView) -> ffi::LibrarySyncData {
         active_sort: view.active_sort.clone(),
         column_count: view.column_count,
         items: view.items.iter().map(to_media_card).collect(),
+    }
+}
+
+fn to_calendar_media_item(item: &CalendarMediaItemView) -> ffi::CalendarMediaItemData {
+    ffi::CalendarMediaItemData {
+        meta_id: item.meta_id.clone(),
+        media_type: item.media_type.clone(),
+        video_id: item.video_id.clone(),
+        title: item.title.clone(),
+        poster_url: item.poster_url.clone(),
+    }
+}
+
+fn to_calendar_cell(cell: &CalendarCellView) -> ffi::CalendarCellData {
+    ffi::CalendarCellData {
+        blank: cell.blank,
+        day: cell.day,
+        today: cell.today,
+        items: cell.items.iter().map(to_calendar_media_item).collect(),
+    }
+}
+
+fn to_calendar_row(row: &CalendarRowView) -> ffi::CalendarRowData {
+    ffi::CalendarRowData {
+        cells: row.cells.iter().map(to_calendar_cell).collect(),
+    }
+}
+
+pub(crate) fn to_calendar_sync(view: &CalendarSyncView) -> ffi::CalendarSyncData {
+    ffi::CalendarSyncData {
+        selected_year: view.selected_year,
+        selected_month: view.selected_month.clone(),
+        previous_month: view.previous_month.clone(),
+        next_month: view.next_month.clone(),
+        rows: view.rows.iter().map(to_calendar_row).collect(),
     }
 }
 
@@ -454,6 +490,11 @@ fn dispatch_catalog_and_search_event(receiver: usize, event: &UiEvent) -> bool {
         UiEvent::SelectLibraryContinueWatching => {
             ffi::on_select_library_continue_watching(receiver);
         }
+        UiEvent::CalendarLoading(loading) => ffi::on_calendar_loading(receiver, *loading),
+        UiEvent::CalendarSynced(view) => {
+            let data = to_calendar_sync(view);
+            ffi::on_calendar_synced(receiver, &data);
+        }
         UiEvent::SearchLocalSynced(suggestions) => {
             let converted: Vec<ffi::SearchSuggestionData> =
                 suggestions.iter().map(to_search_suggestion).collect();
@@ -550,7 +591,8 @@ mod tests {
     use client_core::{
         navigation::{DetailsPresentation, NavigationSnapshot, Route, Tab},
         ui::{
-            BoardSectionView, BoardSyncView, DetailsSyncView, DiscoverFilterOptionView,
+            BoardSectionView, BoardSyncView, CalendarCellView, CalendarMediaItemView,
+            CalendarRowView, CalendarSyncView, DetailsSyncView, DiscoverFilterOptionView,
             DiscoverSyncView, EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView,
             RgbaImage, SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent,
             UiHandle,
@@ -558,8 +600,8 @@ mod tests {
     };
 
     use super::{
-        AuthPresence, ForwardHistory, to_auth_state, to_board_sync, to_details_sync,
-        to_discover_sync, to_library_sync, to_navigation_state, to_player_opening,
+        AuthPresence, ForwardHistory, to_auth_state, to_board_sync, to_calendar_sync,
+        to_details_sync, to_discover_sync, to_library_sync, to_navigation_state, to_player_opening,
         to_search_results, to_search_suggestion, to_stream_link,
     };
     use crate::bridge_impl::{QtUiSink, bridge_info, ping};
@@ -839,5 +881,46 @@ mod tests {
         assert_eq!(library.active_sort, "A–Z");
         assert_eq!(library.column_count, 6);
         assert_eq!(library.items.len(), 1);
+
+        let calendar = to_calendar_sync(&CalendarSyncView {
+            selected_year: 2026,
+            selected_month: "December".to_owned(),
+            previous_month: "November".to_owned(),
+            next_month: "January".to_owned(),
+            rows: vec![CalendarRowView {
+                cells: vec![
+                    CalendarCellView {
+                        blank: true,
+                        day: 0,
+                        today: false,
+                        items: Vec::new(),
+                    },
+                    CalendarCellView {
+                        blank: false,
+                        day: 7,
+                        today: true,
+                        items: vec![CalendarMediaItemView {
+                            meta_id: "tt0944947".to_owned(),
+                            media_type: "series".to_owned(),
+                            video_id: "tt0944947:1:1".to_owned(),
+                            title: "Winter Is Coming".to_owned(),
+                            poster_url: "https://example.com/got.jpg".to_owned(),
+                            poster: None,
+                        }],
+                    },
+                ],
+            }],
+        });
+        assert_eq!(calendar.selected_year, 2026);
+        assert_eq!(calendar.selected_month, "December");
+        assert_eq!(calendar.previous_month, "November");
+        assert_eq!(calendar.next_month, "January");
+        assert_eq!(calendar.rows.len(), 1);
+        assert_eq!(calendar.rows[0].cells.len(), 2);
+        assert!(calendar.rows[0].cells[0].blank);
+        assert_eq!(calendar.rows[0].cells[1].day, 7);
+        assert!(calendar.rows[0].cells[1].today);
+        assert_eq!(calendar.rows[0].cells[1].items.len(), 1);
+        assert_eq!(calendar.rows[0].cells[1].items[0].meta_id, "tt0944947");
     }
 }

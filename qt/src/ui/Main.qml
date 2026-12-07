@@ -18,12 +18,10 @@ T.ApplicationWindow {
                                           !== NavigationState.BoardTab && NavigationState.activeTab
                                           !== NavigationState.DiscoverTab && NavigationState.activeTab
                                           !== NavigationState.LibraryTab && NavigationState.activeTab
+                                          !== NavigationState.CalendarTab && NavigationState.activeTab
                                           !== NavigationState.SearchTab
 
     readonly property string unportedTabTitle: {
-        if (NavigationState.activeTab === NavigationState.CalendarTab) {
-            return qsTr("Calendar");
-        }
         if (NavigationState.activeTab === NavigationState.AddonsTab) {
             return qsTr("Addons");
         }
@@ -34,9 +32,6 @@ T.ApplicationWindow {
     }
 
     readonly property string unportedTabIcon: {
-        if (NavigationState.activeTab === NavigationState.CalendarTab) {
-            return "calendar-outline";
-        }
         if (NavigationState.activeTab === NavigationState.AddonsTab) {
             return "addons-outline";
         }
@@ -126,6 +121,12 @@ T.ApplicationWindow {
                     objectName: "libraryPage"
                     anchors.fill: parent
                     visible: !window.inDetailsRoute && NavigationState.activeTab === NavigationState.LibraryTab
+                }
+
+                CalendarPage {
+                    objectName: "calendarPage"
+                    anchors.fill: parent
+                    visible: !window.inDetailsRoute && NavigationState.activeTab === NavigationState.CalendarTab
                 }
 
                 SearchPage {

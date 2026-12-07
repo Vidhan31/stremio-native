@@ -236,6 +236,14 @@ struct CallbackAccess {
         postToReceiver(receiver, [](BridgeClient* client) { client->handleRustSelectLibraryContinueWatching(); });
     }
 
+    static void onCalendarLoading(std::size_t receiver, bool loading) {
+        postToReceiver(receiver, [loading](BridgeClient* client) { client->handleRustCalendarLoading(loading); });
+    }
+
+    static void onCalendarSynced(std::size_t receiver, const CalendarSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustCalendarSynced(state); });
+    }
+
     static void onDetailsLoading(std::size_t receiver, bool loading) {
         postToReceiver(receiver, [loading](BridgeClient* client) { client->handleRustDetailsLoading(loading); });
     }
@@ -338,6 +346,8 @@ struct BridgeClient::Impl {
     std::optional<DiscoverSyncState> lastDiscover;
     std::optional<LibrarySyncState> lastLibrary;
     std::optional<bool> lastLibraryContinueWatchingMode;
+    std::optional<CalendarSyncState> lastCalendar;
+    std::optional<bool> lastCalendarLoading;
     std::optional<DetailsSyncState> lastDetails;
     std::optional<QVector<StreamEntry>> lastStreams;
     QStringList lastProviders;
@@ -631,6 +641,15 @@ void BridgeClient::replayLibraryState() const {
     }
 }
 
+void BridgeClient::replayCalendarState() const {
+    if (m_impl->lastCalendarLoading.has_value()) {
+        emit const_cast<BridgeClient*>(this)->calendarLoadingChanged(*m_impl->lastCalendarLoading);
+    }
+    if (m_impl->lastCalendar.has_value()) {
+        emit const_cast<BridgeClient*>(this)->calendarSynced(*m_impl->lastCalendar);
+    }
+}
+
 void BridgeClient::replayDetailsState() const {
     if (m_impl->lastDetails.has_value()) {
         emit const_cast<BridgeClient*>(this)->detailsSynced(*m_impl->lastDetails);
@@ -703,6 +722,8 @@ void BridgeClient::handleRustProfileSwitchedCleanup() {
     m_impl->lastDiscover.reset();
     m_impl->lastLibrary.reset();
     m_impl->lastLibraryContinueWatchingMode.reset();
+    m_impl->lastCalendar.reset();
+    m_impl->lastCalendarLoading.reset();
     m_impl->lastDetails.reset();
     m_impl->lastStreams.reset();
     m_impl->lastProviders.clear();
@@ -813,6 +834,17 @@ void BridgeClient::handleRustLibraryResetScroll() {
 
 void BridgeClient::handleRustSelectLibraryContinueWatching() {
     emit selectLibraryContinueWatchingRequested();
+}
+
+void BridgeClient::handleRustCalendarLoading(bool loading) {
+    m_impl->lastCalendarLoading = loading;
+    emit calendarLoadingChanged(loading);
+}
+
+void BridgeClient::handleRustCalendarSynced(const CalendarSyncState& state) {
+    m_impl->lastCalendarLoading = false;
+    m_impl->lastCalendar = state;
+    emit calendarSynced(state);
 }
 
 void BridgeClient::handleRustDetailsLoading(bool loading) {
@@ -1081,6 +1113,49 @@ void on_library_reset_scroll(std::size_t receiver) {
 
 void on_select_library_continue_watching(std::size_t receiver) {
     stremio::qt::CallbackAccess::onSelectLibraryContinueWatching(receiver);
+}
+
+void on_calendar_loading(std::size_t receiver, bool loading) {
+    stremio::qt::CallbackAccess::onCalendarLoading(receiver, loading);
+}
+
+void on_calendar_synced(std::size_t receiver, const CalendarSyncData& data) {
+    QVector<stremio::qt::CalendarCellEntry> cells;
+    int totalCells = 0;
+    for (const auto& row : data.rows) {
+        totalCells += static_cast<int>(row.cells.size());
+    }
+    cells.reserve(totalCells);
+    for (const auto& row : data.rows) {
+        for (const auto& cell : row.cells) {
+            QVector<stremio::qt::CalendarMediaItemEntry> items;
+            items.reserve(static_cast<int>(cell.items.size()));
+            for (const auto& item : cell.items) {
+                items.push_back(stremio::qt::CalendarMediaItemEntry {
+                    .metaId = stremio::qt::toQString(item.meta_id),
+                    .mediaType = stremio::qt::toQString(item.media_type),
+                    .videoId = stremio::qt::toQString(item.video_id),
+                    .title = stremio::qt::toQString(item.title),
+                    .posterUrl = stremio::qt::toQString(item.poster_url),
+                });
+            }
+            cells.push_back(stremio::qt::CalendarCellEntry {
+                .blank = cell.blank,
+                .day = cell.day,
+                .today = cell.today,
+                .items = std::move(items),
+            });
+        }
+    }
+    stremio::qt::CallbackAccess::onCalendarSynced(receiver,
+                                                  stremio::qt::CalendarSyncState {
+                                                      .selectedYear = data.selected_year,
+                                                      .selectedMonth = stremio::qt::toQString(data.selected_month),
+                                                      .previousMonth = stremio::qt::toQString(data.previous_month),
+                                                      .nextMonth = stremio::qt::toQString(data.next_month),
+                                                      .rowCount = static_cast<int>(data.rows.size()),
+                                                      .cells = std::move(cells),
+                                                  });
 }
 
 void on_details_loading(std::size_t receiver, bool loading) {

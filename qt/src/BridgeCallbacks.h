@@ -9,6 +9,7 @@ namespace stremio::bridge {
 
 struct AuthStateData;
 struct BoardSyncData;
+struct CalendarSyncData;
 struct DetailsSyncData;
 struct DiscoverSyncData;
 struct ImageResultData;
@@ -53,6 +54,9 @@ void on_library_meta(std::size_t receiver, bool has_next_page, bool authenticate
 void on_library_continue_watching_mode(std::size_t receiver, bool enabled);
 void on_library_reset_scroll(std::size_t receiver);
 void on_select_library_continue_watching(std::size_t receiver);
+
+void on_calendar_loading(std::size_t receiver, bool loading);
+void on_calendar_synced(std::size_t receiver, const CalendarSyncData& data);
 
 void on_details_loading(std::size_t receiver, bool loading);
 void on_details_synced(std::size_t receiver, const DetailsSyncData& data);

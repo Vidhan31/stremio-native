@@ -81,6 +81,7 @@ public:
     void replayBoardState() const;
     void replayDiscoverState() const;
     void replayLibraryState() const;
+    void replayCalendarState() const;
     void replayDetailsState() const;
     void replaySearchState() const;
 
@@ -117,6 +118,9 @@ signals:
     void libraryContinueWatchingModeChanged(bool enabled);
     void libraryResetScroll();
     void selectLibraryContinueWatchingRequested();
+
+    void calendarLoadingChanged(bool loading);
+    void calendarSynced(const stremio::qt::CalendarSyncState& state);
 
     void detailsLoadingChanged(bool loading);
     void detailsSynced(const stremio::qt::DetailsSyncState& state);
@@ -160,6 +164,8 @@ private:
     void handleRustLibraryContinueWatchingMode(bool enabled);
     void handleRustLibraryResetScroll();
     void handleRustSelectLibraryContinueWatching();
+    void handleRustCalendarLoading(bool loading);
+    void handleRustCalendarSynced(const CalendarSyncState& state);
     void handleRustDetailsLoading(bool loading);
     void handleRustDetailsSynced(const DetailsSyncState& state);
     void handleRustDetailsLibraryFlags(bool isInLibrary, bool isWatched, bool notificationsEnabled);

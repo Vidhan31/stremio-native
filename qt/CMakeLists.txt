@@ -249,6 +249,7 @@ set(STREMIO_QML_FILES
     src/ui/components/TopBar.qml
     src/ui/pages/AuthPage.qml
     src/ui/pages/BoardPage.qml
+    src/ui/pages/CalendarPage.qml
     src/ui/pages/DetailsPage.qml
     src/ui/pages/DiscoverPage.qml
     src/ui/pages/LibraryPage.qml
@@ -297,6 +298,12 @@ qt_add_qml_module(stremio_qt_ui
         src/BridgeClient.cpp
         src/BridgeClient.h
         src/BridgeTypes.h
+        src/CalendarCellListModel.cpp
+        src/CalendarCellListModel.h
+        src/CalendarController.cpp
+        src/CalendarController.h
+        src/CalendarItemListModel.cpp
+        src/CalendarItemListModel.h
         src/ControllerUtils.h
         src/DetailsController.cpp
         src/DetailsController.h

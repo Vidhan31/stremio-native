@@ -107,6 +107,30 @@ struct LibrarySyncState {
     QVector<MediaCardEntry> items;
 };
 
+struct CalendarMediaItemEntry {
+    QString metaId;
+    QString mediaType;
+    QString videoId;
+    QString title;
+    QString posterUrl;
+};
+
+struct CalendarCellEntry {
+    bool blank = true;
+    int day = 0;
+    bool today = false;
+    QVector<CalendarMediaItemEntry> items;
+};
+
+struct CalendarSyncState {
+    int selectedYear = 0;
+    QString selectedMonth;
+    QString previousMonth;
+    QString nextMonth;
+    int rowCount = 0;
+    QVector<CalendarCellEntry> cells;
+};
+
 struct EpisodeEntry {
     QString episodeId;
     QString title;
