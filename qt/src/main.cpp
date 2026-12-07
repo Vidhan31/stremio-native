@@ -5,6 +5,7 @@
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QMetaObject>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickWindow>
@@ -20,6 +21,12 @@
 
 #include <sys/socket.h>
 #include <unistd.h>
+#elif defined(Q_OS_WIN)
+#include <atomic>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 Q_IMPORT_QML_PLUGIN(StremioPlugin)
@@ -62,6 +69,39 @@ void installUnixSignalHandlers(QCoreApplication& app) {
 }
 
 } // namespace
+#elif defined(Q_OS_WIN)
+namespace {
+
+std::atomic<QCoreApplication*> g_winApp {nullptr};
+
+BOOL WINAPI windowsCtrlHandler(DWORD ctrlType) {
+    switch (ctrlType) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            if (auto* app = g_winApp.load(std::memory_order_acquire)) {
+                QMetaObject::invokeMethod(app, &QCoreApplication::quit, Qt::QueuedConnection);
+                return TRUE;
+            }
+            return FALSE;
+        default:
+            return FALSE;
+    }
+}
+
+void installWindowsCtrlHandler(QCoreApplication& app) {
+    g_winApp.store(&app, std::memory_order_release);
+    ::SetConsoleCtrlHandler(windowsCtrlHandler, TRUE);
+}
+
+void uninstallWindowsCtrlHandler() {
+    g_winApp.store(nullptr, std::memory_order_release);
+    ::SetConsoleCtrlHandler(windowsCtrlHandler, FALSE);
+}
+
+} // namespace
 #endif
 
 #ifndef STREMIO_QT_VERSION
@@ -85,6 +125,8 @@ int main(int argc, char* argv[]) {
     std::setlocale(LC_NUMERIC, "C");
 #if defined(Q_OS_UNIX)
     installUnixSignalHandlers(app);
+#elif defined(Q_OS_WIN)
+    installWindowsCtrlHandler(app);
 #endif
 
     QGuiApplication::setApplicationName(u"Stremio"_s);
@@ -138,6 +180,9 @@ int main(int argc, char* argv[]) {
     }
 
     // Tear down AppSession strictly after Main window and Qt's render thread exit.
+#if defined(Q_OS_WIN)
+    uninstallWindowsCtrlHandler();
+#endif
     if (imageProvider != nullptr) {
         imageProvider->detach();
     }
