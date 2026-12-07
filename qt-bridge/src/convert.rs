@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex};
 use client_core::{
     navigation::{DetailsPresentation, NavigationController, NavigationSnapshot, Route},
     ui::{
-        BoardSectionView, BoardSyncView, CalendarCellView, CalendarMediaItemView, CalendarRowView,
-        CalendarSyncView, DetailsSyncView, DiscoverSyncView, EpisodeItemView, LibrarySyncView,
-        MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView, SearchSuggestionView,
-        StreamLinkView, UiEvent,
+        AddonDetailsSyncView, AddonItemView, BoardSectionView, BoardSyncView, CalendarCellView,
+        CalendarMediaItemView, CalendarRowView, CalendarSyncView, DetailsSyncView,
+        DiscoverSyncView, EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView,
+        RgbaImage, SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent,
     },
     ui_state::AppUiState,
 };
@@ -297,6 +297,75 @@ pub(crate) fn to_player_opening(view: &PlayerOpeningView) -> ffi::PlayerOpeningD
     }
 }
 
+pub(crate) fn to_addon_item(view: &AddonItemView) -> ffi::AddonItemData {
+    ffi::AddonItemData {
+        id: view.id.clone(),
+        name: view.name.clone(),
+        version: view.version.clone(),
+        description: view.description.clone(),
+        logo_url: view.logo_url.clone(),
+        is_installed: view.is_installed,
+        transport_url: view.transport_url.clone(),
+        configuration_url: view.configuration_url.clone(),
+        types_label: view.types_label.clone(),
+        configurable: view.configurable,
+        configuration_required: view.configuration_required,
+        supports_movie: view.supports_movie,
+        supports_series: view.supports_series,
+        supports_anime: view.supports_anime,
+        supports_tv: view.supports_tv,
+        adult: view.adult,
+        p2p: view.p2p,
+        official: view.official,
+        protected_addon: view.protected,
+    }
+}
+
+fn empty_addon_item_data() -> ffi::AddonItemData {
+    ffi::AddonItemData {
+        id: String::new(),
+        name: String::new(),
+        version: String::new(),
+        description: String::new(),
+        logo_url: String::new(),
+        is_installed: false,
+        transport_url: String::new(),
+        configuration_url: String::new(),
+        types_label: String::new(),
+        configurable: false,
+        configuration_required: false,
+        supports_movie: false,
+        supports_series: false,
+        supports_anime: false,
+        supports_tv: false,
+        adult: false,
+        p2p: false,
+        official: false,
+        protected_addon: false,
+    }
+}
+
+pub(crate) fn to_addons_sync(has_next_page: bool, items: &[AddonItemView]) -> ffi::AddonsSyncData {
+    ffi::AddonsSyncData {
+        has_next_page,
+        items: items.iter().map(to_addon_item).collect(),
+    }
+}
+
+pub(crate) fn to_addon_details_sync(view: &AddonDetailsSyncView) -> ffi::AddonDetailsSyncData {
+    ffi::AddonDetailsSyncData {
+        loading: view.loading,
+        error: view.error.clone(),
+        has_addon: view.addon.is_some(),
+        addon: view
+            .addon
+            .as_ref()
+            .map_or_else(empty_addon_item_data, to_addon_item),
+        configurable: view.configurable,
+        configuration_required: view.configuration_required,
+    }
+}
+
 pub(crate) fn dispatch_image_fetched(receiver: usize, result: &ffi::ImageResultData) {
     #[cfg(not(test))]
     ffi::on_image_fetched(receiver, result);
@@ -505,6 +574,46 @@ fn dispatch_catalog_and_search_event(receiver: usize, event: &UiEvent) -> bool {
             let data = to_search_results(view);
             ffi::on_search_results_synced(receiver, &data);
         }
+        UiEvent::AddonsSynced {
+            has_next_page,
+            items,
+        } => {
+            let data = to_addons_sync(*has_next_page, items);
+            ffi::on_addons_synced(receiver, &data);
+        }
+        UiEvent::AddonDetailsSynced(view) => {
+            let data = to_addon_details_sync(view);
+            ffi::on_addon_details_synced(receiver, &data);
+        }
+        UiEvent::OpenAddonDetails(transport_url) => {
+            ffi::on_open_addon_details(receiver, transport_url);
+        }
+        UiEvent::CommunityAddonsLoading => ffi::on_community_addons_loading(receiver),
+        UiEvent::CommunityAddonsLoaded {
+            items,
+            has_next_page,
+            append,
+            revision,
+        } => {
+            if !client_core::community_addons::is_revision_current(*revision) {
+                return true;
+            }
+            let converted: Vec<ffi::AddonItemData> = items.iter().map(to_addon_item).collect();
+            ffi::on_community_addons_loaded(
+                receiver,
+                &converted,
+                *has_next_page,
+                *append,
+                *revision,
+            );
+        }
+        UiEvent::CommunityAddonsUnavailable { message, revision } => {
+            if !client_core::community_addons::is_revision_current(*revision) {
+                return true;
+            }
+            ffi::on_community_addons_unavailable(receiver, message, *revision);
+        }
+        UiEvent::CommunityAdultUnlocked => ffi::on_community_adult_unlocked(receiver),
         _ => return false,
     }
     true
@@ -591,18 +700,19 @@ mod tests {
     use client_core::{
         navigation::{DetailsPresentation, NavigationSnapshot, Route, Tab},
         ui::{
-            BoardSectionView, BoardSyncView, CalendarCellView, CalendarMediaItemView,
-            CalendarRowView, CalendarSyncView, DetailsSyncView, DiscoverFilterOptionView,
-            DiscoverSyncView, EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView,
-            RgbaImage, SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent,
-            UiHandle,
+            AddonDetailsSyncView, AddonItemView, BoardSectionView, BoardSyncView, CalendarCellView,
+            CalendarMediaItemView, CalendarRowView, CalendarSyncView, DetailsSyncView,
+            DiscoverFilterOptionView, DiscoverSyncView, EpisodeItemView, LibrarySyncView,
+            MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView,
+            SearchSuggestionView, StreamLinkView, UiEvent, UiHandle,
         },
     };
 
     use super::{
-        AuthPresence, ForwardHistory, to_auth_state, to_board_sync, to_calendar_sync,
-        to_details_sync, to_discover_sync, to_library_sync, to_navigation_state, to_player_opening,
-        to_search_results, to_search_suggestion, to_stream_link,
+        AuthPresence, ForwardHistory, to_addon_details_sync, to_addons_sync, to_auth_state,
+        to_board_sync, to_calendar_sync, to_details_sync, to_discover_sync, to_library_sync,
+        to_navigation_state, to_player_opening, to_search_results, to_search_suggestion,
+        to_stream_link,
     };
     use crate::bridge_impl::{QtUiSink, bridge_info, ping};
 
@@ -922,5 +1032,47 @@ mod tests {
         assert!(calendar.rows[0].cells[1].today);
         assert_eq!(calendar.rows[0].cells[1].items.len(), 1);
         assert_eq!(calendar.rows[0].cells[1].items[0].meta_id, "tt0944947");
+
+        let sample_addon = AddonItemView {
+            id: "com.stremio.cinemeta".to_owned(),
+            name: "Cinemeta".to_owned(),
+            version: "v.3.0.14".to_owned(),
+            description: "The official addon".to_owned(),
+            logo_url: "https://example.com/logo.png".to_owned(),
+            logo: None,
+            is_installed: true,
+            transport_url: "https://v3-cinemeta.strem.io/manifest.json".to_owned(),
+            configuration_url: "https://v3-cinemeta.strem.io/configure".to_owned(),
+            types_label: "Movie & Series".to_owned(),
+            configurable: true,
+            configuration_required: false,
+            supports_movie: true,
+            supports_series: true,
+            supports_anime: false,
+            supports_tv: false,
+            background_url: String::new(),
+            background_image: None,
+            adult: false,
+            p2p: false,
+            official: true,
+            protected: true,
+        };
+        let addons_sync = to_addons_sync(true, std::slice::from_ref(&sample_addon));
+        assert!(addons_sync.has_next_page);
+        assert_eq!(addons_sync.items.len(), 1);
+        assert!(addons_sync.items[0].official);
+        assert!(addons_sync.items[0].protected_addon);
+        assert!(addons_sync.items[0].configurable);
+
+        let details_sync = to_addon_details_sync(&AddonDetailsSyncView {
+            loading: false,
+            error: String::new(),
+            addon: Some(sample_addon),
+            configurable: true,
+            configuration_required: false,
+        });
+        assert!(!details_sync.loading);
+        assert!(details_sync.has_addon);
+        assert_eq!(details_sync.addon.name, "Cinemeta");
     }
 }

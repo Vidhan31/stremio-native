@@ -218,4 +218,40 @@ struct SearchResultsSyncState {
     QVector<BoardSectionEntry> sections;
 };
 
+struct AddonItemEntry {
+    QString id;
+    QString name;
+    QString version;
+    QString description;
+    QString logoUrl;
+    bool isInstalled = false;
+    QString transportUrl;
+    QString configurationUrl;
+    QString typesLabel;
+    bool configurable = false;
+    bool configurationRequired = false;
+    bool supportsMovie = false;
+    bool supportsSeries = false;
+    bool supportsAnime = false;
+    bool supportsTv = false;
+    bool adult = false;
+    bool p2p = false;
+    bool official = false;
+    bool protectedAddon = false;
+};
+
+struct AddonsSyncState {
+    bool hasNextPage = false;
+    QVector<AddonItemEntry> items;
+};
+
+struct AddonDetailsSyncState {
+    bool loading = false;
+    QString error;
+    bool hasAddon = false;
+    AddonItemEntry addon;
+    bool configurable = false;
+    bool configurationRequired = false;
+};
+
 } // namespace stremio::qt

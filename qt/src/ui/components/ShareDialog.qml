@@ -9,6 +9,12 @@ T.Popup {
     id: shareDialogRoot
 
     property bool copied: false
+    property string titleText: qsTr("Share")
+    property string shareUrl: DetailsController.shareUrl
+    property bool useCustomHandlers: false
+
+    signal copyRequested
+    signal socialShareRequested(string platform)
 
     modal: true
     anchors.centerIn: T.Overlay.overlay
@@ -41,7 +47,7 @@ T.Popup {
 
             Text {
                 Layout.fillWidth: true
-                text: qsTr("Share")
+                text: shareDialogRoot.titleText
                 color: Theme.textPrimary
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontH2
@@ -69,7 +75,13 @@ T.Popup {
                 focusPolicy: Qt.StrongFocus
                 Accessible.role: Accessible.Button
                 Accessible.name: qsTr("Share on Facebook")
-                onClicked: DetailsController.shareSocial("facebook")
+                onClicked: {
+                    if (shareDialogRoot.useCustomHandlers) {
+                        shareDialogRoot.socialShareRequested("facebook");
+                    } else {
+                        DetailsController.shareSocial("facebook");
+                    }
+                }
 
                 background: Rectangle {
                     radius: Theme.radiusMd
@@ -96,7 +108,13 @@ T.Popup {
                 focusPolicy: Qt.StrongFocus
                 Accessible.role: Accessible.Button
                 Accessible.name: qsTr("Share on X")
-                onClicked: DetailsController.shareSocial("x")
+                onClicked: {
+                    if (shareDialogRoot.useCustomHandlers) {
+                        shareDialogRoot.socialShareRequested("x");
+                    } else {
+                        DetailsController.shareSocial("x");
+                    }
+                }
 
                 background: Rectangle {
                     radius: Theme.radiusMd
@@ -123,7 +141,13 @@ T.Popup {
                 focusPolicy: Qt.StrongFocus
                 Accessible.role: Accessible.Button
                 Accessible.name: qsTr("Share on Reddit")
-                onClicked: DetailsController.shareSocial("reddit")
+                onClicked: {
+                    if (shareDialogRoot.useCustomHandlers) {
+                        shareDialogRoot.socialShareRequested("reddit");
+                    } else {
+                        DetailsController.shareSocial("reddit");
+                    }
+                }
 
                 background: Rectangle {
                     radius: Theme.radiusMd
@@ -160,7 +184,7 @@ T.Popup {
                 T.TextField {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    text: DetailsController.shareUrl
+                    text: shareDialogRoot.shareUrl
                     readOnly: true
                     selectByMouse: true
                     color: Theme.textSecondary
@@ -178,7 +202,11 @@ T.Popup {
                     text: shareDialogRoot.copied ? qsTr("Copied") : qsTr("Copy")
                     implicitHeight: 36
                     onClicked: {
-                        DetailsController.copyShareLink();
+                        if (shareDialogRoot.useCustomHandlers) {
+                            shareDialogRoot.copyRequested();
+                        } else {
+                            DetailsController.copyShareLink();
+                        }
                         shareDialogRoot.copied = true;
                         copiedResetTimer.restart();
                     }

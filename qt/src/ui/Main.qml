@@ -18,13 +18,11 @@ T.ApplicationWindow {
                                           !== NavigationState.BoardTab && NavigationState.activeTab
                                           !== NavigationState.DiscoverTab && NavigationState.activeTab
                                           !== NavigationState.LibraryTab && NavigationState.activeTab
+                                          !== NavigationState.AddonsTab && NavigationState.activeTab
                                           !== NavigationState.CalendarTab && NavigationState.activeTab
                                           !== NavigationState.SearchTab
 
     readonly property string unportedTabTitle: {
-        if (NavigationState.activeTab === NavigationState.AddonsTab) {
-            return qsTr("Addons");
-        }
         if (NavigationState.activeTab === NavigationState.SettingsTab) {
             return qsTr("Settings");
         }
@@ -32,9 +30,6 @@ T.ApplicationWindow {
     }
 
     readonly property string unportedTabIcon: {
-        if (NavigationState.activeTab === NavigationState.AddonsTab) {
-            return "addons-outline";
-        }
         if (NavigationState.activeTab === NavigationState.SettingsTab) {
             return "settings-outline";
         }
@@ -123,6 +118,12 @@ T.ApplicationWindow {
                     visible: !window.inDetailsRoute && NavigationState.activeTab === NavigationState.LibraryTab
                 }
 
+                AddonsPage {
+                    objectName: "addonsPage"
+                    anchors.fill: parent
+                    visible: !window.inDetailsRoute && NavigationState.activeTab === NavigationState.AddonsTab
+                }
+
                 CalendarPage {
                     objectName: "calendarPage"
                     anchors.fill: parent
@@ -158,6 +159,10 @@ T.ApplicationWindow {
     // Startup / in-session local profile selection gate
     ProfilePickerView {
         anchors.fill: parent
+    }
+
+    AddonDetailsDialog {
+        id: addonDetailsDialog
     }
 
     // Global error banner overlay

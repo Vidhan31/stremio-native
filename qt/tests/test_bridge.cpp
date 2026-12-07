@@ -1,3 +1,4 @@
+#include "AddonsController.h"
 #include "AuthController.h"
 #include "BoardController.h"
 #include "BridgeClient.h"
@@ -638,6 +639,82 @@ private slots:
         QCOMPARE(calendar.selectedDayItemsModel()->count(), 0);
         QCOMPARE(calendar.selectedDay(), 0);
         QCOMPARE(calendar.selectedYear(), 0);
+    }
+
+    void addonsControllerFiltersAndTracksDetailsState() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::AddonsController addons(&bridge);
+
+        QCOMPARE(addons.activeSource(), QStringLiteral("Installed"));
+        QCOMPARE(addons.activeType(), QStringLiteral("All"));
+        QVERIFY(addons.canReorder());
+        QCOMPARE(addons.itemsModel()->count(), 0);
+
+        stremio::qt::AddonItemEntry cinemeta;
+        cinemeta.id = QStringLiteral("com.stremio.cinemeta");
+        cinemeta.name = QStringLiteral("Cinemeta");
+        cinemeta.version = QStringLiteral("v.3.0.14");
+        cinemeta.isInstalled = true;
+        cinemeta.transportUrl = QStringLiteral("https://v3-cinemeta.strem.io/manifest.json");
+        cinemeta.typesLabel = QStringLiteral("Movie & Series");
+        cinemeta.supportsMovie = true;
+        cinemeta.supportsSeries = true;
+        cinemeta.official = true;
+        cinemeta.protectedAddon = true;
+
+        stremio::qt::AddonItemEntry openSubtitles;
+        openSubtitles.id = QStringLiteral("org.stremio.opensubtitles");
+        openSubtitles.name = QStringLiteral("OpenSubtitles");
+        openSubtitles.version = QStringLiteral("v.1.0.0");
+        openSubtitles.isInstalled = false;
+        openSubtitles.transportUrl = QStringLiteral("https://opensubtitles.strem.io/manifest.json");
+        openSubtitles.typesLabel = QStringLiteral("Subtitles");
+        openSubtitles.configurable = true;
+        openSubtitles.official = true;
+
+        stremio::qt::AddonsSyncState syncState;
+        syncState.hasNextPage = true;
+        syncState.items = {cinemeta, openSubtitles};
+        emit bridge.addonsSynced(syncState);
+
+        QCOMPARE(addons.itemsModel()->count(), 1);
+        QCOMPARE(
+            addons.itemsModel()->data(addons.itemsModel()->index(0), stremio::qt::AddonListModel::NameRole).toString(),
+            QStringLiteral("Cinemeta"));
+        QVERIFY(addons.itemsModel()
+                    ->data(addons.itemsModel()->index(0), stremio::qt::AddonListModel::ProtectedAddonRole)
+                    .toBool());
+
+        addons.setSource(QStringLiteral("Official"));
+        QVERIFY(!addons.canReorder());
+        QVERIFY(addons.hasNextPage());
+        QCOMPARE(addons.itemsModel()->count(), 2);
+
+        addons.setType(QStringLiteral("Other"));
+        QCOMPARE(addons.itemsModel()->count(), 1);
+        QCOMPARE(
+            addons.itemsModel()->data(addons.itemsModel()->index(0), stremio::qt::AddonListModel::NameRole).toString(),
+            QStringLiteral("OpenSubtitles"));
+
+        addons.openAddAddonModal();
+        QVERIFY(addons.detailsOpen());
+        QVERIFY(addons.addMode());
+
+        stremio::qt::AddonDetailsSyncState detailsState;
+        detailsState.loading = false;
+        detailsState.hasAddon = true;
+        detailsState.addon = openSubtitles;
+        detailsState.configurable = true;
+        emit bridge.addonDetailsSynced(detailsState);
+        QCOMPARE(addons.detailsName(), QStringLiteral("OpenSubtitles"));
+        QVERIFY(addons.detailsConfigurable());
+        QVERIFY(!addons.detailsIsInstalled());
+
+        addons.closeDetails();
+        QVERIFY(!addons.detailsOpen());
+
+        emit bridge.profileSwitchedCleanup();
+        QCOMPARE(addons.itemsModel()->count(), 0);
     }
 };
 

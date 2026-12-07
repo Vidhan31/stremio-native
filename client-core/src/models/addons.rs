@@ -135,6 +135,15 @@ async fn persist_addon_reorder(task: AddonReorderPersistTask) {
     }
 }
 
+fn normalize_manifest_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("stremio://") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn move_item<T>(items: &mut Vec<T>, from: i32, to: i32) -> bool {
     let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
         return false;
@@ -201,6 +210,8 @@ fn hash_addon(fingerprint: &mut Fingerprint, descriptor: &Descriptor, installed:
     fingerprint.bool(descriptor.manifest.behavior_hints.configuration_required);
     fingerprint.bool(descriptor.manifest.behavior_hints.adult);
     fingerprint.bool(descriptor.manifest.behavior_hints.p2p);
+    fingerprint.bool(descriptor.flags.official);
+    fingerprint.bool(descriptor.flags.protected);
 }
 
 fn addon_types_label(descriptor: &Descriptor) -> String {
@@ -283,6 +294,8 @@ pub fn project_addon(descriptor: &Descriptor, installed: bool) -> AddonItemView 
         ),
         adult: descriptor.manifest.behavior_hints.adult,
         p2p: descriptor.manifest.behavior_hints.p2p,
+        official: descriptor.flags.official,
+        protected: descriptor.flags.protected,
     }
 }
 
@@ -384,7 +397,8 @@ impl AddonsController {
         let rt = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
         tokio::spawn(async move {
-            match Url::parse(&manifest_url) {
+            let normalized = normalize_manifest_url(&manifest_url);
+            match Url::parse(&normalized) {
                 Ok(url) => {
                     let request = http::Request::get(url.as_str())
                         .body(())
@@ -505,7 +519,8 @@ impl AddonsController {
     }
 
     pub fn open_details(&self, transport_url: &str) {
-        let Ok(transport_url) = Url::parse(transport_url) else {
+        let normalized = normalize_manifest_url(transport_url);
+        let Ok(transport_url) = Url::parse(&normalized) else {
             return;
         };
         self.ui_state.set_addon_details_open(true);

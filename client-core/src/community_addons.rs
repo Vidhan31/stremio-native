@@ -728,6 +728,8 @@ pub fn project_community_addon(addon: CommunityAddon) -> AddonItemView {
         background_image: crate::image_cache::get_poster_image(background.as_ref()),
         adult: addon.adult,
         p2p: addon.p2p,
+        official: false,
+        protected: false,
     }
 }
 

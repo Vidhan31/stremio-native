@@ -97,6 +97,39 @@ QVector<BoardSectionEntry> convertBoardSections(const rust::Vec<stremio::bridge:
     return out;
 }
 
+AddonItemEntry convertAddonItem(const stremio::bridge::AddonItemData& item) {
+    return AddonItemEntry {
+        .id = toQString(item.id),
+        .name = toQString(item.name),
+        .version = toQString(item.version),
+        .description = toQString(item.description),
+        .logoUrl = toQString(item.logo_url),
+        .isInstalled = item.is_installed,
+        .transportUrl = toQString(item.transport_url),
+        .configurationUrl = toQString(item.configuration_url),
+        .typesLabel = toQString(item.types_label),
+        .configurable = item.configurable,
+        .configurationRequired = item.configuration_required,
+        .supportsMovie = item.supports_movie,
+        .supportsSeries = item.supports_series,
+        .supportsAnime = item.supports_anime,
+        .supportsTv = item.supports_tv,
+        .adult = item.adult,
+        .p2p = item.p2p,
+        .official = item.official,
+        .protectedAddon = item.protected_addon,
+    };
+}
+
+QVector<AddonItemEntry> convertAddonItems(rust::Slice<const stremio::bridge::AddonItemData> items) {
+    QVector<AddonItemEntry> out;
+    out.reserve(static_cast<qsizetype>(items.size()));
+    for (const auto& item : items) {
+        out.append(convertAddonItem(item));
+    }
+    return out;
+}
+
 CallbackGate* fromReceiverToken(std::size_t token) {
     return reinterpret_cast<CallbackGate*>(token);
 }
@@ -309,6 +342,40 @@ struct CallbackAccess {
         postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustSearchResultsSynced(state); });
     }
 
+    static void onAddonsSynced(std::size_t receiver, const AddonsSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustAddonsSynced(state); });
+    }
+
+    static void onAddonDetailsSynced(std::size_t receiver, const AddonDetailsSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustAddonDetailsSynced(state); });
+    }
+
+    static void onOpenAddonDetails(std::size_t receiver, const QString& transportUrl) {
+        postToReceiver(receiver,
+                       [transportUrl](BridgeClient* client) { client->handleRustOpenAddonDetails(transportUrl); });
+    }
+
+    static void onCommunityAddonsLoading(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustCommunityAddonsLoading(); });
+    }
+
+    static void onCommunityAddonsLoaded(std::size_t receiver, const QVector<AddonItemEntry>& items, bool hasNextPage,
+                                        bool append, std::uint64_t revision) {
+        postToReceiver(receiver, [items, hasNextPage, append, revision](BridgeClient* client) {
+            client->handleRustCommunityAddonsLoaded(items, hasNextPage, append, revision);
+        });
+    }
+
+    static void onCommunityAddonsUnavailable(std::size_t receiver, const QString& message, std::uint64_t revision) {
+        postToReceiver(receiver, [message, revision](BridgeClient* client) {
+            client->handleRustCommunityAddonsUnavailable(message, revision);
+        });
+    }
+
+    static void onCommunityAdultUnlocked(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustCommunityAdultUnlocked(); });
+    }
+
     static void onImageFetched(std::size_t receiver, std::uint64_t requestId, bool ok, std::uint32_t width,
                                std::uint32_t height, const QByteArray& rgba, const QString& error) {
         auto* gate = fromReceiverToken(receiver);
@@ -352,6 +419,8 @@ struct BridgeClient::Impl {
     std::optional<QVector<StreamEntry>> lastStreams;
     QStringList lastProviders;
     std::optional<SearchResultsSyncState> lastSearchResults;
+    std::optional<AddonsSyncState> lastAddons;
+    std::optional<AddonDetailsSyncState> lastAddonDetails;
 };
 
 BridgeClient::BridgeClient(QObject* parent)
@@ -665,6 +734,15 @@ void BridgeClient::replaySearchState() const {
     }
 }
 
+void BridgeClient::replayAddonsState() const {
+    if (m_impl->lastAddons.has_value()) {
+        emit const_cast<BridgeClient*>(this)->addonsSynced(*m_impl->lastAddons);
+    }
+    if (m_impl->lastAddonDetails.has_value()) {
+        emit const_cast<BridgeClient*>(this)->addonDetailsSynced(*m_impl->lastAddonDetails);
+    }
+}
+
 void BridgeClient::handleRustLoading(bool loading) {
     m_loading = loading;
     if (auto* app = QCoreApplication::instance()) {
@@ -913,6 +991,37 @@ void BridgeClient::handleRustSearchSubmitted(const QString& query) {
 void BridgeClient::handleRustSearchResultsSynced(const SearchResultsSyncState& state) {
     m_impl->lastSearchResults = state;
     emit searchResultsSynced(state);
+}
+
+void BridgeClient::handleRustAddonsSynced(const AddonsSyncState& state) {
+    m_impl->lastAddons = state;
+    emit addonsSynced(state);
+}
+
+void BridgeClient::handleRustAddonDetailsSynced(const AddonDetailsSyncState& state) {
+    m_impl->lastAddonDetails = state;
+    emit addonDetailsSynced(state);
+}
+
+void BridgeClient::handleRustOpenAddonDetails(const QString& transportUrl) {
+    emit openAddonDetailsRequested(transportUrl);
+}
+
+void BridgeClient::handleRustCommunityAddonsLoading() {
+    emit communityAddonsLoading();
+}
+
+void BridgeClient::handleRustCommunityAddonsLoaded(const QVector<AddonItemEntry>& items, bool hasNextPage, bool append,
+                                                   std::uint64_t revision) {
+    emit communityAddonsLoaded(items, hasNextPage, append, revision);
+}
+
+void BridgeClient::handleRustCommunityAddonsUnavailable(const QString& message, std::uint64_t revision) {
+    emit communityAddonsUnavailable(message, revision);
+}
+
+void BridgeClient::handleRustCommunityAdultUnlocked() {
+    emit communityAdultUnlocked();
 }
 
 void BridgeClient::handleRustImageFetched(std::uint64_t requestId, bool ok, std::uint32_t width, std::uint32_t height,
@@ -1312,6 +1421,48 @@ void on_search_results_synced(std::size_t receiver, const SearchResultsSyncData&
                                                            .loading = data.loading,
                                                            .sections = stremio::qt::convertBoardSections(data.sections),
                                                        });
+}
+
+void on_addons_synced(std::size_t receiver, const AddonsSyncData& data) {
+    const rust::Slice<const AddonItemData> itemsSlice(data.items.data(), data.items.size());
+    stremio::qt::CallbackAccess::onAddonsSynced(receiver, stremio::qt::AddonsSyncState {
+                                                              .hasNextPage = data.has_next_page,
+                                                              .items = stremio::qt::convertAddonItems(itemsSlice),
+                                                          });
+}
+
+void on_addon_details_synced(std::size_t receiver, const AddonDetailsSyncData& data) {
+    stremio::qt::CallbackAccess::onAddonDetailsSynced(receiver,
+                                                      stremio::qt::AddonDetailsSyncState {
+                                                          .loading = data.loading,
+                                                          .error = stremio::qt::toQString(data.error),
+                                                          .hasAddon = data.has_addon,
+                                                          .addon = stremio::qt::convertAddonItem(data.addon),
+                                                          .configurable = data.configurable,
+                                                          .configurationRequired = data.configuration_required,
+                                                      });
+}
+
+void on_open_addon_details(std::size_t receiver, rust::Str transport_url) {
+    stremio::qt::CallbackAccess::onOpenAddonDetails(receiver, stremio::qt::toQString(transport_url));
+}
+
+void on_community_addons_loading(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onCommunityAddonsLoading(receiver);
+}
+
+void on_community_addons_loaded(std::size_t receiver, rust::Slice<const AddonItemData> items, bool has_next_page,
+                                bool append, std::uint64_t revision) {
+    stremio::qt::CallbackAccess::onCommunityAddonsLoaded(receiver, stremio::qt::convertAddonItems(items), has_next_page,
+                                                         append, revision);
+}
+
+void on_community_addons_unavailable(std::size_t receiver, rust::Str message, std::uint64_t revision) {
+    stremio::qt::CallbackAccess::onCommunityAddonsUnavailable(receiver, stremio::qt::toQString(message), revision);
+}
+
+void on_community_adult_unlocked(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onCommunityAdultUnlocked(receiver);
 }
 
 void on_image_fetched(std::size_t receiver, const ImageResultData& result) {

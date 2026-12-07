@@ -84,6 +84,7 @@ public:
     void replayCalendarState() const;
     void replayDetailsState() const;
     void replaySearchState() const;
+    void replayAddonsState() const;
 
 signals:
     void lastPongChanged();
@@ -138,6 +139,15 @@ signals:
     void searchSubmitted(const QString& query);
     void searchResultsSynced(const stremio::qt::SearchResultsSyncState& state);
 
+    void addonsSynced(const stremio::qt::AddonsSyncState& state);
+    void addonDetailsSynced(const stremio::qt::AddonDetailsSyncState& state);
+    void openAddonDetailsRequested(const QString& transportUrl);
+    void communityAddonsLoading();
+    void communityAddonsLoaded(const QVector<stremio::qt::AddonItemEntry>& items, bool hasNextPage, bool append,
+                               std::uint64_t revision);
+    void communityAddonsUnavailable(const QString& message, std::uint64_t revision);
+    void communityAdultUnlocked();
+
 private:
     void handleRustLoading(bool loading);
     void handleRustSessionStarted(bool ok, const QString& error);
@@ -180,6 +190,14 @@ private:
     void handleRustSearchLocalSynced(const QVector<SearchSuggestionEntry>& suggestions);
     void handleRustSearchSubmitted(const QString& query);
     void handleRustSearchResultsSynced(const SearchResultsSyncState& state);
+    void handleRustAddonsSynced(const AddonsSyncState& state);
+    void handleRustAddonDetailsSynced(const AddonDetailsSyncState& state);
+    void handleRustOpenAddonDetails(const QString& transportUrl);
+    void handleRustCommunityAddonsLoading();
+    void handleRustCommunityAddonsLoaded(const QVector<AddonItemEntry>& items, bool hasNextPage, bool append,
+                                         std::uint64_t revision);
+    void handleRustCommunityAddonsUnavailable(const QString& message, std::uint64_t revision);
+    void handleRustCommunityAdultUnlocked();
     void handleRustImageFetched(std::uint64_t requestId, bool ok, std::uint32_t width, std::uint32_t height,
                                 const QByteArray& rgba, const QString& error);
 

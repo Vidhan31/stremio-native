@@ -32,11 +32,12 @@ mod bridge_impl {
 
     use client_core::{
         app_session::{AppSession, SessionStartOptions, StreamActionController, WindowController},
+        community_addons::CommunityAddonsController,
         media_session::MediaSession,
         models::{
-            auth::AuthController, board::BoardController, calendar::CalendarController,
-            details::DetailsController, discover::DiscoverController, library::LibraryController,
-            search::SearchController,
+            addons::AddonsController, auth::AuthController, board::BoardController,
+            calendar::CalendarController, details::DetailsController, discover::DiscoverController,
+            library::LibraryController, search::SearchController,
         },
         navigation::NavigationController,
         paths,
@@ -320,6 +321,48 @@ mod bridge_impl {
             sections: Vec<BoardSectionData>,
         }
 
+        /// Single installed, official, or community addon item projected for Qt.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct AddonItemData {
+            id: String,
+            name: String,
+            version: String,
+            description: String,
+            logo_url: String,
+            is_installed: bool,
+            transport_url: String,
+            configuration_url: String,
+            types_label: String,
+            configurable: bool,
+            configuration_required: bool,
+            supports_movie: bool,
+            supports_series: bool,
+            supports_anime: bool,
+            supports_tv: bool,
+            adult: bool,
+            p2p: bool,
+            official: bool,
+            protected_addon: bool,
+        }
+
+        /// Installed + official remote addons snapshot.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct AddonsSyncData {
+            has_next_page: bool,
+            items: Vec<AddonItemData>,
+        }
+
+        /// Addon details / manifest preview modal snapshot.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct AddonDetailsSyncData {
+            loading: bool,
+            error: String,
+            has_addon: bool,
+            addon: AddonItemData,
+            configurable: bool,
+            configuration_required: bool,
+        }
+
         /// Async RGBA8 decoded image delivery payload for `StremioImageProvider`.
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct ImageResultData {
@@ -394,6 +437,20 @@ mod bridge_impl {
             fn on_search_local_synced(receiver: usize, suggestions: &[SearchSuggestionData]);
             fn on_search_submitted(receiver: usize, query: &str);
             fn on_search_results_synced(receiver: usize, data: &SearchResultsSyncData);
+
+            fn on_addons_synced(receiver: usize, data: &AddonsSyncData);
+            fn on_addon_details_synced(receiver: usize, data: &AddonDetailsSyncData);
+            fn on_open_addon_details(receiver: usize, transport_url: &str);
+            fn on_community_addons_loading(receiver: usize);
+            fn on_community_addons_loaded(
+                receiver: usize,
+                items: &[AddonItemData],
+                has_next_page: bool,
+                append: bool,
+                revision: u64,
+            );
+            fn on_community_addons_unavailable(receiver: usize, message: &str, revision: u64);
+            fn on_community_adult_unlocked(receiver: usize);
 
             fn on_image_fetched(receiver: usize, result: &ImageResultData);
         }
@@ -524,6 +581,42 @@ mod bridge_impl {
             fn search_open_item(&self, id: &str, media_type: &str, video_id: &str) -> Result<()>;
             fn search_catalog_visible(&self, index: i32) -> Result<()>;
 
+            // Addons & Community Addons
+            fn addons_load_next_page(&self) -> Result<()>;
+            fn addons_install(&self, manifest_url: &str) -> Result<()>;
+            fn addons_uninstall(&self, transport_url: &str) -> Result<()>;
+            fn addons_reorder(&self, from: i32, to: i32) -> Result<()>;
+            fn addons_open_details(&self, transport_url: &str) -> Result<()>;
+            fn addons_close_details(&self) -> Result<()>;
+            fn addons_configure(&self, configuration_url: &str) -> Result<()>;
+            fn addons_share(&self, transport_url: &str) -> Result<()>;
+            fn addons_share_social(&self, platform: &str, transport_url: &str) -> Result<()>;
+            fn addons_search_changed(&self, query: &str) -> Result<()>;
+            fn addons_community_filters_changed(
+                &self,
+                media_type: &str,
+                sort: &str,
+                category: &str,
+                query: &str,
+            ) -> Result<()>;
+            fn addons_community_load_next(
+                &self,
+                media_type: &str,
+                sort: &str,
+                category: &str,
+                query: &str,
+                page: i32,
+            ) -> Result<()>;
+            fn addons_community_unlock_adult(
+                &self,
+                pin: &str,
+                media_type: &str,
+                sort: &str,
+                category: &str,
+                query: &str,
+            ) -> Result<()>;
+            fn addons_community_open_directory(&self) -> Result<()>;
+
             /// Shuts down `AppSession` and checkpoints the Turso database cleanly.
             fn shutdown_session(handle: Box<SessionHandle>) -> Result<()>;
         }
@@ -532,6 +625,7 @@ mod bridge_impl {
     #[derive(Clone)]
     pub(crate) struct ActiveControllers {
         pub(crate) runtime_handle: tokio::runtime::Handle,
+        pub(crate) ui: UiHandle,
         pub(crate) navigation: NavigationController,
         pub(crate) ui_state: Arc<AppUiState>,
         pub(crate) auth: AuthController,
@@ -539,6 +633,8 @@ mod bridge_impl {
         pub(crate) discover: DiscoverController,
         pub(crate) library: LibraryController,
         pub(crate) calendar: CalendarController,
+        pub(crate) addons: AddonsController,
+        pub(crate) community_addons: CommunityAddonsController,
         pub(crate) details: DetailsController,
         pub(crate) search: SearchController,
         pub(crate) streams: StreamActionController,
@@ -549,6 +645,7 @@ mod bridge_impl {
         fn from_session(session: &AppSession, runtime_handle: tokio::runtime::Handle) -> Self {
             Self {
                 runtime_handle,
+                ui: session.ui.clone(),
                 navigation: session.navigation.clone(),
                 ui_state: Arc::clone(&session.ui_state),
                 auth: session.auth.clone(),
@@ -556,6 +653,8 @@ mod bridge_impl {
                 discover: session.discover.clone(),
                 library: session.library.clone(),
                 calendar: session.calendar.clone(),
+                addons: session.addons.clone(),
+                community_addons: session.community_addons.clone(),
                 details: session.details.clone(),
                 search: session.search.clone(),
                 streams: session.streams.clone(),
@@ -1011,6 +1110,91 @@ mod bridge_impl {
                 c.search
                     .open_item(id.to_owned(), media_type.to_owned(), video_id.to_owned());
             })
+        }
+
+        fn addons_load_next_page(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.addons.load_next_page())
+        }
+
+        fn addons_install(&self, manifest_url: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.addons.install_addon(manifest_url.to_owned()))
+        }
+
+        fn addons_uninstall(&self, transport_url: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.addons.uninstall_addon(transport_url.to_owned()))
+        }
+
+        fn addons_reorder(&self, from: i32, to: i32) -> Result<(), String> {
+            self.with_controllers(|c| c.addons.reorder_addon(from, to))
+        }
+
+        fn addons_open_details(&self, transport_url: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.addons.open_details(transport_url))
+        }
+
+        fn addons_close_details(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.addons.close_details())
+        }
+
+        fn addons_configure(&self, configuration_url: &str) -> Result<(), String> {
+            self.with_controllers(|_| AddonsController::configure_addon(configuration_url))
+        }
+
+        fn addons_share(&self, transport_url: &str) -> Result<(), String> {
+            self.with_controllers(|_| AddonsController::share_addon(transport_url))
+        }
+
+        fn addons_share_social(&self, platform: &str, transport_url: &str) -> Result<(), String> {
+            self.with_controllers(|_| AddonsController::share_social(platform, transport_url))
+        }
+
+        fn addons_search_changed(&self, query: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.addons.search_changed(query))
+        }
+
+        fn addons_community_filters_changed(
+            &self,
+            media_type: &str,
+            sort: &str,
+            category: &str,
+            query: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.community_addons
+                    .filters_changed(&c.ui, media_type, sort, category, query);
+            })
+        }
+
+        fn addons_community_load_next(
+            &self,
+            media_type: &str,
+            sort: &str,
+            category: &str,
+            query: &str,
+            page: i32,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.community_addons
+                    .load_next(&c.ui, media_type, sort, category, query, page);
+            })
+        }
+
+        fn addons_community_unlock_adult(
+            &self,
+            pin: &str,
+            media_type: &str,
+            sort: &str,
+            category: &str,
+            query: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.community_addons
+                    .unlock_adult(&c.ui, pin, media_type, sort, category, query);
+            })
+        }
+
+        fn addons_community_open_directory(&self) -> Result<(), String> {
+            self.with_controllers(|_| CommunityAddonsController::open_directory())
         }
 
         fn search_catalog_visible(&self, index: i32) -> Result<(), String> {

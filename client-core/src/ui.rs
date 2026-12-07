@@ -199,6 +199,8 @@ pub struct AddonItemView {
     pub background_image: Option<RgbaImage>,
     pub adult: bool,
     pub p2p: bool,
+    pub official: bool,
+    pub protected: bool,
 }
 
 /// UI-agnostic Addon details drawer snapshot.

@@ -228,6 +228,7 @@ set_target_properties(qt_bridge_cxx PROPERTIES
 set(STREMIO_QML_FILES
     src/ui/Main.qml
     src/ui/theme/Theme.qml
+    src/ui/components/AddonDetailsDialog.qml
     src/ui/components/AppAvatar.qml
     src/ui/components/AppBanner.qml
     src/ui/components/AppButton.qml
@@ -247,6 +248,7 @@ set(STREMIO_QML_FILES
     src/ui/components/ProfilePickerView.qml
     src/ui/components/ShareDialog.qml
     src/ui/components/TopBar.qml
+    src/ui/pages/AddonsPage.qml
     src/ui/pages/AuthPage.qml
     src/ui/pages/BoardPage.qml
     src/ui/pages/CalendarPage.qml
@@ -288,6 +290,10 @@ qt_add_qml_module(stremio_qt_ui
         QtQuick.Layouts
         QtQuick.Templates
     SOURCES
+        src/AddonListModel.cpp
+        src/AddonListModel.h
+        src/AddonsController.cpp
+        src/AddonsController.h
         src/AuthController.cpp
         src/AuthController.h
         src/BoardController.cpp
