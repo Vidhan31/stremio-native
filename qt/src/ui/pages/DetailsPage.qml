@@ -284,7 +284,7 @@ Item {
                                 delegate: AppChip {
                                     required property string modelData
                                     text: modelData
-                                    enabled: false
+                                    onClicked: DetailsController.openLink("genre", modelData)
                                 }
                             }
                         }
@@ -314,7 +314,7 @@ Item {
                                 delegate: AppChip {
                                     required property string modelData
                                     text: modelData
-                                    enabled: false
+                                    onClicked: DetailsController.openLink("cast", modelData)
                                 }
                             }
                         }
@@ -344,7 +344,7 @@ Item {
                                 delegate: AppChip {
                                     required property string modelData
                                     text: modelData
-                                    enabled: false
+                                    onClicked: DetailsController.openLink("director", modelData)
                                 }
                             }
                         }

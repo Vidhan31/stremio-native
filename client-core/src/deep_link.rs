@@ -142,7 +142,12 @@ pub fn handle_command(
             if transition.changed {
                 ui.emit(UiEvent::NavigationChanged(transition.after));
             }
+            let preview_transition = navigation.dispatch(NavigationIntent::ClearDiscoverPreview);
+            if preview_transition.changed {
+                ui.emit(UiEvent::NavigationChanged(preview_transition.after));
+            }
             crate::models::discover::clear_sync_state();
+            ui.emit(UiEvent::DiscoverResetScroll);
             runtime.dispatch(RuntimeAction {
                 field: None,
                 action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
@@ -243,7 +248,9 @@ fn parse_stremio(url: Url) -> anyhow::Result<DeepLink> {
         "detail" => parse_details(&segments),
         "player" => parse_player(&segments),
         "search" => {
-            let query = query_value(&url, "query").unwrap_or_default();
+            let query = query_value(&url, "query")
+                .or_else(|| query_value(&url, "search"))
+                .unwrap_or_default();
             if query.trim().is_empty() {
                 Err(anyhow::anyhow!("search link has no query"))
             } else {

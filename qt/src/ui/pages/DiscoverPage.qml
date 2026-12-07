@@ -8,9 +8,9 @@ import Stremio
 Item {
     id: discoverPageRoot
 
-    readonly property bool showPreviewPane: DetailsController.hasContent && (DetailsController.isPreview
-                                                                             || NavigationState.discoverPreviewId.length
-                                                                             > 0)
+    readonly property bool showPreviewPane: DiscoverController.itemsModel.count > 0
+                                            && NavigationState.discoverPreviewId.length > 0 && (
+                                                DetailsController.hasContent || DetailsController.loading)
     property string lastSyncedSearch: ""
 
     Timer {
@@ -72,11 +72,14 @@ Item {
                 AppComboBox {
                     visible: DiscoverController.catalogs.length > 0
                     model: DiscoverController.catalogs
-                    currentIndex: Math.max(0, DiscoverController.catalogs.indexOf(DiscoverController.activeCatalog))
+                    currentIndex: DiscoverController.activeCatalogIndex >= 0 ? DiscoverController.activeCatalogIndex :
+                                                                               Math.max(0,
+                                                                                        DiscoverController.catalogs.indexOf(
+                                                                                            DiscoverController.activeCatalog))
                     Accessible.name: qsTr("Catalog")
                     onActivated: idx => {
                         if (idx >= 0 && idx < DiscoverController.catalogs.length) {
-                            DiscoverController.setCatalog(DiscoverController.catalogs[idx]);
+                            DiscoverController.setCatalogAt(idx);
                         }
                     }
                 }
@@ -164,11 +167,12 @@ Item {
 
                         delegate: AppChip {
                             required property string extraName
+                            required property string extraLabel
                             required property string optionValue
                             required property string label
                             required property bool optionSelected
 
-                            text: label
+                            text: label === "All" && extraLabel.length > 0 ? (extraLabel + ": " + label) : label
                             selected: optionSelected
                             onClicked: DiscoverController.setExtra(extraName, optionValue)
                         }
@@ -185,23 +189,57 @@ Item {
                 GridView {
                     id: discoverGrid
 
-                    readonly property int cols: Math.max(1, Math.floor((width + Theme.spaceMd) / (Theme.cardWidth
+                    readonly property bool isLandscape: DiscoverController.posterShape === "landscape"
+                    readonly property bool isSquare: DiscoverController.posterShape === "square"
+                    readonly property int cardTargetWidth: isLandscape ? Theme.cardLandscapeWidth : Theme.cardWidth
+                    readonly property int cardTargetHeight: isLandscape ? Theme.cardLandscapeHeight : (isSquare ? Theme.cardSquareHeight :
+                                                                                                                  Theme.cardPosterHeight)
+                    readonly property int cols: Math.max(1, Math.floor((width + Theme.spaceMd) / (cardTargetWidth
                                                                                                   + Theme.spaceMd)))
 
+                    function checkPagination(): void {
+                        if (DiscoverController.hasNextPage && !DiscoverController.loadingNextPage && contentHeight > 0
+                                && (contentHeight <= height || contentY + height >= contentHeight - 360)) {
+                            DiscoverController.loadNextPage();
+                        }
+                    }
+
                     anchors.fill: parent
+                    visible: !DiscoverController.loading && DiscoverController.errorMessage.length === 0
+                             && DiscoverController.itemsModel.count > 0
                     clip: true
                     cacheBuffer: 600
                     boundsBehavior: Flickable.StopAtBounds
                     cellWidth: Math.floor(width / cols)
-                    cellHeight: Theme.cardPosterHeight + 56
+                    cellHeight: cardTargetHeight + 56
                     model: DiscoverController.itemsModel
 
                     T.ScrollBar.vertical: AppScrollBar {}
 
-                    onContentYChanged: {
-                        if (DiscoverController.hasNextPage && contentHeight > 0 && contentY + height >= contentHeight
-                                - 360) {
-                            DiscoverController.loadNextPage();
+                    onContentYChanged: checkPagination()
+                    onContentHeightChanged: checkPagination()
+
+                    footer: Item {
+                        width: discoverGrid.width
+                        height: DiscoverController.loadingNextPage ? 56 : 0
+                        visible: DiscoverController.loadingNextPage
+
+                        RowLayout {
+                            anchors.centerIn: parent
+                            spacing: Theme.spaceSm
+
+                            T.BusyIndicator {
+                                running: DiscoverController.loadingNextPage && !Theme.reducedMotion
+                                implicitWidth: 20
+                                implicitHeight: 20
+                            }
+
+                            Text {
+                                text: qsTr("Loading more...")
+                                color: Theme.textSecondary
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontCaption
+                            }
                         }
                     }
 
@@ -238,6 +276,8 @@ Item {
                             progressValue: discoverCell.progressValue
                             newVideos: discoverCell.newVideos
                             canPlay: discoverCell.canPlay
+                            landscape: discoverGrid.isLandscape
+                            square: discoverGrid.isSquare
                             selected: NavigationState.discoverPreviewId === discoverCell.mediaId
                             onClicked: DiscoverController.selectItem(discoverCell.mediaId, discoverCell.mediaType,
                                                                      discoverCell.videoId)
@@ -250,9 +290,68 @@ Item {
                     }
                 }
 
+                // Loading state
                 ColumnLayout {
                     anchors.centerIn: parent
-                    visible: DiscoverController.itemsModel.count === 0
+                    visible: DiscoverController.loading && DiscoverController.itemsModel.count === 0
+                    spacing: Theme.spaceMd
+
+                    T.BusyIndicator {
+                        Layout.alignment: Qt.AlignHCenter
+                        running: DiscoverController.loading && !Theme.reducedMotion
+                        implicitWidth: 36
+                        implicitHeight: 36
+                    }
+
+                    Text {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: qsTr("Loading catalog...")
+                        color: Theme.textSecondary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontBody
+                    }
+                }
+
+                // Error state
+                ColumnLayout {
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width - Theme.space2xl * 2, 420)
+                    visible: !DiscoverController.loading && DiscoverController.errorMessage.length > 0
+                    spacing: Theme.spaceMd
+
+                    AppIcon {
+                        Layout.alignment: Qt.AlignHCenter
+                        iconName: "discover-outline"
+                        iconSize: 40
+                        tintColor: Theme.danger
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        horizontalAlignment: Text.AlignHCenter
+                        text: DiscoverController.errorMessage
+                        color: Theme.textSecondary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontBody
+                        wrapMode: Text.WordWrap
+                    }
+
+                    AppButton {
+                        Layout.alignment: Qt.AlignHCenter
+                        visible: !DiscoverController.selectedAddonInstalled
+                                 && DiscoverController.selectedAddonName.length > 0
+                        variant: "primary"
+                        iconName: "addons"
+                        text: qsTr("Install %1").arg(DiscoverController.selectedAddonName)
+                        onClicked: DiscoverController.installSelectedAddon()
+                    }
+                }
+
+                // Empty state
+                ColumnLayout {
+                    anchors.centerIn: parent
+                    visible: !DiscoverController.loading && DiscoverController.errorMessage.length === 0
+                             && DiscoverController.itemsModel.count === 0
                     spacing: Theme.spaceMd
 
                     AppIcon {
@@ -263,7 +362,10 @@ Item {
                     }
 
                     Text {
-                        text: qsTr("No catalog items available")
+                        Layout.alignment: Qt.AlignHCenter
+                        text: DiscoverController.activeSearch.length > 0 ? qsTr("No results for \"%1\"").arg(
+                                                                               DiscoverController.activeSearch) : qsTr(
+                                                                               "No catalog items available")
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontBody

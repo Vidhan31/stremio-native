@@ -106,6 +106,14 @@ impl BoardController {
             tracing::warn!(catalog_index, "cannot navigate to a missing Board catalog");
             return;
         };
+        crate::models::discover::clear_sync_state();
+        self.ui.emit(UiEvent::DiscoverResetScroll);
+        let transition = self
+            .navigation
+            .dispatch(crate::navigation::NavigationIntent::ClearDiscoverPreview);
+        if transition.changed {
+            self.ui.emit(UiEvent::NavigationChanged(transition.after));
+        }
         self.runtime.dispatch(RuntimeAction {
             field: None,
             action: Action::Load(ActionLoad::CatalogWithFilters(Some(

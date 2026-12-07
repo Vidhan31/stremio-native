@@ -109,6 +109,7 @@ public:
 
     Q_INVOKABLE void toggleLibrary();
     Q_INVOKABLE void toggleWatched();
+    Q_INVOKABLE void openLink(const QString& category, const QString& name);
     Q_INVOKABLE void setNotificationsEnabled(bool enabled);
     Q_INVOKABLE void selectSeason(int season);
     Q_INVOKABLE void stepSeason(int direction);

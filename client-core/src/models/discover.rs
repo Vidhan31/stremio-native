@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use core_env::DesktopEnv;
 use stremio_core::{
@@ -10,7 +13,10 @@ use stremio_core::{
         Runtime, RuntimeAction,
         msg::{Action, ActionCatalogWithFilters, ActionCtx, ActionLoad},
     },
-    types::{addon::ExtraValue, resource::MetaItemPreview},
+    types::{
+        addon::{ExtraValue, ResourceRequest},
+        resource::{MetaItemPreview, PosterShape},
+    },
 };
 
 use crate::{
@@ -84,94 +90,98 @@ impl DiscoverController {
         }
     }
 
-    pub fn type_changed(&self, r_type: &str) {
+    fn reset_for_filter_change(&self) {
         self.ui.emit(UiEvent::DiscoverResetScroll);
         clear_sync_state();
-        let rt = Arc::clone(&self.runtime);
-        let r_type = r_type.to_owned();
-        tokio::spawn(async move {
-            let model = rt.model().expect("model read failed");
-            if let Some(selectable_type) = model
+        let transition = self
+            .navigation
+            .dispatch(NavigationIntent::ClearDiscoverPreview);
+        if transition.changed {
+            self.ui.emit(UiEvent::NavigationChanged(transition.after));
+        }
+    }
+
+    fn dispatch_catalog_selection(&self, request: ResourceRequest) {
+        self.runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
+                request,
+            }))),
+        });
+    }
+
+    pub fn type_changed(&self, r_type: &str) {
+        self.reset_for_filter_change();
+        let request = self.runtime.model().ok().and_then(|model| {
+            model
                 .discover
                 .selectable
                 .types
                 .iter()
-                .find(|t| t.r#type.eq_ignore_ascii_case(&r_type))
-            {
-                let request = selectable_type.request.clone();
-                drop(model);
-                rt.dispatch(RuntimeAction {
-                    field: None,
-                    action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
-                        request,
-                    }))),
-                });
-            }
+                .find(|t| t.r#type.eq_ignore_ascii_case(r_type))
+                .map(|t| t.request.clone())
         });
+        if let Some(request) = request {
+            self.dispatch_catalog_selection(request);
+        }
     }
 
     pub fn catalog_changed(&self, cat_name: &str) {
-        self.ui.emit(UiEvent::DiscoverResetScroll);
-        clear_sync_state();
-        let rt = Arc::clone(&self.runtime);
-        let cat_name = cat_name.to_owned();
-        tokio::spawn(async move {
-            let model = rt.model().expect("model read failed");
-            if let Some(selectable_cat) = model
+        self.reset_for_filter_change();
+        let request = self.runtime.model().ok().and_then(|model| {
+            model
                 .discover
                 .selectable
                 .catalogs
                 .iter()
                 .find(|c| c.catalog == cat_name)
-            {
-                let request = selectable_cat.request.clone();
-                drop(model);
-                rt.dispatch(RuntimeAction {
-                    field: None,
-                    action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
-                        request,
-                    }))),
-                });
-            }
+                .map(|c| c.request.clone())
         });
+        if let Some(request) = request {
+            self.dispatch_catalog_selection(request);
+        }
+    }
+
+    pub fn catalog_changed_at(&self, index: usize) {
+        self.reset_for_filter_change();
+        let request = self.runtime.model().ok().and_then(|model| {
+            model
+                .discover
+                .selectable
+                .catalogs
+                .get(index)
+                .map(|c| c.request.clone())
+        });
+        if let Some(request) = request {
+            self.dispatch_catalog_selection(request);
+        }
     }
 
     pub fn genre_changed(&self, genre_val: &str) {
-        self.ui.emit(UiEvent::DiscoverResetScroll);
-        clear_sync_state();
-        let rt = Arc::clone(&self.runtime);
-        let genre_val = genre_val.to_owned();
-        tokio::spawn(async move {
-            let model = rt.model().expect("model read failed");
-            if let Some(extra_field) = model
+        self.reset_for_filter_change();
+        let request = self.runtime.model().ok().and_then(|model| {
+            let extra_field = model
                 .discover
                 .selectable
                 .extra
                 .iter()
-                .find(|e| e.name == "genre")
-            {
-                let val_opt = if genre_val == "Genre" || genre_val == "All Genres" {
-                    None
-                } else {
-                    Some(genre_val)
-                };
-                if let Some(opt) = extra_field.options.iter().find(|o| o.value == val_opt) {
-                    let request = opt.request.clone();
-                    drop(model);
-                    rt.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Load(ActionLoad::CatalogWithFilters(Some(
-                            CatalogSelected { request },
-                        ))),
-                    });
-                }
-            }
+                .find(|e| e.name == "genre")?;
+            let val_opt =
+                (genre_val != "Genre" && genre_val != "All Genres" && !genre_val.is_empty())
+                    .then(|| genre_val.to_owned());
+            extra_field
+                .options
+                .iter()
+                .find(|o| o.value == val_opt)
+                .map(|o| o.request.clone())
         });
+        if let Some(request) = request {
+            self.dispatch_catalog_selection(request);
+        }
     }
 
     pub fn extra_changed(&self, name: &str, value: &str) {
-        self.ui.emit(UiEvent::DiscoverResetScroll);
-        clear_sync_state();
+        self.reset_for_filter_change();
         let request = self.runtime.model().ok().and_then(|model| {
             model
                 .discover
@@ -188,12 +198,7 @@ impl DiscoverController {
                 .map(|option| option.request.clone())
         });
         if let Some(request) = request {
-            self.runtime.dispatch(RuntimeAction {
-                field: None,
-                action: Action::Load(ActionLoad::CatalogWithFilters(Some(CatalogSelected {
-                    request,
-                }))),
-            });
+            self.dispatch_catalog_selection(request);
         }
     }
 
@@ -226,14 +231,10 @@ impl DiscoverController {
     }
 
     pub fn search_changed(&self, query: &str) {
-        self.ui.emit(UiEvent::DiscoverResetScroll);
-        clear_sync_state();
-        let rt = Arc::clone(&self.runtime);
-        let query = query.to_owned();
-        tokio::spawn(async move {
-            let model = rt.model().expect("model read failed");
+        self.reset_for_filter_change();
+        let request = self.runtime.model().ok().and_then(|model| {
             if query.is_empty() {
-                let request = if let Some(selected) = model.discover.selected.as_ref() {
+                if let Some(selected) = model.discover.selected.as_ref() {
                     if !selected
                         .request
                         .path
@@ -241,7 +242,7 @@ impl DiscoverController {
                         .iter()
                         .any(|extra| extra.name == "search")
                     {
-                        return;
+                        return None;
                     }
                     let mut request = selected.request.clone();
                     request.path.extra.retain(|extra| extra.name != "search");
@@ -253,19 +254,8 @@ impl DiscoverController {
                         .types
                         .first()
                         .map(|t| t.request.clone())
-                };
-                drop(model);
-                if let Some(request) = request {
-                    rt.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Load(ActionLoad::CatalogWithFilters(Some(
-                            CatalogSelected { request },
-                        ))),
-                    });
                 }
-                return;
-            }
-            if catalog_supports_search(&model.discover, Some(&model)) {
+            } else if catalog_supports_search(&model.discover, Some(&model)) {
                 let mut request = model
                     .discover
                     .selected
@@ -278,28 +268,27 @@ impl DiscoverController {
                             .types
                             .first()
                             .map(|t| t.request.clone())
-                    });
-                if let Some(ref mut request) = request {
-                    request.path.extra.retain(|e| e.name != "search");
-                    request.path.extra.push(ExtraValue {
-                        name: "search".to_owned(),
-                        value: query,
-                    });
-                }
-                drop(model);
-                if let Some(request) = request {
-                    rt.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Load(ActionLoad::CatalogWithFilters(Some(
-                            CatalogSelected { request },
-                        ))),
-                    });
-                }
+                    })?;
+                request.path.extra.retain(|e| e.name != "search");
+                request.path.extra.push(ExtraValue {
+                    name: "search".to_owned(),
+                    value: query.to_owned(),
+                });
+                Some(request)
+            } else {
+                None
             }
         });
+        if let Some(request) = request {
+            self.dispatch_catalog_selection(request);
+        }
     }
 
     pub fn select_item(&self, id: String, media_type: String, video_id: String) {
+        if self.navigation.snapshot().discover_preview_id.as_deref() == Some(id.as_str()) {
+            self.activate_item(id, media_type, video_id);
+            return;
+        }
         let transition = self
             .navigation
             .dispatch(NavigationIntent::SelectDiscoverPreview {
@@ -434,6 +423,28 @@ pub fn build_sync(
     pagination_gate().observe(PaginationScope::Discover, pagination_identity);
     let has_next_page = pagination_identity.is_some();
 
+    let first_page = discover.catalog.first();
+    let is_epg_guide = discover
+        .selectable
+        .catalogs
+        .iter()
+        .any(|catalog| catalog.selected && catalog.is_epg_guide);
+    let loading = discover.selected.is_some()
+        && !is_epg_guide
+        && matches!(
+            first_page.and_then(|page| page.content.as_ref()),
+            None | Some(Loadable::Loading)
+        );
+    let loading_next_page = discover.catalog.len() > 1
+        && discover
+            .catalog
+            .last()
+            .is_some_and(|page| matches!(page.content.as_ref(), None | Some(Loadable::Loading)));
+    let error_message = match first_page.and_then(|page| page.content.as_ref()) {
+        Some(Loadable::Err(error)) => error.to_string(),
+        _ => String::new(),
+    };
+
     let estimated_count = discover
         .catalog
         .iter()
@@ -444,16 +455,28 @@ pub fn build_sync(
         .sum::<usize>();
 
     let mut raw_items = Vec::with_capacity(estimated_count);
+    let mut seen_ids = HashSet::with_capacity(estimated_count);
     for page in &discover.catalog {
         if let Some(Loadable::Ready(items)) = &page.content {
             for item in items {
-                raw_items.push(item);
+                if seen_ids.insert(item.id.as_str()) {
+                    raw_items.push(item);
+                }
             }
         }
     }
 
     let metrics = media_grid_metrics_for_width(logical_width);
     let columns = metrics.columns.saturating_sub(2).max(4);
+    let poster_shape = raw_items
+        .first()
+        .map(|item| match item.poster_shape {
+            PosterShape::Landscape => "landscape",
+            PosterShape::Square => "square",
+            PosterShape::Poster => "poster",
+        })
+        .unwrap_or("poster")
+        .to_owned();
 
     let active_type_raw = discover
         .selected
@@ -468,6 +491,13 @@ pub fn build_sync(
         value
     };
 
+    let active_catalog_index = discover
+        .selectable
+        .catalogs
+        .iter()
+        .position(|c| c.selected)
+        .and_then(|idx| i32::try_from(idx).ok())
+        .unwrap_or(-1);
     let active_catalog = discover
         .selectable
         .catalogs
@@ -533,14 +563,28 @@ pub fn build_sync(
             (installed, name)
         })
         .unwrap_or((true, String::new()));
+    let watched_flags: Vec<bool> = raw_items
+        .iter()
+        .map(|item| {
+            model_guard
+                .as_deref()
+                .and_then(|model| model.ctx.library.items.get(&item.id))
+                .is_some_and(|lib_item| lib_item.watched())
+        })
+        .collect();
     drop(model_guard);
 
     let mut fingerprint = Fingerprint::new();
     fingerprint.usize(columns);
+    fingerprint.bool(loading);
+    fingerprint.bool(loading_next_page);
+    fingerprint.str(&error_message);
+    fingerprint.str(&poster_shape);
     fingerprint.bool(supports_search);
     fingerprint.str(&active_search);
     fingerprint.str(&active_type);
     fingerprint.str(&active_catalog);
+    fingerprint.u64(active_catalog_index as u64);
     fingerprint.str(&active_genre);
     fingerprint.bool(selected_addon_installed);
     fingerprint.str(&selected_addon_name);
@@ -560,13 +604,14 @@ pub fn build_sync(
             fingerprint.bool(option.selected);
         }
     }
-    for item in &raw_items {
+    for (item, &watched) in raw_items.iter().zip(&watched_flags) {
         fingerprint.str(&item.id);
         fingerprint.str(&item.r#type);
         fingerprint.str(&item.name);
         fingerprint.optional_str(item.poster.as_ref().map(url::Url::as_str));
         fingerprint.optional_str(item.release_info.as_deref());
         fingerprint.optional_str(item.behavior_hints.default_video_id.as_deref());
+        fingerprint.bool(watched);
     }
     if !sync_fingerprint_changed(&LAST_SYNC_STATE, fingerprint.finish()) {
         return (has_next_page, None);
@@ -592,13 +637,18 @@ pub fn build_sync(
         .map(|c| c.catalog.clone())
         .collect();
 
-    let mut genres = vec!["Genre".to_owned()];
+    let mut genres = Vec::new();
     if let Some(genre_extra) = discover.selectable.extra.iter().find(|e| e.name == "genre") {
+        if genre_extra.options.iter().any(|opt| opt.value.is_none()) {
+            genres.push("Genre".to_owned());
+        }
         for opt in &genre_extra.options {
             if let Some(val) = &opt.value {
                 genres.push(val.clone());
             }
         }
+    } else {
+        genres.push("Genre".to_owned());
     }
 
     let extra_options = discover
@@ -623,12 +673,19 @@ pub fn build_sync(
 
     let visible_items = raw_items
         .iter()
-        .map(|item| catalog_media_card(item))
+        .zip(&watched_flags)
+        .map(|(item, &watched)| {
+            let mut card = catalog_media_card(item);
+            card.show_checkmark = watched;
+            card
+        })
         .collect();
 
-    if navigation.snapshot().discover_preview_id.is_none()
-        && let Some(first_item) = raw_items.first()
-    {
+    let current_preview = navigation.snapshot().discover_preview_id;
+    let preview_missing = current_preview
+        .as_deref()
+        .is_none_or(|id| !raw_items.iter().any(|item| item.id == id));
+    if preview_missing && let Some(first_item) = raw_items.first() {
         let media_id = first_item.id.clone();
         let media_type = first_item.r#type.clone();
         let video_id = first_item.behavior_hints.default_video_id.clone();
@@ -648,6 +705,9 @@ pub fn build_sync(
     (
         has_next_page,
         Some(DiscoverSyncView {
+            loading,
+            loading_next_page,
+            error_message,
             has_next_page,
             supports_search,
             active_search,
@@ -655,11 +715,13 @@ pub fn build_sync(
             active_type,
             catalogs,
             active_catalog,
+            active_catalog_index,
             genres,
             active_genre,
             extra_options,
             selected_addon_installed,
             selected_addon_name,
+            poster_shape,
             column_count: columns,
             items: visible_items,
         }),

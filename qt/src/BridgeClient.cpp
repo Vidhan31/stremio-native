@@ -1171,6 +1171,9 @@ void on_discover_synced(std::size_t receiver, const DiscoverSyncData& data) {
 
     stremio::qt::CallbackAccess::onDiscoverSynced(
         receiver, stremio::qt::DiscoverSyncState {
+                      .loading = data.loading,
+                      .loadingNextPage = data.loading_next_page,
+                      .errorMessage = stremio::qt::toQString(data.error_message),
                       .hasNextPage = data.has_next_page,
                       .supportsSearch = data.supports_search,
                       .activeSearch = stremio::qt::toQString(data.active_search),
@@ -1178,11 +1181,13 @@ void on_discover_synced(std::size_t receiver, const DiscoverSyncData& data) {
                       .activeType = stremio::qt::toQString(data.active_type),
                       .catalogs = stremio::qt::toStringList(data.catalogs),
                       .activeCatalog = stremio::qt::toQString(data.active_catalog),
+                      .activeCatalogIndex = data.active_catalog_index,
                       .genres = stremio::qt::toStringList(data.genres),
                       .activeGenre = stremio::qt::toQString(data.active_genre),
                       .extraOptions = std::move(extra),
                       .selectedAddonInstalled = data.selected_addon_installed,
                       .selectedAddonName = stremio::qt::toQString(data.selected_addon_name),
+                      .posterShape = stremio::qt::toQString(data.poster_shape),
                       .columnCount = static_cast<int>(data.column_count),
                       .items = stremio::qt::convertMediaCards(data.items),
                   });

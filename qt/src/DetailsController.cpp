@@ -211,6 +211,16 @@ void DetailsController::toggleWatched() {
     }
 }
 
+void DetailsController::openLink(const QString& category, const QString& name) {
+    if (!m_bridge.isNull()) {
+        const QByteArray catUtf8 = category.toUtf8();
+        const QByteArray nameUtf8 = name.toUtf8();
+        m_bridge->withActiveSession([&catUtf8, &nameUtf8](const auto& session) {
+            session.details_open_link(toRustStr(catUtf8), toRustStr(nameUtf8));
+        });
+    }
+}
+
 void DetailsController::setNotificationsEnabled(bool enabled) {
     if (!m_bridge.isNull()) {
         m_bridge->withActiveSession([enabled](const auto& session) { session.details_notifications_changed(enabled); });

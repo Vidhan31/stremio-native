@@ -94,6 +94,9 @@ pub struct DiscoverFilterOptionView {
 /// UI-agnostic Discover page projection snapshot.
 #[derive(Clone, Debug)]
 pub struct DiscoverSyncView {
+    pub loading: bool,
+    pub loading_next_page: bool,
+    pub error_message: String,
     pub has_next_page: bool,
     pub supports_search: bool,
     pub active_search: String,
@@ -101,11 +104,13 @@ pub struct DiscoverSyncView {
     pub active_type: String,
     pub catalogs: Vec<String>,
     pub active_catalog: String,
+    pub active_catalog_index: i32,
     pub genres: Vec<String>,
     pub active_genre: String,
     pub extra_options: Vec<DiscoverFilterOptionView>,
     pub selected_addon_installed: bool,
     pub selected_addon_name: String,
+    pub poster_shape: String,
     pub column_count: usize,
     pub items: Vec<MediaCardView>,
 }

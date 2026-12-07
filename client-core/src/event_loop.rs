@@ -385,8 +385,10 @@ pub fn start_event_loop(
                         || profile_catalogs_changed)
                         && active_tab == 0;
                     let discover_tab = Tab::try_from(active_tab).is_ok_and(Tab::is_discovery);
-                    let discover_sync_needed =
-                        (first_render || fields.contains(&AppModelField::Discover)) && discover_tab;
+                    let discover_sync_needed = (first_render
+                        || fields.contains(&AppModelField::Discover)
+                        || fields.contains(&AppModelField::Ctx))
+                        && discover_tab;
                     let library_sync_needed = (first_render
                         || fields.contains(&AppModelField::Library)
                         || fields.contains(&AppModelField::ContinueWatching)

@@ -197,6 +197,43 @@ impl DetailsController {
         });
     }
 
+    /// Opens a metadata link (genre, cast, director) via deep-link routing.
+    pub fn open_link(&self, category: &str, name: &str) {
+        let categories: &[&str] = match category.to_ascii_lowercase().as_str() {
+            "genre" | "genres" => &["genre", "genres"],
+            "cast" | "actor" | "actors" => &["actor", "actors", "cast"],
+            "director" | "directors" => &["director", "directors"],
+            _ => &[category],
+        };
+        let link_url = self.runtime.model().ok().and_then(|model| {
+            let selected = model.meta_details.selected.as_ref()?;
+            let meta_item =
+                find_ready_meta_item(&model.meta_details.meta_items, &selected.meta_path.id)?;
+            meta_item
+                .preview
+                .links
+                .iter()
+                .find(|link| {
+                    category_matches(&link.category, categories)
+                        && link.name.eq_ignore_ascii_case(name)
+                })
+                .map(|link| link.url.clone())
+        });
+        let Some(url) = link_url else {
+            return;
+        };
+        if url.scheme() == "stremio" {
+            let ui_state = crate::ui_state::AppUiState::default();
+            crate::deep_link::handle_command(
+                crate::single_instance::AppCommand::Open(url.to_string()),
+                &self.ui,
+                &self.runtime,
+                &self.navigation,
+                &ui_state,
+            );
+        }
+    }
+
     /// Updates new-episode notification preferences for the active library item.
     pub fn notifications_changed(&self, enabled: bool) {
         let item_id = self.runtime.model().ok().and_then(|model| {

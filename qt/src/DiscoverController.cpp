@@ -28,6 +28,18 @@ DiscoverController* DiscoverController::create(QQmlEngine* qmlEngine, QJSEngine*
     return createBridgeController<DiscoverController>(qmlEngine, jsEngine);
 }
 
+bool DiscoverController::loading() const {
+    return m_loading;
+}
+
+bool DiscoverController::loadingNextPage() const {
+    return m_loadingNextPage;
+}
+
+QString DiscoverController::errorMessage() const {
+    return m_errorMessage;
+}
+
 bool DiscoverController::hasNextPage() const {
     return m_hasNextPage;
 }
@@ -56,6 +68,10 @@ QString DiscoverController::activeCatalog() const {
     return m_activeCatalog;
 }
 
+int DiscoverController::activeCatalogIndex() const {
+    return m_activeCatalogIndex;
+}
+
 QStringList DiscoverController::genres() const {
     return m_genres;
 }
@@ -70,6 +86,10 @@ bool DiscoverController::selectedAddonInstalled() const {
 
 QString DiscoverController::selectedAddonName() const {
     return m_selectedAddonName;
+}
+
+QString DiscoverController::posterShape() const {
+    return m_posterShape;
 }
 
 int DiscoverController::columnCount() const {
@@ -105,6 +125,14 @@ void DiscoverController::setCatalog(const QString& catName) {
     }
     const QByteArray utf8 = catName.toUtf8();
     m_bridge->withActiveSession([&utf8](const auto& session) { session.discover_catalog_changed(toRustStr(utf8)); });
+}
+
+void DiscoverController::setCatalogAt(int index) {
+    if (m_bridge.isNull() || index < 0) {
+        return;
+    }
+    const auto idx = static_cast<std::size_t>(index);
+    m_bridge->withActiveSession([idx](const auto& session) { session.discover_catalog_changed_at(idx); });
 }
 
 void DiscoverController::setGenre(const QString& genre) {
@@ -180,6 +208,9 @@ void DiscoverController::toggleLibraryPreview() {
 }
 
 void DiscoverController::handleDiscoverSynced(const DiscoverSyncState& state) {
+    m_loading = state.loading;
+    m_loadingNextPage = state.loadingNextPage;
+    m_errorMessage = state.errorMessage;
     m_hasNextPage = state.hasNextPage;
     m_supportsSearch = state.supportsSearch;
     m_activeSearch = state.activeSearch;
@@ -187,10 +218,12 @@ void DiscoverController::handleDiscoverSynced(const DiscoverSyncState& state) {
     m_activeType = state.activeType;
     m_catalogs = state.catalogs;
     m_activeCatalog = state.activeCatalog;
+    m_activeCatalogIndex = state.activeCatalogIndex;
     m_genres = state.genres;
     m_activeGenre = state.activeGenre;
     m_selectedAddonInstalled = state.selectedAddonInstalled;
     m_selectedAddonName = state.selectedAddonName;
+    m_posterShape = state.posterShape.isEmpty() ? QStringLiteral("poster") : state.posterShape;
     m_columnCount = qMax(1, state.columnCount);
     m_extraOptionsModel->setOptions(state.extraOptions);
     m_itemsModel->setCards(state.items);
@@ -210,6 +243,9 @@ void DiscoverController::handleResetScroll() {
 }
 
 void DiscoverController::handleProfileSwitchedCleanup() {
+    m_loading = false;
+    m_loadingNextPage = false;
+    m_errorMessage.clear();
     m_hasNextPage = false;
     m_supportsSearch = false;
     m_activeSearch.clear();
@@ -217,10 +253,12 @@ void DiscoverController::handleProfileSwitchedCleanup() {
     m_activeType.clear();
     m_catalogs.clear();
     m_activeCatalog.clear();
+    m_activeCatalogIndex = -1;
     m_genres.clear();
     m_activeGenre.clear();
     m_selectedAddonInstalled = true;
     m_selectedAddonName.clear();
+    m_posterShape = QStringLiteral("poster");
     m_extraOptionsModel->clear();
     m_itemsModel->clear();
     emit discoverChanged();

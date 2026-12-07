@@ -103,6 +103,9 @@ pub(crate) fn to_board_sync(view: &BoardSyncView) -> ffi::BoardSyncData {
 
 pub(crate) fn to_discover_sync(view: &DiscoverSyncView) -> ffi::DiscoverSyncData {
     ffi::DiscoverSyncData {
+        loading: view.loading,
+        loading_next_page: view.loading_next_page,
+        error_message: view.error_message.clone(),
         has_next_page: view.has_next_page,
         supports_search: view.supports_search,
         active_search: view.active_search.clone(),
@@ -110,6 +113,7 @@ pub(crate) fn to_discover_sync(view: &DiscoverSyncView) -> ffi::DiscoverSyncData
         active_type: view.active_type.clone(),
         catalogs: view.catalogs.clone(),
         active_catalog: view.active_catalog.clone(),
+        active_catalog_index: view.active_catalog_index,
         genres: view.genres.clone(),
         active_genre: view.active_genre.clone(),
         extra_options: view
@@ -125,6 +129,7 @@ pub(crate) fn to_discover_sync(view: &DiscoverSyncView) -> ffi::DiscoverSyncData
             .collect(),
         selected_addon_installed: view.selected_addon_installed,
         selected_addon_name: view.selected_addon_name.clone(),
+        poster_shape: view.poster_shape.clone(),
         column_count: view.column_count,
         items: view.items.iter().map(to_media_card).collect(),
     }
@@ -859,6 +864,9 @@ mod tests {
         assert_eq!(board.sections[0].items[0].title, "Odyssey");
 
         let discover = to_discover_sync(&DiscoverSyncView {
+            loading: false,
+            loading_next_page: false,
+            error_message: String::new(),
             has_next_page: true,
             supports_search: true,
             active_search: "odyssey".to_owned(),
@@ -866,6 +874,7 @@ mod tests {
             active_type: "movie".to_owned(),
             catalogs: vec!["Popular".to_owned()],
             active_catalog: "Popular".to_owned(),
+            active_catalog_index: 0,
             genres: vec!["Action".to_owned()],
             active_genre: "Action".to_owned(),
             extra_options: vec![DiscoverFilterOptionView {
@@ -877,6 +886,7 @@ mod tests {
             }],
             selected_addon_installed: true,
             selected_addon_name: "Cinemeta".to_owned(),
+            poster_shape: "poster".to_owned(),
             column_count: 5,
             items: vec![card],
         });

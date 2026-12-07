@@ -345,15 +345,26 @@ private slots:
         // Discover searchable catalog state syncs and resets on profile switch.
         stremio::qt::DiscoverController discover(&bridge);
         stremio::qt::DiscoverSyncState discoverState;
+        discoverState.loading = true;
         discoverState.supportsSearch = true;
         discoverState.activeSearch = QStringLiteral("dune");
+        discoverState.catalogs = {QStringLiteral("Popular"), QStringLiteral("Popular")};
+        discoverState.activeCatalog = QStringLiteral("Popular");
+        discoverState.activeCatalogIndex = 1;
+        discoverState.posterShape = QStringLiteral("landscape");
         emit bridge.discoverSynced(discoverState);
+        QVERIFY(discover.loading());
         QVERIFY(discover.supportsSearch());
         QCOMPARE(discover.activeSearch(), QStringLiteral("dune"));
+        QCOMPARE(discover.activeCatalogIndex(), 1);
+        QCOMPARE(discover.posterShape(), QStringLiteral("landscape"));
 
         emit bridge.profileSwitchedCleanup();
+        QVERIFY(!discover.loading());
         QVERIFY(!discover.supportsSearch());
         QVERIFY(discover.activeSearch().isEmpty());
+        QCOMPARE(discover.activeCatalogIndex(), -1);
+        QCOMPARE(discover.posterShape(), QStringLiteral("poster"));
         QCOMPARE(details.activeProvider(), QStringLiteral("All"));
         QCOMPARE(details.streamsModel()->count(), 0);
 

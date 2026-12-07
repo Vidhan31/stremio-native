@@ -81,6 +81,9 @@ struct DiscoverExtraOptionEntry {
 };
 
 struct DiscoverSyncState {
+    bool loading = false;
+    bool loadingNextPage = false;
+    QString errorMessage;
     bool hasNextPage = false;
     bool supportsSearch = false;
     QString activeSearch;
@@ -88,11 +91,13 @@ struct DiscoverSyncState {
     QString activeType;
     QStringList catalogs;
     QString activeCatalog;
+    int activeCatalogIndex = -1;
     QStringList genres;
     QString activeGenre;
     QVector<DiscoverExtraOptionEntry> extraOptions;
     bool selectedAddonInstalled = false;
     QString selectedAddonName;
+    QString posterShape = QStringLiteral("poster");
     int columnCount = 5;
     QVector<MediaCardEntry> items;
 };

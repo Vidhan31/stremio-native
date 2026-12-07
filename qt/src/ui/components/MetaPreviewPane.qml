@@ -46,9 +46,31 @@ Rectangle {
     }
 
     ColumnLayout {
+        anchors.centerIn: parent
+        visible: DetailsController.loading
+        spacing: Theme.spaceMd
+
+        T.BusyIndicator {
+            Layout.alignment: Qt.AlignHCenter
+            running: DetailsController.loading && !Theme.reducedMotion
+            implicitWidth: 32
+            implicitHeight: 32
+        }
+
+        Text {
+            Layout.alignment: Qt.AlignHCenter
+            text: qsTr("Loading preview...")
+            color: Theme.textSecondary
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+        }
+    }
+
+    ColumnLayout {
         anchors.fill: parent
         anchors.margins: Theme.spaceXl
         spacing: Theme.spaceLg
+        visible: !DetailsController.loading && DetailsController.hasContent
 
         Flickable {
             Layout.fillWidth: true
@@ -196,7 +218,7 @@ Rectangle {
                             delegate: AppChip {
                                 required property string modelData
                                 text: modelData
-                                enabled: false
+                                onClicked: DetailsController.openLink("genre", modelData)
                             }
                         }
                     }
@@ -226,7 +248,7 @@ Rectangle {
                             delegate: AppChip {
                                 required property string modelData
                                 text: modelData
-                                enabled: false
+                                onClicked: DetailsController.openLink("cast", modelData)
                             }
                         }
                     }
@@ -256,7 +278,7 @@ Rectangle {
                             delegate: AppChip {
                                 required property string modelData
                                 text: modelData
-                                enabled: false
+                                onClicked: DetailsController.openLink("director", modelData)
                             }
                         }
                     }

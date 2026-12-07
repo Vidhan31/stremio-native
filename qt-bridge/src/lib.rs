@@ -157,6 +157,9 @@ mod bridge_impl {
         /// Full Discover catalog + filters snapshot.
         #[derive(Debug, Clone, PartialEq)]
         struct DiscoverSyncData {
+            loading: bool,
+            loading_next_page: bool,
+            error_message: String,
             has_next_page: bool,
             supports_search: bool,
             active_search: String,
@@ -164,11 +167,13 @@ mod bridge_impl {
             active_type: String,
             catalogs: Vec<String>,
             active_catalog: String,
+            active_catalog_index: i32,
             genres: Vec<String>,
             active_genre: String,
             extra_options: Vec<DiscoverExtraOption>,
             selected_addon_installed: bool,
             selected_addon_name: String,
+            poster_shape: String,
             column_count: usize,
             items: Vec<MediaCardData>,
         }
@@ -514,6 +519,7 @@ mod bridge_impl {
             fn discover_load_next_page(&self) -> Result<()>;
             fn discover_type_changed(&self, r_type: &str) -> Result<()>;
             fn discover_catalog_changed(&self, cat_name: &str) -> Result<()>;
+            fn discover_catalog_changed_at(&self, index: usize) -> Result<()>;
             fn discover_genre_changed(&self, genre: &str) -> Result<()>;
             fn discover_extra_changed(&self, name: &str, value: &str) -> Result<()>;
             fn discover_search_changed(&self, query: &str) -> Result<()>;
@@ -558,6 +564,7 @@ mod bridge_impl {
             // Details & Streams
             fn details_toggle_library(&self) -> Result<()>;
             fn details_toggle_watched(&self) -> Result<()>;
+            fn details_open_link(&self, category: &str, name: &str) -> Result<()>;
             fn details_notifications_changed(&self, enabled: bool) -> Result<()>;
             fn details_season_changed(&self, season: i32) -> Result<()>;
             fn details_season_step(&self, direction: i32) -> Result<()>;
@@ -926,6 +933,10 @@ mod bridge_impl {
             self.with_controllers(|c| c.discover.catalog_changed(cat_name))
         }
 
+        fn discover_catalog_changed_at(&self, index: usize) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.catalog_changed_at(index))
+        }
+
         fn discover_genre_changed(&self, genre: &str) -> Result<(), String> {
             self.with_controllers(|c| c.discover.genre_changed(genre))
         }
@@ -1024,6 +1035,10 @@ mod bridge_impl {
 
         fn details_toggle_watched(&self) -> Result<(), String> {
             self.with_controllers(|c| c.details.toggle_watched())
+        }
+
+        fn details_open_link(&self, category: &str, name: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.details.open_link(category, name))
         }
 
         fn details_notifications_changed(&self, enabled: bool) -> Result<(), String> {

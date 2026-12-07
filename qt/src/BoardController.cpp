@@ -118,7 +118,15 @@ void BoardController::dismissServerWarningOnOpenSettings() {
 void BoardController::handleBoardSynced(const BoardSyncState& state) {
     m_showServerWarning = state.showServerWarning;
     m_continueWatchingModel->setCards(state.continueWatching);
-    m_sectionsModel->setSections(state.sections);
+
+    QVector<BoardSectionEntry> catalogSections;
+    catalogSections.reserve(state.sections.size());
+    for (const auto& section : state.sections) {
+        if (!section.isContinueWatching) {
+            catalogSections.append(section);
+        }
+    }
+    m_sectionsModel->setSections(catalogSections);
     emit boardChanged();
 }
 
