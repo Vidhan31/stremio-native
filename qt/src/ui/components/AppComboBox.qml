@@ -10,7 +10,7 @@ T.ComboBox {
 
     property string prefixText: ""
 
-    implicitWidth: Math.max(150, triggerRow.implicitWidth + leftPadding + rightPadding)
+    implicitWidth: Math.max(150, implicitContentWidth + leftPadding + rightPadding)
     implicitHeight: Theme.controlHeight
     leftPadding: Theme.spaceLg
     rightPadding: Theme.spaceMd
@@ -29,12 +29,9 @@ T.ComboBox {
         border.width: appComboBoxRoot.activeFocus ? 2 : 1
     }
 
-    RowLayout {
+    contentItem: RowLayout {
         id: triggerRow
 
-        anchors.fill: parent
-        anchors.leftMargin: appComboBoxRoot.leftPadding
-        anchors.rightMargin: appComboBoxRoot.rightPadding
         spacing: Theme.spaceSm
 
         Text {
@@ -63,7 +60,7 @@ T.ComboBox {
         required property string modelData
         required property int index
 
-        width: ListView.view.width
+        width: ListView.view ? ListView.view.width : 0
         implicitHeight: 36
         highlighted: appComboBoxRoot.highlightedIndex === index
         hoverEnabled: true
@@ -112,7 +109,7 @@ T.ComboBox {
         contentItem: ListView {
             clip: true
             implicitHeight: contentHeight
-            model: appComboBoxRoot.popup.visible ? appComboBoxRoot.delegateModel : null
+            model: appComboBoxRoot.delegateModel
             currentIndex: appComboBoxRoot.highlightedIndex
             boundsBehavior: Flickable.StopAtBounds
 

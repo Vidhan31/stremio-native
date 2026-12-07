@@ -351,6 +351,17 @@ void DetailsController::handleLoadingChanged(bool loading) {
         return;
     }
     m_loading = loading;
+    if (loading) {
+        m_details = DetailsSyncState {};
+        m_trailerSelectionId.clear();
+        m_ratings = RatingsEntry {};
+        m_episodesModel->clear();
+        emit detailsChanged();
+        emit flagsChanged();
+        emit seasonChanged();
+        emit trailerChanged();
+        emit ratingsChanged();
+    }
     emit loadingChanged();
 }
 

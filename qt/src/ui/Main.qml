@@ -73,17 +73,20 @@ T.ApplicationWindow {
     }
 
     StartupSplashPage {
+        objectName: "startupSplashPage"
         anchors.fill: parent
         visible: window.startupPending
     }
 
     AuthPage {
+        objectName: "authPage"
         anchors.fill: parent
         visible: !window.startupPending && !AuthController.authenticated && !AuthController.guest
     }
 
     // Main authenticated shell (Board, Discover, Search, Details, unported tabs)
     RowLayout {
+        objectName: "workspaceRow"
         anchors.fill: parent
         spacing: 0
         visible: window.workspaceActive && !window.inPlayerRoute

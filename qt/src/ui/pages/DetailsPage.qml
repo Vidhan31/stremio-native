@@ -8,6 +8,7 @@ import Stremio
 Item {
     id: detailsPageRoot
 
+    property string lastMediaId: ""
     property bool showEpisodesTab: DetailsController.isSeries
     property int manualSeason: 1
     property int manualEpisode: 1
@@ -17,7 +18,10 @@ Item {
         target: DetailsController
 
         function onDetailsChanged(): void {
-            if (!DetailsController.isSeries) {
+            if (DetailsController.mediaId.length > 0 && DetailsController.mediaId !== detailsPageRoot.lastMediaId) {
+                detailsPageRoot.lastMediaId = DetailsController.mediaId;
+                detailsPageRoot.showEpisodesTab = DetailsController.isSeries;
+            } else if (!DetailsController.isSeries) {
                 detailsPageRoot.showEpisodesTab = false;
             }
             if (DetailsController.activeSeason >= 0) {

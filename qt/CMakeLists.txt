@@ -263,7 +263,7 @@ set_source_files_properties(src/ui/theme/Theme.qml PROPERTIES
 )
 
 foreach(_qml_file IN LISTS STREMIO_QML_FILES)
-    if(NOT _qml_file STREQUAL "src/ui/Main.qml" AND NOT _qml_file STREQUAL "src/ui/theme/Theme.qml")
+    if(NOT _qml_file STREQUAL "src/ui/theme/Theme.qml")
         get_filename_component(_qml_name "${_qml_file}" NAME)
         set_source_files_properties("${_qml_file}" PROPERTIES
             QT_RESOURCE_ALIAS "${_qml_name}"
@@ -280,7 +280,6 @@ qt_add_qml_module(stremio_qt_ui
     URI Stremio
     VERSION 1.0
     OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/Stremio"
-    ENABLE_TYPE_COMPILER
     NO_GENERATE_EXTRA_QMLDIRS
     IMPORTS
         QtQuick

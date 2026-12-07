@@ -306,21 +306,51 @@ impl DiscoverController {
                 media_id: id.clone(),
             });
         if transition.changed {
-            crate::models::details::load_meta_details_for_video(
-                &self.runtime,
-                id,
-                Some(media_type),
-                (!video_id.is_empty()).then_some(video_id),
-            );
+            self.ui
+                .emit(UiEvent::NavigationChanged(transition.after.clone()));
+            let cached_ready = self.runtime.model().ok().is_some_and(|model| {
+                if !crate::models::details::selected_details_are_ready(&model, &id) {
+                    return false;
+                }
+                let is_in_library = model
+                    .ctx
+                    .library
+                    .items
+                    .get(&id)
+                    .is_some_and(|item| !item.removed);
+                crate::models::details::sync(
+                    &model.meta_details,
+                    is_in_library,
+                    &self.navigation,
+                    &self.ui,
+                    crate::models::details::current_filter_revision(),
+                    transition.after.revision,
+                );
+                true
+            });
+            if !cached_ready {
+                crate::models::details::load_meta_details_for_video(
+                    &self.runtime,
+                    id,
+                    Some(media_type),
+                    (!video_id.is_empty()).then_some(video_id),
+                );
+            }
         }
     }
 
     pub fn activate_item(&self, id: String, media_type: String, video_id: String) {
+        let details_ready =
+            self.runtime.model().ok().is_some_and(|model| {
+                crate::models::details::selected_details_are_ready(&model, &id)
+            });
         if self.navigation.snapshot().discover_preview_id.as_deref() != Some(id.as_str()) {
             self.navigation
                 .dispatch(NavigationIntent::SelectDiscoverPreview {
                     media_id: id.clone(),
                 });
+        }
+        if !details_ready {
             crate::models::details::load_meta_details_for_video(
                 &self.runtime,
                 id.clone(),

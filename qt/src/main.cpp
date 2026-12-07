@@ -1,5 +1,3 @@
-#include "main.h"
-
 #include "BridgeClient.h"
 #include "StremioImageProvider.h"
 
@@ -7,9 +5,12 @@
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickWindow>
 #include <QSGRendererInterface>
+#include <QScopedPointer>
+#include <QUrl>
 #include <QtQml/QQmlExtensionPlugin>
 
 #include <clocale>
@@ -65,12 +66,24 @@ int main(int argc, char* argv[]) {
 
     int exitCode = 0;
     {
-        Stremio::Main mainWindow(&engine);
+        QQmlComponent mainComponent(&engine, QUrl(u"qrc:/qt/qml/Stremio/Main.qml"_s));
+        if (mainComponent.isError()) {
+            for (const auto& error : mainComponent.errors()) {
+                qCritical().noquote() << error.toString();
+            }
+            return 1;
+        }
+        const QScopedPointer<QObject> mainRoot(mainComponent.create());
+        auto* mainWindow = qobject_cast<QQuickWindow*>(mainRoot.data());
+        if (mainWindow == nullptr) {
+            qCritical("Main.qml root item is not a QQuickWindow");
+            return 1;
+        }
         if (bridge != nullptr) {
-            QObject::connect(bridge, &stremio::qt::BridgeClient::showWindowRequested, &mainWindow, [&mainWindow]() {
-                mainWindow.show();
-                mainWindow.raise();
-                mainWindow.requestActivate();
+            QObject::connect(bridge, &stremio::qt::BridgeClient::showWindowRequested, mainWindow, [mainWindow]() {
+                mainWindow->show();
+                mainWindow->raise();
+                mainWindow->requestActivate();
             });
         }
         exitCode = QGuiApplication::exec();

@@ -10,7 +10,7 @@ use std::{
 use core_env::DesktopEnv;
 use stremio_core::{
     models::{
-        common::Loadable,
+        common::{Loadable, ResourceLoadable},
         meta_details::{MetaDetails, Selected as DetailsSelected},
     },
     runtime::{
@@ -61,18 +61,43 @@ fn get_search_query() -> &'static Mutex<String> {
     EPISODE_SEARCH_QUERY.get_or_init(|| Mutex::new(String::new()))
 }
 
-fn selected_details_are_ready(model: &AppModel, id: &str) -> bool {
+fn find_ready_meta_item<'a>(
+    meta_items: &'a [ResourceLoadable<MetaItem>],
+    selected_id: &str,
+) -> Option<&'a MetaItem> {
+    meta_items
+        .iter()
+        .find_map(|resource| match &resource.content {
+            Some(Loadable::Ready(item)) if item.preview.id == selected_id => Some(item),
+            _ => None,
+        })
+        .or_else(|| {
+            meta_items
+                .iter()
+                .find_map(|resource| match &resource.content {
+                    Some(Loadable::Ready(item)) if resource.request.path.id == selected_id => {
+                        Some(item)
+                    }
+                    _ => None,
+                })
+        })
+        .or_else(|| {
+            meta_items
+                .iter()
+                .find_map(|resource| match &resource.content {
+                    Some(Loadable::Ready(item)) => Some(item),
+                    _ => None,
+                })
+        })
+}
+
+pub(crate) fn selected_details_are_ready(model: &AppModel, id: &str) -> bool {
     model
         .meta_details
         .selected
         .as_ref()
         .is_some_and(|selected| selected.meta_path.id == id)
-        && model.meta_details.meta_items.iter().any(|resource| {
-            matches!(
-                &resource.content,
-                Some(Loadable::Ready(item)) if item.preview.id == id
-            )
-        })
+        && find_ready_meta_item(&model.meta_details.meta_items, id).is_some()
 }
 
 /// Controller for details-page mutations and metadata projection.
@@ -808,6 +833,16 @@ pub fn sync(
         }
         ui.emit(UiEvent::DetailsLoading(false));
         ui.emit(UiEvent::DetailsSynced(view));
+    } else if let Some(selected) = meta_details.selected.as_ref()
+        && navigation
+            .details_presentation(&selected.meta_path.id)
+            .is_some()
+        && !meta_details
+            .meta_items
+            .iter()
+            .any(|resource| matches!(resource.content, None | Some(Loadable::Loading)))
+    {
+        ui.emit(UiEvent::DetailsLoading(false));
     }
 }
 
@@ -835,14 +870,7 @@ pub fn build_sync(
     };
 
     let _span = tracing::info_span!("extract_meta_resource").entered();
-    let meta_item =
-        meta_details
-            .meta_items
-            .iter()
-            .find_map(|resource| match &resource.content {
-                Some(Loadable::Ready(item)) if item.preview.id == selected_id => Some(item),
-                _ => None,
-            })?;
+    let meta_item = find_ready_meta_item(&meta_details.meta_items, selected_id)?;
     let title = meta_item.preview.name.clone();
     let description = meta_item.preview.description.clone().unwrap_or_default();
     let year = meta_item
@@ -1237,5 +1265,120 @@ mod tests {
         assert_eq!(adjacent_series_season(&seasons, 3, 1), 0);
         assert_eq!(adjacent_series_season(&seasons, 0, 1), 0);
         assert_eq!(adjacent_series_season(&seasons, 1, -1), 1);
+    }
+
+    #[test]
+    fn find_ready_meta_item_falls_back_when_preview_id_differs_from_selected_id() {
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            types::{addon::ResourceRequest, resource::MetaItemPreview},
+        };
+        use url::Url;
+
+        let base = Url::parse("https://addon.example/manifest.json").expect("valid url");
+        let meta_item = MetaItem {
+            preview: MetaItemPreview {
+                id: "tt123456".to_owned(),
+                r#type: "series".to_owned(),
+                name: "VisionQuest".to_owned(),
+                poster: None,
+                background: None,
+                logo: None,
+                description: Some("Test".to_owned()),
+                release_info: None,
+                runtime: None,
+                released: None,
+                poster_shape: Default::default(),
+                links: vec![],
+                trailer_streams: vec![],
+                behavior_hints: Default::default(),
+            },
+            videos: vec![],
+        };
+        let resources = vec![ResourceLoadable {
+            request: ResourceRequest {
+                base,
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:202555".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Ready(meta_item)),
+        }];
+
+        let found = find_ready_meta_item(&resources, "tmdb:202555")
+            .expect("should match meta item by request path id");
+        assert_eq!(found.preview.name, "VisionQuest");
+    }
+
+    #[test]
+    fn sync_clears_details_loading_when_all_meta_requests_failed() {
+        use std::sync::mpsc;
+        use stremio_core::models::common::{ResourceError, ResourceLoadable};
+        use stremio_core::runtime::EnvError;
+        use stremio_core::types::addon::ResourceRequest;
+        use url::Url;
+
+        use crate::ui::UiSink;
+
+        struct ChannelSink(Mutex<mpsc::Sender<UiEvent>>);
+        impl UiSink for ChannelSink {
+            fn send(&self, event: UiEvent) {
+                let _ = self.0.lock().expect("lock").send(event);
+            }
+            fn quit(&self) {}
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let ui = UiHandle::new(ChannelSink(Mutex::new(tx)));
+        let navigation = NavigationController::new(0);
+        let transition = navigation.dispatch(NavigationIntent::OpenDetails {
+            media_id: "tmdb:999".to_owned(),
+        });
+
+        let mut meta_details = MetaDetails::default();
+        meta_details.selected = Some(DetailsSelected {
+            meta_path: ResourcePath {
+                resource: "meta".to_owned(),
+                r#type: "series".to_owned(),
+                id: "tmdb:999".to_owned(),
+                extra: vec![],
+            },
+            stream_path: None,
+            guess_stream: true,
+        });
+        meta_details.meta_items.push(ResourceLoadable {
+            request: ResourceRequest {
+                base: Url::parse("https://addon.example/manifest.json").expect("valid url"),
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Err(ResourceError::Env(EnvError::Other(
+                "404".to_owned(),
+            )))),
+        });
+
+        sync(
+            &meta_details,
+            false,
+            &navigation,
+            &ui,
+            current_filter_revision(),
+            transition.after.revision,
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::DetailsLoading(false))),
+            "expected DetailsLoading(false) when all meta requests fail, got {events:?}"
+        );
     }
 }

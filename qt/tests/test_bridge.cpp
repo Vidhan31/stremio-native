@@ -9,12 +9,12 @@
 #include "StremioIconProvider.h"
 #include "StremioImageProvider.h"
 #include "ThemeHelper.h"
-#include "main.h"
 
 #include <QColor>
 #include <QDir>
 #include <QFileInfo>
 #include <QImage>
+#include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQmlExtensionPlugin>
 #include <QQuickItem>
@@ -27,6 +27,20 @@
 #include <clocale>
 
 Q_IMPORT_QML_PLUGIN(StremioPlugin)
+
+namespace {
+
+QQuickWindow* createMainWindow(QQmlEngine& engine, QScopedPointer<QObject>& owner) {
+    QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/qt/qml/Stremio/Main.qml")));
+    if (!component.isReady()) {
+        qWarning().noquote() << component.errorString();
+        return nullptr;
+    }
+    owner.reset(component.create());
+    return qobject_cast<QQuickWindow*>(owner.data());
+}
+
+} // namespace
 
 class BridgeSmokeTest final : public QObject {
     Q_OBJECT
@@ -59,8 +73,8 @@ private slots:
         QVERIFY(client != nullptr);
 
         {
-            Stremio::Main mainWindow(&engine);
-            QQuickWindow* window = &mainWindow;
+            QScopedPointer<QObject> mainOwner;
+            QQuickWindow* window = createMainWindow(engine, mainOwner);
             QVERIFY(window != nullptr);
 
             auto* auth = engine.singletonInstance<stremio::qt::AuthController*>(QStringLiteral("Stremio"),
@@ -85,21 +99,11 @@ private slots:
             QVERIFY(!auth->authenticated());
             QVERIFY(!auth->guest());
 
-            QQuickItem* contentItem = mainWindow.contentItem();
+            QQuickItem* contentItem = window->contentItem();
             QVERIFY(contentItem != nullptr);
-            QQuickItem* splashPage = nullptr;
-            QQuickItem* authPage = nullptr;
-            QQuickItem* workspaceRow = nullptr;
-            for (QQuickItem* child : contentItem->childItems()) {
-                const QString cls = QString::fromLatin1(child->metaObject()->className());
-                if (cls.contains(QStringLiteral("StartupSplashPage"))) {
-                    splashPage = child;
-                } else if (cls.contains(QStringLiteral("AuthPage"))) {
-                    authPage = child;
-                } else if (cls.contains(QStringLiteral("RowLayout"))) {
-                    workspaceRow = child;
-                }
-            }
+            auto* splashPage = window->findChild<QQuickItem*>(QStringLiteral("startupSplashPage"));
+            auto* authPage = window->findChild<QQuickItem*>(QStringLiteral("authPage"));
+            auto* workspaceRow = window->findChild<QQuickItem*>(QStringLiteral("workspaceRow"));
             QVERIFY(splashPage != nullptr);
             QVERIFY(authPage != nullptr);
             QVERIFY(workspaceRow != nullptr);
@@ -108,11 +112,66 @@ private slots:
             QCOMPARE(authPage->size(), QSizeF(1320, 800));
             QVERIFY(!workspaceRow->isVisible());
 
-            // Guest login -> workspace shell -> sign out/in returns cleanly to AuthPage with zero global errors.
+            // Guest login -> workspace shell -> details route & dropdowns -> sign out/in returns cleanly to AuthPage.
             auth->guestLogin();
             QTRY_VERIFY_WITH_TIMEOUT(auth->guest(), 5000);
             QVERIFY(workspaceRow->isVisible());
             QVERIFY(!authPage->isVisible());
+
+            auto* details = engine.singletonInstance<stremio::qt::DetailsController*>(
+                QStringLiteral("Stremio"), QStringLiteral("DetailsController"));
+            QVERIFY(details != nullptr);
+            stremio::qt::NavigationSnapshotState navState;
+            navState.showDetails = true;
+            navState.canGoBack = true;
+            navState.detailsMediaId = QStringLiteral("tt01");
+            emit client->navigationChanged(navState);
+
+            stremio::qt::DetailsSyncState detailsState;
+            detailsState.mediaId = QStringLiteral("tt01");
+            detailsState.title = QStringLiteral("VisionQuest");
+            detailsState.year = QStringLiteral("2026");
+            detailsState.isSeries = false;
+            emit client->detailsSynced(detailsState);
+
+            stremio::qt::StreamEntry streamEntry;
+            streamEntry.streamId = QStringLiteral("s1");
+            streamEntry.name = QStringLiteral("1080p");
+            streamEntry.provider = QStringLiteral("Torrentio");
+            streamEntry.score = 77;
+            emit client->streamsSynced({streamEntry}, {QStringLiteral("All"), QStringLiteral("Torrentio")});
+            QTRY_VERIFY(details->hasContent());
+
+            QList<QQuickItem*> mainCombos;
+            for (QQuickItem* item : window->findChildren<QQuickItem*>()) {
+                if (item->isVisible() &&
+                    QString::fromLatin1(item->metaObject()->className()).contains(QStringLiteral("AppComboBox"))) {
+                    mainCombos.append(item);
+                }
+            }
+            QCOMPARE(mainCombos.size(), 2);
+            window->show();
+            QVERIFY(QTest::qWaitForWindowExposed(window));
+            QTest::qWait(50);
+            for (QQuickItem* combo : mainCombos) {
+                QVERIFY(combo->width() > 0.0);
+                QVERIFY(combo->height() > 0.0);
+                auto* content = combo->property("contentItem").value<QQuickItem*>();
+                QVERIFY(content != nullptr);
+                QVERIFY(content->isVisible());
+                auto* popup = combo->property("popup").value<QObject*>();
+                QVERIFY(popup != nullptr);
+                const QPointF center = combo->mapToScene(QPointF(combo->width() / 2.0, combo->height() / 2.0));
+                QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+                QTRY_VERIFY(popup->property("visible").toBool());
+                QMetaObject::invokeMethod(popup, "close");
+                QTRY_VERIFY(!popup->property("visible").toBool());
+            }
+
+            navState.showDetails = false;
+            navState.canGoBack = false;
+            navState.detailsMediaId.clear();
+            emit client->navigationChanged(navState);
 
             auth->logout();
             QTRY_VERIFY_WITH_TIMEOUT(!auth->guest() && !auth->authenticated(), 5000);
@@ -301,6 +360,97 @@ private slots:
             iconProvider.requestImage(QStringLiteral("home?color=ff7b5bf5"), &iconSize, QSize(32, 32));
         QVERIFY(!rendered.isNull());
         QCOMPARE(rendered.size(), QSize(32, 32));
+    }
+
+    void detailsPageDisplaysContentAndDropdownsOpenCleanly() {
+        QQmlEngine engine;
+        auto* imageProvider = stremio::qt::registerStremioImageProviders(engine);
+        auto* bridge = engine.singletonInstance<stremio::qt::BridgeClient*>(QStringLiteral("Stremio"),
+                                                                            QStringLiteral("BridgeClient"));
+        auto* details = engine.singletonInstance<stremio::qt::DetailsController*>(QStringLiteral("Stremio"),
+                                                                                  QStringLiteral("DetailsController"));
+        QVERIFY(bridge != nullptr);
+        QVERIFY(details != nullptr);
+
+        QQuickWindow window;
+        window.resize(1280, 800);
+
+        QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/qt/qml/Stremio/DetailsPage.qml")));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        const QScopedPointer<QObject> pageObj(component.create());
+        auto* page = qobject_cast<QQuickItem*>(pageObj.data());
+        QVERIFY(page != nullptr);
+        page->setParentItem(window.contentItem());
+        page->setSize(QSizeF(1280, 800));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        // Loading state clears stale content until the next DetailsSynced arrives.
+        stremio::qt::DetailsSyncState stale;
+        stale.mediaId = QStringLiteral("tt00");
+        stale.title = QStringLiteral("Stale");
+        emit bridge->detailsSynced(stale);
+        QVERIFY(details->hasContent());
+
+        emit bridge->detailsLoadingChanged(true);
+        QVERIFY(details->loading());
+        QVERIFY(!details->hasContent());
+
+        stremio::qt::DetailsSyncState state;
+        state.mediaId = QStringLiteral("tt01");
+        state.title = QStringLiteral("VisionQuest");
+        state.description = QStringLiteral("A series description.");
+        state.year = QStringLiteral("2026");
+        state.posterUrl = QStringLiteral("https://example.com/poster.jpg");
+        state.backgroundUrl = QStringLiteral("https://example.com/bg.jpg");
+        state.isSeries = true;
+        state.seasons = {1};
+        state.activeSeason = 1;
+        emit bridge->detailsLoadingChanged(false);
+        emit bridge->detailsSynced(state);
+
+        stremio::qt::StreamEntry s1;
+        s1.streamId = QStringLiteral("s1");
+        s1.name = QStringLiteral("1080p");
+        s1.provider = QStringLiteral("Torrentio");
+        s1.score = 77;
+        emit bridge->streamsSynced({s1}, {QStringLiteral("All"), QStringLiteral("Torrentio")});
+
+        QTRY_VERIFY(details->hasContent());
+        QVERIFY(!details->posterSource().isEmpty());
+        QVERIFY(!details->backgroundSource().isEmpty());
+
+        page->setProperty("showEpisodesTab", false);
+        QTest::qWait(50);
+
+        QList<QQuickItem*> combos;
+        for (QQuickItem* item : page->findChildren<QQuickItem*>()) {
+            if (item->isVisible() &&
+                QString::fromLatin1(item->metaObject()->className()).contains(QStringLiteral("AppComboBox"))) {
+                combos.append(item);
+            }
+        }
+        QCOMPARE(combos.size(), 2);
+        for (QQuickItem* combo : combos) {
+            QVERIFY(combo->width() > 0.0);
+            QVERIFY(combo->height() > 0.0);
+            auto* content = combo->property("contentItem").value<QQuickItem*>();
+            QVERIFY(content != nullptr);
+            QVERIFY(content->isVisible());
+            QVERIFY(content->width() > 0.0);
+            auto* popup = combo->property("popup").value<QObject*>();
+            QVERIFY(popup != nullptr);
+            const QPointF center = combo->mapToScene(QPointF(combo->width() / 2.0, combo->height() / 2.0));
+            QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, center.toPoint());
+            QTRY_VERIFY(popup->property("visible").toBool());
+            QVERIFY(!window.grabWindow().isNull());
+            QMetaObject::invokeMethod(popup, "close");
+            QTRY_VERIFY(!popup->property("visible").toBool());
+        }
+
+        if (imageProvider != nullptr) {
+            imageProvider->detach();
+        }
     }
 };
 
