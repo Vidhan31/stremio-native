@@ -66,6 +66,8 @@ T.ApplicationWindow {
 
     onWidthChanged: BridgeClient.setLogicalWidth(window.width)
 
+    onClosing: Qt.quit()
+
     onActiveChanged: {
         if (window.active && BridgeClient.sessionReady) {
             BridgeClient.dispatchFocusSync();

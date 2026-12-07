@@ -23,7 +23,10 @@ mod convert;
 )]
 mod bridge_impl {
     use std::{
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Duration,
     };
 
@@ -485,6 +488,7 @@ mod bridge_impl {
         profile_selection_tx: Option<UnboundedSender<(String, String)>>,
         ui_state: Option<Arc<AppUiState>>,
         controllers: Arc<Mutex<Option<ActiveControllers>>>,
+        _logger_guards: Option<client_core::logger::LoggerGuards>,
     }
 
     impl std::fmt::Debug for SessionHandle {
@@ -966,6 +970,8 @@ mod bridge_impl {
         }
     }
 
+    static LOGGER_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
     pub(super) fn start_session(receiver: usize) -> Result<Box<SessionHandle>, String> {
         let runtime = build_tokio_runtime()?;
         let PrimaryInstance {
@@ -983,6 +989,7 @@ mod bridge_impl {
                     profile_selection_tx: None,
                     ui_state: None,
                     controllers: Arc::new(Mutex::new(None)),
+                    _logger_guards: None,
                 }));
             }
             Err(error) => {
@@ -991,10 +998,25 @@ mod bridge_impl {
             }
         };
 
-        if let Err(error) = paths::initialize() {
-            runtime.shutdown_timeout(Duration::from_secs(2));
-            return Err(format!("failed to initialize paths: {error}"));
-        }
+        let app_paths = match paths::initialize() {
+            Ok(paths) => paths,
+            Err(error) => {
+                runtime.shutdown_timeout(Duration::from_secs(2));
+                return Err(format!("failed to initialize paths: {error}"));
+            }
+        };
+        let logger_guards = if !LOGGER_INITIALIZED.swap(true, Ordering::AcqRel) {
+            let profile = client_core::performance::ProfileConfig::from_args(std::env::args());
+            match client_core::logger::init_logger(&profile, app_paths) {
+                Ok(guards) => Some(guards),
+                Err(error) => {
+                    eprintln!("failed to initialize logger: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         let navigation = NavigationController::new(0);
         let ui_state = Arc::new(AppUiState::default());
@@ -1065,6 +1087,7 @@ mod bridge_impl {
             profile_selection_tx: Some(profile_selection_tx),
             ui_state: Some(handle_ui_state),
             controllers,
+            _logger_guards: logger_guards,
         }))
     }
 

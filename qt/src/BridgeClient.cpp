@@ -580,6 +580,10 @@ void BridgeClient::replayNavigationState() const {
     }
 }
 
+std::optional<NavigationSnapshotState> BridgeClient::lastNavigation() const {
+    return m_impl->lastNav;
+}
+
 void BridgeClient::replayBoardState() const {
     if (m_impl->lastBoard.has_value()) {
         emit const_cast<BridgeClient*>(this)->boardSynced(*m_impl->lastBoard);
@@ -642,9 +646,12 @@ void BridgeClient::handleRustShowWindow() {
 }
 
 void BridgeClient::handleRustErrorMessage(const QString& message, bool isCoreError) {
-    if (isCoreError && m_loading) {
-        m_loading = false;
-        emit loadingChanged();
+    if (isCoreError) {
+        if (m_loading) {
+            m_loading = false;
+            emit loadingChanged();
+        }
+        emit detailsLoadingChanged(false);
     }
     m_globalError = message;
     emit globalErrorChanged();

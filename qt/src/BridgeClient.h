@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace stremio::bridge {
 struct SessionHandle;
@@ -76,6 +77,7 @@ public:
     void replayProfilesState() const;
     void replayAuthState() const;
     void replayNavigationState() const;
+    std::optional<NavigationSnapshotState> lastNavigation() const;
     void replayBoardState() const;
     void replayDiscoverState() const;
     void replayDetailsState() const;

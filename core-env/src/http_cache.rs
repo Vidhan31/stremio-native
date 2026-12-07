@@ -667,12 +667,13 @@ struct RevalidationGuard {
 impl RevalidationGuard {
     fn acquire(cache_key: String) -> Option<Self> {
         let revalidating = REVALIDATING.get_or_init(|| Mutex::new(HashSet::new()));
-        let mut revalidating = revalidating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        revalidating
-            .insert(cache_key.clone())
-            .then_some(Self { cache_key })
+        let inserted = {
+            let mut revalidating = revalidating
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            revalidating.insert(cache_key.clone())
+        };
+        inserted.then(|| Self { cache_key })
     }
 }
 
@@ -852,5 +853,17 @@ mod tests {
 
         assert!(entry.should_revalidate(10_001));
         assert!(!entry.is_expired(10_001));
+    }
+
+    #[test]
+    fn duplicate_revalidation_guard_returns_none_without_deadlock() {
+        use super::RevalidationGuard;
+
+        let key = "test-revalidation-key".to_owned();
+        let first = RevalidationGuard::acquire(key.clone());
+        assert!(first.is_some());
+        assert!(RevalidationGuard::acquire(key.clone()).is_none());
+        drop(first);
+        assert!(RevalidationGuard::acquire(key).is_some());
     }
 }

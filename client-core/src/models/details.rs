@@ -505,6 +505,7 @@ pub fn open_details_route(
         true
     });
     ui.emit(UiEvent::DetailsLoading(!ready));
+    tracing::info!(media_id = id, ready, route_revision, "open_details_route");
 }
 
 pub fn load_meta_details_for_video(
@@ -833,16 +834,24 @@ pub fn sync(
         }
         ui.emit(UiEvent::DetailsLoading(false));
         ui.emit(UiEvent::DetailsSynced(view));
-    } else if let Some(selected) = meta_details.selected.as_ref()
-        && navigation
+    } else if let Some(selected) = meta_details.selected.as_ref() {
+        let in_route = navigation
             .details_presentation(&selected.meta_path.id)
-            .is_some()
-        && !meta_details
+            .is_some();
+        let still_loading = meta_details
             .meta_items
             .iter()
-            .any(|resource| matches!(resource.content, None | Some(Loadable::Loading)))
-    {
-        ui.emit(UiEvent::DetailsLoading(false));
+            .any(|resource| matches!(resource.content, None | Some(Loadable::Loading)));
+        tracing::info!(
+            selected_id = %selected.meta_path.id,
+            in_route,
+            still_loading,
+            meta_items_len = meta_details.meta_items.len(),
+            "details::sync had no ready meta item"
+        );
+        if in_route && !still_loading {
+            ui.emit(UiEvent::DetailsLoading(false));
+        }
     }
 }
 

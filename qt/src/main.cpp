@@ -10,14 +10,59 @@
 #include <QQuickWindow>
 #include <QSGRendererInterface>
 #include <QScopedPointer>
+#include <QSocketNotifier>
 #include <QUrl>
 #include <QtQml/QQmlExtensionPlugin>
 
 #include <clocale>
+#if defined(Q_OS_UNIX)
+#include <csignal>
+
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 Q_IMPORT_QML_PLUGIN(StremioPlugin)
 
 using namespace Qt::StringLiterals;
+
+#if defined(Q_OS_UNIX)
+namespace {
+
+int g_sigFd[2] = {-1, -1};
+
+void unixSignalHandler(int /*sig*/) {
+    const char byte = 1;
+    if (g_sigFd[0] >= 0) {
+        const auto written = ::write(g_sigFd[0], &byte, sizeof(byte));
+        (void)written;
+    }
+}
+
+void installUnixSignalHandlers(QCoreApplication& app) {
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, g_sigFd) != 0) {
+        return;
+    }
+    auto* notifier = new QSocketNotifier(g_sigFd[1], QSocketNotifier::Read, &app);
+    QObject::connect(notifier, &QSocketNotifier::activated, &app, [&app, notifier]() {
+        notifier->setEnabled(false);
+        char byte = 0;
+        const auto bytesRead = ::read(g_sigFd[1], &byte, sizeof(byte));
+        (void)bytesRead;
+        app.quit();
+        notifier->setEnabled(true);
+    });
+
+    struct sigaction sa {};
+    sa.sa_handler = unixSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
+}
+
+} // namespace
+#endif
 
 #ifndef STREMIO_QT_VERSION
 #define STREMIO_QT_VERSION "0.0.0-dev"
@@ -38,6 +83,9 @@ int main(int argc, char* argv[]) {
 
     QGuiApplication app(argc, argv);
     std::setlocale(LC_NUMERIC, "C");
+#if defined(Q_OS_UNIX)
+    installUnixSignalHandlers(app);
+#endif
 
     QGuiApplication::setApplicationName(u"Stremio"_s);
     QGuiApplication::setApplicationVersion(u"" STREMIO_QT_VERSION ""_s);

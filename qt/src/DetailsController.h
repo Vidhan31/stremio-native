@@ -141,6 +141,7 @@ signals:
 
 private:
     void handleLoadingChanged(bool loading);
+    void handleNavigationChanged(const NavigationSnapshotState& state);
     void handleDetailsSynced(const DetailsSyncState& state);
     void handleLibraryFlagsUpdated(bool isInLibrary, bool isWatched, bool notificationsEnabled);
     void handleActiveSeasonChanged(int season);
@@ -159,6 +160,9 @@ private:
     StreamListModel* m_streamsModel = nullptr;
 
     bool m_loading = false;
+    bool m_showDetails = false;
+    QString m_detailsMediaId;
+    QString m_discoverPreviewId;
     DetailsSyncState m_details;
     QString m_trailerSelectionId;
     int m_streamLoadingCount = 0;

@@ -15,6 +15,10 @@ DetailsController::DetailsController(BridgeClient* bridge, QObject* parent)
     , m_episodesModel(new EpisodeListModel(this))
     , m_streamsModel(new StreamListModel(this)) {
     if (m_bridge != nullptr) {
+        if (const auto nav = m_bridge->lastNavigation(); nav.has_value()) {
+            handleNavigationChanged(*nav);
+        }
+        connect(m_bridge, &BridgeClient::navigationChanged, this, &DetailsController::handleNavigationChanged);
         connect(m_bridge, &BridgeClient::detailsLoadingChanged, this, &DetailsController::handleLoadingChanged);
         connect(m_bridge, &BridgeClient::detailsSynced, this, &DetailsController::handleDetailsSynced);
         connect(m_bridge, &BridgeClient::detailsLibraryFlagsUpdated, this,
@@ -365,8 +369,29 @@ void DetailsController::handleLoadingChanged(bool loading) {
     emit loadingChanged();
 }
 
+void DetailsController::handleNavigationChanged(const NavigationSnapshotState& state) {
+    m_showDetails = state.showDetails;
+    m_detailsMediaId = state.detailsMediaId;
+    m_discoverPreviewId = state.discoverPreviewId;
+}
+
 void DetailsController::handleDetailsSynced(const DetailsSyncState& state) {
+    if (m_showDetails) {
+        if (state.isPreview) {
+            return;
+        }
+        if (!m_detailsMediaId.isEmpty() && state.mediaId != m_detailsMediaId) {
+            return;
+        }
+    } else if (state.isPreview && !m_discoverPreviewId.isEmpty() && state.mediaId != m_discoverPreviewId) {
+        return;
+    }
+
     m_details = state;
+    if (!state.mediaId.isEmpty() && m_loading) {
+        m_loading = false;
+        emit loadingChanged();
+    }
     if (state.hasEpisodes) {
         m_episodesModel->setEpisodes(state.episodes);
     } else if (state.routeReset) {
@@ -449,6 +474,9 @@ void DetailsController::handlePlayerOpening(const PlayerOpeningEntry& data) {
 
 void DetailsController::handleProfileSwitchedCleanup() {
     m_loading = false;
+    m_showDetails = false;
+    m_detailsMediaId.clear();
+    m_discoverPreviewId.clear();
     m_details = DetailsSyncState {};
     m_trailerSelectionId.clear();
     m_streamLoadingCount = 0;

@@ -452,6 +452,48 @@ private slots:
             imageProvider->detach();
         }
     }
+
+    void detailsControllerClearsLoadingAndIgnoresPreviewInFullDetails() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::DetailsController details(&bridge);
+
+        stremio::qt::NavigationSnapshotState nav;
+        nav.showDetails = true;
+        nav.detailsMediaId = QStringLiteral("tt01");
+        emit bridge.navigationChanged(nav);
+
+        emit bridge.detailsLoadingChanged(true);
+        QVERIFY(details.loading());
+        QVERIFY(!details.hasContent());
+
+        // Preview syncs must not overwrite or clear loading on the full details route.
+        stremio::qt::DetailsSyncState previewState;
+        previewState.mediaId = QStringLiteral("tt01");
+        previewState.isPreview = true;
+        previewState.title = QStringLiteral("Preview Title");
+        emit bridge.detailsSynced(previewState);
+        QVERIFY(details.loading());
+        QVERIFY(!details.hasContent());
+
+        // Stale syncs for a different mediaId must be ignored on the full details route.
+        stremio::qt::DetailsSyncState staleState;
+        staleState.mediaId = QStringLiteral("tt99");
+        staleState.isPreview = false;
+        staleState.title = QStringLiteral("Other Title");
+        emit bridge.detailsSynced(staleState);
+        QVERIFY(details.loading());
+        QVERIFY(!details.hasContent());
+
+        // Matching full details sync clears loading even if DetailsLoading(false) was missed.
+        stremio::qt::DetailsSyncState fullState;
+        fullState.mediaId = QStringLiteral("tt01");
+        fullState.isPreview = false;
+        fullState.title = QStringLiteral("VisionQuest");
+        emit bridge.detailsSynced(fullState);
+        QVERIFY(!details.loading());
+        QVERIFY(details.hasContent());
+        QCOMPARE(details.title(), QStringLiteral("VisionQuest"));
+    }
 };
 
 QTEST_MAIN(BridgeSmokeTest)

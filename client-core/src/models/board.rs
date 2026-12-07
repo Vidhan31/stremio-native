@@ -157,15 +157,15 @@ impl BoardController {
             );
             return;
         }
+        crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
         if let Some((media_type, video_id, _saved_stream)) = play_info {
             crate::models::details::load_meta_details_for_video(
                 &self.runtime,
-                id.clone(),
+                id,
                 Some(media_type),
                 video_id,
             );
         }
-        crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
     }
 
     pub fn dismiss_server_warning() {

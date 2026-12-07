@@ -344,21 +344,15 @@ impl DiscoverController {
             self.runtime.model().ok().is_some_and(|model| {
                 crate::models::details::selected_details_are_ready(&model, &id)
             });
-        if self.navigation.snapshot().discover_preview_id.as_deref() != Some(id.as_str()) {
-            self.navigation
-                .dispatch(NavigationIntent::SelectDiscoverPreview {
-                    media_id: id.clone(),
-                });
-        }
+        crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
         if !details_ready {
             crate::models::details::load_meta_details_for_video(
                 &self.runtime,
-                id.clone(),
+                id,
                 Some(media_type),
                 (!video_id.is_empty()).then_some(video_id),
             );
         }
-        crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
     }
 
     pub fn play_preview(&self) {
