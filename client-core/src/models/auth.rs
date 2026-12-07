@@ -401,6 +401,26 @@ impl AuthController {
         self.ui_state.set_guest_mode(true);
         self.ui.emit(UiEvent::GuestLogin);
     }
+
+    pub fn delete_account(&self, password: &str) {
+        if password.is_empty() {
+            self.ui.emit(UiEvent::CoreError(
+                "Please enter your password to delete your account".to_owned(),
+            ));
+            return;
+        }
+        self.ui.emit(UiEvent::Loading(true));
+        let rt = Arc::clone(&self.runtime);
+        let password = password.to_owned();
+        tokio::spawn(async move {
+            rt.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::DeleteAccount(
+                    stremio_core::types::profile::Password(password),
+                )),
+            });
+        });
+    }
 }
 
 #[cfg(test)]
@@ -412,10 +432,10 @@ mod tests {
         models::{ctx::Ctx, streaming_server::StreamingServer},
         runtime::Runtime,
         types::{
-            events::DismissedEventsBucket, library::LibraryBucket,
-            notifications::NotificationsBucket, profile::Profile,
+            content_settings::ContentSettingsBucket, events::DismissedEventsBucket,
+            library::LibraryBucket, notifications::NotificationsBucket, profile::Profile,
             search_history::SearchHistoryBucket, server_urls::ServerUrlsBucket,
-            streams::StreamsBucket,
+            stream_presets::StreamPresetsBucket, streams::StreamsBucket,
         },
     };
 
@@ -448,6 +468,8 @@ mod tests {
                 profile,
                 LibraryBucket::new(uid.clone(), vec![]),
                 StreamsBucket::new(uid.clone()),
+                ContentSettingsBucket::new(uid.clone()),
+                StreamPresetsBucket::new(uid.clone()),
                 ServerUrlsBucket::new::<DesktopEnv>(uid.clone()),
                 NotificationsBucket::new::<DesktopEnv>(uid.clone(), vec![]),
                 SearchHistoryBucket::new(uid.clone()),
@@ -522,5 +544,17 @@ mod tests {
         assert!(matches!(recorded[0], UiEvent::AuthLoading(false)));
         assert!(matches!(recorded[1], UiEvent::Loading(false)));
         assert!(matches!(recorded[2], UiEvent::GuestLogin));
+    }
+
+    #[test]
+    fn delete_account_rejects_empty_password() {
+        let (controller, events, _) = make_controller();
+        controller.delete_account("");
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 1);
+        assert!(matches!(recorded[0], UiEvent::CoreError(_)));
     }
 }

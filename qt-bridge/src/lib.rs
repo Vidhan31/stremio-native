@@ -31,13 +31,16 @@ mod bridge_impl {
     };
 
     use client_core::{
-        app_session::{AppSession, SessionStartOptions, StreamActionController, WindowController},
+        app_session::{
+            AppSession, ProfileController, SessionStartOptions, StreamActionController,
+            WindowController,
+        },
         community_addons::CommunityAddonsController,
         media_session::MediaSession,
         models::{
             addons::AddonsController, auth::AuthController, board::BoardController,
             calendar::CalendarController, details::DetailsController, discover::DiscoverController,
-            library::LibraryController, search::SearchController,
+            library::LibraryController, search::SearchController, settings::SettingsController,
         },
         navigation::NavigationController,
         paths,
@@ -398,12 +401,14 @@ mod bridge_impl {
                 selected_id: &str,
             );
             fn on_profile_picker_state(receiver: usize, open: bool, error: &str);
+            fn on_profile_manager_message(receiver: usize, message: &str);
 
             fn on_auth_updated(receiver: usize, state: &AuthStateData);
             fn on_auth_loading(receiver: usize, loading: bool);
             fn on_auth_error(receiver: usize, error: &str);
             fn on_guest_login(receiver: usize);
             fn on_logged_out(receiver: usize);
+            fn on_data_export_synced(receiver: usize, loading: bool, state: i32, detail: &str);
 
             fn on_navigation_changed(receiver: usize, state: &NavigationStateData);
 
@@ -472,8 +477,27 @@ mod bridge_impl {
             /// Boots `AppSession` on a dedicated Tokio runtime owned by the returned handle.
             fn start_session(receiver: usize) -> Result<Box<SessionHandle>>;
 
-            /// Submits a profile selection and optional PIN for the startup profile gate.
+            /// Submits a profile selection and optional PIN for startup or live profile switching.
             fn select_profile(&self, profile_id: &str, pin: &str) -> Result<()>;
+            fn open_profile_picker(&self) -> Result<()>;
+            fn close_profile_picker(&self) -> Result<()>;
+            fn create_profile(
+                &self,
+                name: &str,
+                role: &str,
+                profile_pin: &str,
+                owner_pin: &str,
+            ) -> Result<()>;
+            fn update_profile(
+                &self,
+                profile_id: &str,
+                name: &str,
+                role: &str,
+                new_pin: &str,
+                clear_pin: bool,
+                owner_pin: &str,
+            ) -> Result<()>;
+            fn delete_profile(&self, profile_id: &str, owner_pin: &str) -> Result<()>;
 
             /// Fetches an image asynchronously through `client-core`'s image cache.
             fn fetch_image(&self, receiver: usize, request_id: u64, url: &str) -> Result<()>;
@@ -486,6 +510,8 @@ mod bridge_impl {
             fn open_external_url(&self, url: &str) -> Result<()>;
             fn play_clipboard_url(&self) -> Result<()>;
             fn dispatch_focus_sync(&self) -> Result<()>;
+            fn sync_now(&self) -> Result<()>;
+            fn export_account_data(&self) -> Result<()>;
 
             // Authentication
             fn auth_submit_login(&self, email: &str, password: &str) -> Result<()>;
@@ -503,6 +529,7 @@ mod bridge_impl {
             fn auth_request_password_reset(&self, email: &str) -> Result<()>;
             fn auth_logout(&self) -> Result<()>;
             fn auth_guest_login(&self) -> Result<()>;
+            fn auth_delete_account(&self, password: &str) -> Result<()>;
 
             // Board
             fn board_catalog_visible(&self, index: i32) -> Result<()>;
@@ -644,6 +671,8 @@ mod bridge_impl {
         pub(crate) community_addons: CommunityAddonsController,
         pub(crate) details: DetailsController,
         pub(crate) search: SearchController,
+        pub(crate) settings: SettingsController,
+        pub(crate) profiles: ProfileController,
         pub(crate) streams: StreamActionController,
         pub(crate) window: WindowController,
     }
@@ -664,6 +693,8 @@ mod bridge_impl {
                 community_addons: session.community_addons.clone(),
                 details: session.details.clone(),
                 search: session.search.clone(),
+                settings: session.settings.clone(),
+                profiles: session.profiles.clone(),
                 streams: session.streams.clone(),
                 window: session.window.clone(),
             }
@@ -767,6 +798,16 @@ mod bridge_impl {
         }
 
         fn select_profile(&self, profile_id: &str, pin: &str) -> Result<(), String> {
+            let active = self
+                .controllers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(active) = active {
+                let _enter = active.runtime_handle.enter();
+                active.profiles.select_profile(profile_id, pin);
+                return Ok(());
+            }
             let sender = self
                 .profile_selection_tx
                 .as_ref()
@@ -774,6 +815,46 @@ mod bridge_impl {
             sender
                 .send((profile_id.to_owned(), pin.to_owned()))
                 .map_err(|_| "profile selection channel is closed".to_owned())
+        }
+
+        fn open_profile_picker(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.open_picker())
+        }
+
+        fn close_profile_picker(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.close_picker())
+        }
+
+        fn create_profile(
+            &self,
+            name: &str,
+            role: &str,
+            profile_pin: &str,
+            owner_pin: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.profiles
+                    .create_profile(name, role, profile_pin, owner_pin);
+            })
+        }
+
+        fn update_profile(
+            &self,
+            profile_id: &str,
+            name: &str,
+            role: &str,
+            new_pin: &str,
+            clear_pin: bool,
+            owner_pin: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.profiles
+                    .update_profile(profile_id, name, role, new_pin, clear_pin, owner_pin);
+            })
+        }
+
+        fn delete_profile(&self, profile_id: &str, owner_pin: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.delete_profile(profile_id, owner_pin))
         }
 
         fn fetch_image(&self, receiver: usize, request_id: u64, url: &str) -> Result<(), String> {
@@ -835,6 +916,14 @@ mod bridge_impl {
             self.with_controllers(|c| c.window.dispatch_focus_sync())
         }
 
+        fn sync_now(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.window.sync_now())
+        }
+
+        fn export_account_data(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.export_data())
+        }
+
         fn auth_submit_login(&self, email: &str, password: &str) -> Result<(), String> {
             self.with_controllers(|c| c.auth.submit_login(email, password))
         }
@@ -875,6 +964,10 @@ mod bridge_impl {
 
         fn auth_guest_login(&self) -> Result<(), String> {
             self.with_controllers(|c| c.auth.guest_login())
+        }
+
+        fn auth_delete_account(&self, password: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.auth.delete_account(password))
         }
 
         fn board_catalog_visible(&self, index: i32) -> Result<(), String> {

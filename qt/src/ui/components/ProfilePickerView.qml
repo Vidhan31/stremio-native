@@ -8,13 +8,58 @@ import Stremio
 Rectangle {
     id: profilePickerViewRoot
 
+    property bool canDismiss: false
+    property string mode: "pick" // "pick" | "pin" | "create" | "edit"
     property string pendingProfileId: ""
     property string pendingProfileName: ""
-    property bool awaitingPin: false
+    property string pendingProfileRole: "Standard"
+    property bool pendingProfileHasPin: false
+    readonly property list<string> roleOptions: ["Standard", "Kids", "Owner"]
 
     visible: ProfilePickerController.open
     color: Theme.scrim
     z: 90
+
+    function roleIndex(roleName: string): int {
+        if (roleName === "Kids") {
+            return 1;
+        }
+        if (roleName === "Owner") {
+            return 2;
+        }
+        return 0;
+    }
+
+    function resetToPick(): void {
+        profilePickerViewRoot.mode = "pick";
+        pinInput.clearInput();
+        createNameInput.clearInput();
+        createPinInput.clearInput();
+        createOwnerPinInput.clearInput();
+        editNameInput.clearInput();
+        editNewPinInput.clearInput();
+        editOwnerPinInput.clearInput();
+        editClearPinCheck.checked = false;
+        ProfilePickerController.clearError();
+    }
+
+    Connections {
+        target: ProfilePickerController
+
+        function onStateChanged(): void {
+            if (!ProfilePickerController.open) {
+                profilePickerViewRoot.resetToPick();
+                ProfilePickerController.clearManagerMessage();
+            }
+        }
+
+        function onManagerMessageChanged(): void {
+            if (ProfilePickerController.managerIsSuccess && (profilePickerViewRoot.mode === "create"
+                                                             || profilePickerViewRoot.mode === "edit")) {
+                profilePickerViewRoot.resetToPick();
+            }
+        }
+    }
 
     MouseArea {
         anchors.fill: parent
@@ -22,16 +67,17 @@ Rectangle {
     }
 
     Keys.onEscapePressed: {
-        if (profilePickerViewRoot.awaitingPin) {
-            profilePickerViewRoot.awaitingPin = false;
-            pinInput.clearInput();
-            ProfilePickerController.clearError();
+        if (profilePickerViewRoot.mode !== "pick") {
+            profilePickerViewRoot.resetToPick();
+            ProfilePickerController.clearManagerMessage();
+        } else if (profilePickerViewRoot.canDismiss) {
+            ProfilePickerController.closePicker();
         }
     }
 
     Rectangle {
         anchors.centerIn: parent
-        width: Math.min(profilePickerViewRoot.width - 48, 560)
+        width: Math.min(profilePickerViewRoot.width - 48, 580)
         implicitHeight: dialogCol.implicitHeight + Theme.space2xl * 2
         radius: Theme.radiusLg
         color: Theme.modalBackground
@@ -43,120 +89,217 @@ Rectangle {
 
             anchors.fill: parent
             anchors.margins: Theme.space2xl
-            spacing: Theme.spaceXl
+            spacing: Theme.spaceLg
 
-            ColumnLayout {
+            RowLayout {
                 Layout.fillWidth: true
-                spacing: Theme.spaceXs
 
-                Text {
-                    Layout.alignment: Qt.AlignHCenter
-                    text: profilePickerViewRoot.awaitingPin ? qsTr("Enter PIN for %1").arg(
-                                                                  profilePickerViewRoot.pendingProfileName) : qsTr(
-                                                                  "Who is watching?")
-                    color: Theme.textPrimary
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontH1
-                    font.weight: Font.Bold
+                Item {
+                    Layout.preferredWidth: 32
+                    visible: profilePickerViewRoot.canDismiss
                 }
 
-                Text {
-                    Layout.alignment: Qt.AlignHCenter
-                    text: profilePickerViewRoot.awaitingPin ? qsTr("Enter this profile's PIN to continue") : qsTr(
-                                                                  "Choose a local profile to launch your session")
-                    color: Theme.textSecondary
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontBody
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceXs
+
+                    Text {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: {
+                            if (profilePickerViewRoot.mode === "pin") {
+                                return qsTr("Enter PIN for %1").arg(profilePickerViewRoot.pendingProfileName);
+                            }
+                            if (profilePickerViewRoot.mode === "create") {
+                                return qsTr("Create Local Profile");
+                            }
+                            if (profilePickerViewRoot.mode === "edit") {
+                                return qsTr("Edit %1").arg(profilePickerViewRoot.pendingProfileName);
+                            }
+                            return qsTr("Who is watching?");
+                        }
+                        color: Theme.textPrimary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontH1
+                        font.weight: Font.Bold
+                    }
+
+                    Text {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: {
+                            if (profilePickerViewRoot.mode === "pin") {
+                                return qsTr("Enter this profile's PIN to continue");
+                            }
+                            if (profilePickerViewRoot.mode === "create") {
+                                return qsTr("Add a new local profile with optional parental controls");
+                            }
+                            if (profilePickerViewRoot.mode === "edit") {
+                                return qsTr("Update profile details, PIN, or remove this profile");
+                            }
+                            return qsTr("Choose a local profile to launch your session");
+                        }
+                        color: Theme.textSecondary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontBody
+                    }
+                }
+
+                AppIconButton {
+                    visible: profilePickerViewRoot.canDismiss
+                    iconName: "close"
+                    iconSize: 16
+                    buttonSize: 32
+                    tooltipText: qsTr("Close")
+                    onClicked: ProfilePickerController.closePicker()
                 }
             }
 
             AppBanner {
                 Layout.fillWidth: true
-                message: ProfilePickerController.errorMessage
-                severity: "error"
-                onDismissed: ProfilePickerController.clearError()
+                message: ProfilePickerController.errorMessage.length > 0 ? ProfilePickerController.errorMessage :
+                                                                           ProfilePickerController.managerMessage
+                severity: (ProfilePickerController.errorMessage.length === 0
+                           && ProfilePickerController.managerIsSuccess) ? "info" : "error"
+                onDismissed: {
+                    ProfilePickerController.clearError();
+                    ProfilePickerController.clearManagerMessage();
+                }
             }
 
-            GridView {
-                id: profileGrid
-
-                visible: !profilePickerViewRoot.awaitingPin
+            // Pick profile mode
+            ColumnLayout {
+                visible: profilePickerViewRoot.mode === "pick"
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(contentHeight, 280)
-                cellWidth: 150
-                cellHeight: 136
-                clip: true
-                model: ProfilePickerController.profiles
+                spacing: Theme.spaceLg
 
-                delegate: T.Button {
-                    id: profileTile
+                GridView {
+                    id: profileGrid
 
-                    required property string profileId
-                    required property string name
-                    required property string avatarLetter
-                    required property string role
-                    required property bool hasPin
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(contentHeight, 280)
+                    cellWidth: 168
+                    cellHeight: 136
+                    clip: true
+                    model: ProfilePickerController.profiles
 
-                    width: 140
-                    height: 126
-                    focusPolicy: Qt.StrongFocus
-                    Accessible.role: Accessible.Button
-                    Accessible.name: profileTile.name
+                    delegate: T.Button {
+                        id: profileTile
+
+                        required property string profileId
+                        required property string name
+                        required property string avatarLetter
+                        required property string role
+                        required property bool hasPin
+
+                        width: 156
+                        height: 126
+                        focusPolicy: Qt.StrongFocus
+                        Accessible.role: Accessible.Button
+                        Accessible.name: profileTile.name
+                        onClicked: {
+                            ProfilePickerController.clearError();
+                            ProfilePickerController.clearManagerMessage();
+                            if (profileTile.hasPin) {
+                                profilePickerViewRoot.pendingProfileId = profileTile.profileId;
+                                profilePickerViewRoot.pendingProfileName = profileTile.name;
+                                profilePickerViewRoot.mode = "pin";
+                                pinInput.clearInput();
+                                pinInput.forceInputFocus();
+                            } else {
+                                ProfilePickerController.selectProfile(profileTile.profileId, "");
+                            }
+                        }
+
+                        background: Rectangle {
+                            radius: Theme.radiusMd
+                            color: profileTile.hovered ? Theme.surfaceHover : Theme.surface
+                            border.color: profileTile.activeFocus ? Theme.focusRing : (profileTile.profileId
+                                                                                       === ProfilePickerController.selectedProfileId
+                                                                                       ? Theme.accent : Theme.border)
+                            border.width: profileTile.activeFocus ? 2 : 1
+                        }
+
+                        contentItem: Item {
+                            ColumnLayout {
+                                anchors.centerIn: parent
+                                width: parent.width - Theme.spaceMd
+                                spacing: Theme.spaceSm
+
+                                AppAvatar {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    avatarLetter: profileTile.avatarLetter
+                                    avatarSize: 52
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: profileTile.name
+                                    color: Theme.textPrimary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontBody
+                                    font.weight: Font.DemiBold
+                                    horizontalAlignment: Text.AlignHCenter
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    text: profileTile.hasPin ? (profileTile.role + " • PIN") : profileTile.role
+                                    color: Theme.textMuted
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontMicro
+                                }
+                            }
+
+                            AppIconButton {
+                                visible: profilePickerViewRoot.canDismiss
+                                anchors.top: parent.top
+                                anchors.right: parent.right
+                                iconName: "settings-outline"
+                                iconSize: 13
+                                buttonSize: 26
+                                tooltipText: qsTr("Edit profile")
+                                onClicked: {
+                                    ProfilePickerController.clearError();
+                                    ProfilePickerController.clearManagerMessage();
+                                    profilePickerViewRoot.pendingProfileId = profileTile.profileId;
+                                    profilePickerViewRoot.pendingProfileName = profileTile.name;
+                                    profilePickerViewRoot.pendingProfileRole = profileTile.role;
+                                    profilePickerViewRoot.pendingProfileHasPin = profileTile.hasPin;
+                                    editNameInput.text = profileTile.name;
+                                    editRoleCombo.currentIndex = profilePickerViewRoot.roleIndex(profileTile.role);
+                                    editNewPinInput.clearInput();
+                                    editOwnerPinInput.clearInput();
+                                    editClearPinCheck.checked = false;
+                                    profilePickerViewRoot.mode = "edit";
+                                    editNameInput.forceInputFocus();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AppButton {
+                    visible: profilePickerViewRoot.canDismiss
+                    Layout.fillWidth: true
+                    variant: "secondary"
+                    iconName: "add-to-library"
+                    text: qsTr("Add Profile")
                     onClicked: {
                         ProfilePickerController.clearError();
-                        if (profileTile.hasPin) {
-                            profilePickerViewRoot.pendingProfileId = profileTile.profileId;
-                            profilePickerViewRoot.pendingProfileName = profileTile.name;
-                            profilePickerViewRoot.awaitingPin = true;
-                            pinInput.clearInput();
-                            pinInput.forceInputFocus();
-                        } else {
-                            ProfilePickerController.selectProfile(profileTile.profileId, "");
-                        }
-                    }
-
-                    background: Rectangle {
-                        radius: Theme.radiusMd
-                        color: profileTile.hovered ? Theme.surfaceHover : Theme.surface
-                        border.color: profileTile.activeFocus ? Theme.focusRing : (profileTile.profileId
-                                                                                   === ProfilePickerController.selectedProfileId
-                                                                                   ? Theme.accent : Theme.border)
-                        border.width: profileTile.activeFocus ? 2 : 1
-                    }
-
-                    contentItem: ColumnLayout {
-                        spacing: Theme.spaceSm
-
-                        AppAvatar {
-                            Layout.alignment: Qt.AlignHCenter
-                            avatarLetter: profileTile.avatarLetter
-                            avatarSize: 52
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            text: profileTile.name
-                            color: Theme.textPrimary
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontBody
-                            font.weight: Font.DemiBold
-                            horizontalAlignment: Text.AlignHCenter
-                            elide: Text.ElideRight
-                        }
-
-                        Text {
-                            Layout.alignment: Qt.AlignHCenter
-                            text: profileTile.hasPin ? (profileTile.role + " • PIN") : profileTile.role
-                            color: Theme.textMuted
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontMicro
-                        }
+                        ProfilePickerController.clearManagerMessage();
+                        createNameInput.clearInput();
+                        createPinInput.clearInput();
+                        createOwnerPinInput.clearInput();
+                        createRoleCombo.currentIndex = 0;
+                        profilePickerViewRoot.mode = "create";
+                        createNameInput.forceInputFocus();
                     }
                 }
             }
 
+            // PIN unlock mode
             ColumnLayout {
-                visible: profilePickerViewRoot.awaitingPin
+                visible: profilePickerViewRoot.mode === "pin"
                 Layout.fillWidth: true
                 spacing: Theme.spaceLg
 
@@ -180,11 +323,7 @@ Rectangle {
                         Layout.fillWidth: true
                         variant: "secondary"
                         text: qsTr("Back")
-                        onClicked: {
-                            profilePickerViewRoot.awaitingPin = false;
-                            pinInput.clearInput();
-                            ProfilePickerController.clearError();
-                        }
+                        onClicked: profilePickerViewRoot.resetToPick()
                     }
 
                     AppButton {
@@ -193,6 +332,185 @@ Rectangle {
                         text: qsTr("Unlock Profile")
                         onClicked: ProfilePickerController.selectProfile(profilePickerViewRoot.pendingProfileId,
                                                                          pinInput.text)
+                    }
+                }
+            }
+
+            // Create profile mode
+            ColumnLayout {
+                visible: profilePickerViewRoot.mode === "create"
+                Layout.fillWidth: true
+                spacing: Theme.spaceMd
+
+                AppTextField {
+                    id: createNameInput
+
+                    Layout.fillWidth: true
+                    label: qsTr("Profile Name")
+                    placeholderText: qsTr("e.g. Kids, Guest, Living Room")
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceXs
+
+                    Text {
+                        text: qsTr("Role")
+                        color: Theme.textSecondary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontCaption
+                        font.weight: Font.Medium
+                    }
+
+                    AppComboBox {
+                        id: createRoleCombo
+
+                        Layout.fillWidth: true
+                        model: profilePickerViewRoot.roleOptions
+                    }
+                }
+
+                AppTextField {
+                    id: createPinInput
+
+                    Layout.fillWidth: true
+                    label: qsTr("Profile PIN (optional, 4-12 digits)")
+                    placeholderText: qsTr("Leave blank for no PIN")
+                    isPassword: true
+                }
+
+                AppTextField {
+                    id: createOwnerPinInput
+
+                    Layout.fillWidth: true
+                    label: qsTr("Owner PIN (required to authorize)")
+                    placeholderText: qsTr("Enter Owner PIN")
+                    isPassword: true
+                    onSubmitted: ProfilePickerController.createProfile(createNameInput.text, createRoleCombo.currentText,
+                                                                       createPinInput.text, createOwnerPinInput.text)
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceMd
+
+                    AppButton {
+                        Layout.fillWidth: true
+                        variant: "secondary"
+                        text: qsTr("Back")
+                        onClicked: {
+                            profilePickerViewRoot.resetToPick();
+                            ProfilePickerController.clearManagerMessage();
+                        }
+                    }
+
+                    AppButton {
+                        Layout.fillWidth: true
+                        variant: "primary"
+                        text: qsTr("Create Profile")
+                        onClicked: ProfilePickerController.createProfile(createNameInput.text,
+                                                                         createRoleCombo.currentText,
+                                                                         createPinInput.text, createOwnerPinInput.text)
+                    }
+                }
+            }
+
+            // Edit profile mode
+            ColumnLayout {
+                visible: profilePickerViewRoot.mode === "edit"
+                Layout.fillWidth: true
+                spacing: Theme.spaceMd
+
+                AppTextField {
+                    id: editNameInput
+
+                    Layout.fillWidth: true
+                    label: qsTr("Profile Name")
+                    placeholderText: qsTr("Profile name")
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceXs
+
+                    Text {
+                        text: qsTr("Role")
+                        color: Theme.textSecondary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontCaption
+                        font.weight: Font.Medium
+                    }
+
+                    AppComboBox {
+                        id: editRoleCombo
+
+                        Layout.fillWidth: true
+                        model: profilePickerViewRoot.roleOptions
+                    }
+                }
+
+                AppTextField {
+                    id: editNewPinInput
+
+                    Layout.fillWidth: true
+                    label: qsTr("New PIN (optional, 4-12 digits)")
+                    placeholderText: qsTr("Leave blank to keep existing PIN")
+                    isPassword: true
+                    inputEnabled: !editClearPinCheck.checked
+                }
+
+                AppCheckBox {
+                    id: editClearPinCheck
+
+                    visible: profilePickerViewRoot.pendingProfileHasPin
+                    Layout.fillWidth: true
+                    text: qsTr("Remove existing profile PIN")
+                }
+
+                AppTextField {
+                    id: editOwnerPinInput
+
+                    Layout.fillWidth: true
+                    label: qsTr("Owner PIN (required to save or delete)")
+                    placeholderText: qsTr("Enter Owner PIN")
+                    isPassword: true
+                    onSubmitted: ProfilePickerController.updateProfile(profilePickerViewRoot.pendingProfileId,
+                                                                       editNameInput.text, editRoleCombo.currentText,
+                                                                       editNewPinInput.text, editClearPinCheck.checked,
+                                                                       editOwnerPinInput.text)
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceMd
+
+                    AppButton {
+                        Layout.fillWidth: true
+                        variant: "secondary"
+                        text: qsTr("Back")
+                        onClicked: {
+                            profilePickerViewRoot.resetToPick();
+                            ProfilePickerController.clearManagerMessage();
+                        }
+                    }
+
+                    AppButton {
+                        visible: profilePickerViewRoot.pendingProfileId !== ProfilePickerController.selectedProfileId
+                        Layout.fillWidth: true
+                        variant: "danger"
+                        text: qsTr("Delete")
+                        onClicked: ProfilePickerController.deleteProfile(profilePickerViewRoot.pendingProfileId,
+                                                                         editOwnerPinInput.text)
+                    }
+
+                    AppButton {
+                        Layout.fillWidth: true
+                        variant: "primary"
+                        text: qsTr("Save")
+                        onClicked: ProfilePickerController.updateProfile(profilePickerViewRoot.pendingProfileId,
+                                                                         editNameInput.text, editRoleCombo.currentText,
+                                                                         editNewPinInput.text, editClearPinCheck.checked,
+                                                                         editOwnerPinInput.text)
                     }
                 }
             }

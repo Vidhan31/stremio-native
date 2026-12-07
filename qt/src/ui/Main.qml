@@ -59,6 +59,16 @@ T.ApplicationWindow {
         }
     }
 
+    Connections {
+        target: BridgeClient
+
+        function onSessionStateChanged(): void {
+            if (BridgeClient.sessionReady && window.active) {
+                BridgeClient.dispatchFocusSync();
+            }
+        }
+    }
+
     StartupSplashPage {
         objectName: "startupSplashPage"
         anchors.fill: parent
@@ -159,13 +169,14 @@ T.ApplicationWindow {
     // Startup / in-session local profile selection gate
     ProfilePickerView {
         anchors.fill: parent
+        canDismiss: BridgeClient.sessionReady
     }
 
     AddonDetailsDialog {
         id: addonDetailsDialog
     }
 
-    // Global error banner overlay
+    // Global error / status banner overlay
     Item {
         id: bannerOverlay
 
@@ -176,9 +187,15 @@ T.ApplicationWindow {
             x: Theme.spaceXl
             y: Math.max(Theme.spaceXl, bannerOverlay.height - height - Theme.spaceXl)
             width: Math.max(0, bannerOverlay.width - Theme.spaceXl * 2)
-            message: BridgeClient.globalError
-            severity: "error"
-            onDismissed: BridgeClient.clearGlobalError()
+            message: BridgeClient.globalError.length > 0 ? BridgeClient.globalError : AuthController.dataExportMessage
+            severity: BridgeClient.globalError.length > 0 ? "error" : "info"
+            onDismissed: {
+                if (BridgeClient.globalError.length > 0) {
+                    BridgeClient.clearGlobalError();
+                } else {
+                    AuthController.clearDataExportMessage();
+                }
+            }
         }
     }
 }

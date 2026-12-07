@@ -14,9 +14,10 @@ use anyhow::Context as _;
 use core_env::DesktopEnv;
 use stremio_core::{
     constants::{
-        DISMISSED_EVENTS_STORAGE_KEY, LIBRARY_RECENT_STORAGE_KEY, LIBRARY_STORAGE_KEY,
-        NOTIFICATIONS_STORAGE_KEY, PROFILE_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY,
-        STREAMING_SERVER_URLS_STORAGE_KEY, STREAMS_STORAGE_KEY,
+        CONTENT_SETTINGS_STORAGE_KEY, DISMISSED_EVENTS_STORAGE_KEY, LIBRARY_RECENT_STORAGE_KEY,
+        LIBRARY_STORAGE_KEY, NOTIFICATIONS_STORAGE_KEY, PROFILE_STORAGE_KEY,
+        SEARCH_HISTORY_STORAGE_KEY, STREAM_PRESETS_STORAGE_KEY, STREAMING_SERVER_URLS_STORAGE_KEY,
+        STREAMS_STORAGE_KEY,
     },
     models::{
         calendar::Calendar,
@@ -84,6 +85,8 @@ pub struct StartupStorage {
     pub profile: stremio_core::types::profile::Profile,
     pub library: stremio_core::types::library::LibraryBucket,
     pub streams_bucket: stremio_core::types::streams::StreamsBucket,
+    pub content_settings: stremio_core::types::content_settings::ContentSettingsBucket,
+    pub stream_presets: stremio_core::types::stream_presets::StreamPresetsBucket,
     pub server_urls: stremio_core::types::server_urls::ServerUrlsBucket,
     pub notifications: stremio_core::types::notifications::NotificationsBucket,
     pub search_history: stremio_core::types::search_history::SearchHistoryBucket,
@@ -260,6 +263,11 @@ impl ProfileController {
                     let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
                     ui.emit(UiEvent::NavigationChanged(transition.after));
 
+                    ui.emit(UiEvent::ProfilePickerState {
+                        open: false,
+                        error: String::new(),
+                    });
+                    let has_token = token.is_some();
                     runtime.dispatch(RuntimeAction {
                         field: None,
                         action: match token {
@@ -269,8 +277,22 @@ impl ProfileController {
                             None => Action::Ctx(ActionCtx::Logout),
                         },
                     });
+                    for action in [
+                        Some(ActionCtx::PullAddonsFromAPI),
+                        has_token.then_some(ActionCtx::SyncLibraryWithAPI),
+                        has_token.then_some(ActionCtx::PullNotifications),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        runtime.dispatch(RuntimeAction {
+                            field: Some(AppModelField::Ctx),
+                            action: Action::Ctx(action),
+                        });
+                    }
                     trigger_initial_load(&runtime);
                     ui_state.set_addon_details_open(false);
+                    refresh_profile_projection(&ui, None).await;
 
                     let _ = download_manager.resume_profile(target_id.as_str()).await;
                     downloads::project_active_profile(ui.clone()).await;
@@ -284,6 +306,64 @@ impl ProfileController {
                         error: error.to_string(),
                     });
                 }
+            }
+        });
+    }
+
+    pub fn open_picker(&self) {
+        let ui = self.ui.clone();
+        tokio::spawn(async move {
+            refresh_profile_projection(&ui, None).await;
+            ui.emit(UiEvent::ProfilePickerState {
+                open: true,
+                error: String::new(),
+            });
+        });
+    }
+
+    pub fn close_picker(&self) {
+        self.ui.emit(UiEvent::ProfilePickerState {
+            open: false,
+            error: String::new(),
+        });
+    }
+
+    pub fn update_profile(
+        &self,
+        profile_id: &str,
+        name: &str,
+        role: &str,
+        new_pin: &str,
+        clear_pin: bool,
+        owner_pin: &str,
+    ) {
+        let limiter = Arc::clone(&self.limiter);
+        let ui = self.ui.clone();
+        let profile_id = profile_id.to_owned();
+        let name = name.to_owned();
+        let new_pin = new_pin.to_owned();
+        let owner_pin = owner_pin.to_owned();
+        let role = match role {
+            "Owner" => profiles::ProfileRole::Owner,
+            "Kids" => profiles::ProfileRole::Kids,
+            _ => profiles::ProfileRole::Standard,
+        };
+        tokio::spawn(async move {
+            let result: Result<(), profiles::ProfileError> = async {
+                profiles::authorize_owner_pin(&owner_pin, &limiter).await?;
+                let profile_id = profiles::ProfileId::parse(profile_id)?;
+                profiles::update_profile(&profile_id, &name, role, None).await?;
+                if clear_pin {
+                    profiles::clear_pin(&profile_id).await?;
+                } else if !new_pin.is_empty() {
+                    profiles::set_pin(&profile_id, &new_pin).await?;
+                }
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => refresh_profile_projection(&ui, Some("Profile updated".to_owned())).await,
+                Err(error) => ui.emit(UiEvent::ProfileManagerError(error.to_string())),
             }
         });
     }
@@ -1453,15 +1533,43 @@ impl StreamActionController {
     }
 }
 
+const FOCUS_SYNC_DEBOUNCE: Duration = Duration::from_secs(5);
+
 /// Controller for native window lifecycle events (focus sync, dropped `.torrent` files).
 #[derive(Clone)]
 pub struct WindowController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    last_sync: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl WindowController {
     /// Synchronizes library, addons, profile, and notifications when the window regains focus.
     pub fn dispatch_focus_sync(&self) {
+        {
+            let mut last = self
+                .last_sync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = std::time::Instant::now();
+            if let Some(prev) = *last
+                && now.duration_since(prev) < FOCUS_SYNC_DEBOUNCE
+            {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.sync_now();
+    }
+
+    /// Immediately synchronizes library, addons, profile, and notifications with the Stremio API.
+    pub fn sync_now(&self) {
+        {
+            let mut last = self
+                .last_sync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *last = Some(std::time::Instant::now());
+        }
         let has_auth = self
             .runtime
             .model()
@@ -1685,6 +1793,8 @@ impl AppSession {
             profile,
             library,
             streams_bucket,
+            content_settings,
+            stream_presets,
             server_urls,
             notifications,
             search_history,
@@ -1712,6 +1822,8 @@ impl AppSession {
                 profile,
                 library,
                 streams_bucket,
+                content_settings,
+                stream_presets,
                 server_urls,
                 notifications,
                 search_history,
@@ -1943,6 +2055,7 @@ impl AppSession {
         };
         let window_controller = WindowController {
             runtime: Arc::clone(&runtime),
+            last_sync: Arc::new(Mutex::new(None)),
         };
 
         let mut download_progress = download_manager.subscribe();
@@ -2305,6 +2418,8 @@ pub async fn load_startup_storage() -> StartupStorage {
         library_recent_result,
         library_result,
         streams_result,
+        content_settings_result,
+        stream_presets_result,
         server_urls_result,
         legacy_server_urls_result,
         notifications_result,
@@ -2317,6 +2432,12 @@ pub async fn load_startup_storage() -> StartupStorage {
         ),
         DesktopEnv::get_storage::<stremio_core::types::library::LibraryBucket>(LIBRARY_STORAGE_KEY),
         DesktopEnv::get_storage::<stremio_core::types::streams::StreamsBucket>(STREAMS_STORAGE_KEY),
+        DesktopEnv::get_storage::<stremio_core::types::content_settings::ContentSettingsBucket>(
+            CONTENT_SETTINGS_STORAGE_KEY
+        ),
+        DesktopEnv::get_storage::<stremio_core::types::stream_presets::StreamPresetsBucket>(
+            STREAM_PRESETS_STORAGE_KEY
+        ),
         DesktopEnv::get_storage::<stremio_core::types::server_urls::ServerUrlsBucket>(
             STREAMING_SERVER_URLS_STORAGE_KEY
         ),
@@ -2344,6 +2465,14 @@ pub async fn load_startup_storage() -> StartupStorage {
     }
     let streams_bucket = storage_value(STREAMS_STORAGE_KEY, streams_result)
         .unwrap_or_else(|| stremio_core::types::streams::StreamsBucket::new(profile.uid()));
+    let content_settings = storage_value(CONTENT_SETTINGS_STORAGE_KEY, content_settings_result)
+        .unwrap_or_else(|| {
+            stremio_core::types::content_settings::ContentSettingsBucket::new(profile.uid())
+        });
+    let stream_presets = storage_value(STREAM_PRESETS_STORAGE_KEY, stream_presets_result)
+        .unwrap_or_else(|| {
+            stremio_core::types::stream_presets::StreamPresetsBucket::new(profile.uid())
+        });
     let server_urls = storage_value(STREAMING_SERVER_URLS_STORAGE_KEY, server_urls_result)
         .or_else(|| storage_value("server_urls", legacy_server_urls_result))
         .unwrap_or_else(|| {
@@ -2375,6 +2504,8 @@ pub async fn load_startup_storage() -> StartupStorage {
         profile,
         library,
         streams_bucket,
+        content_settings,
+        stream_presets,
         server_urls,
         notifications,
         search_history,
@@ -2492,11 +2623,15 @@ fn profile_items(profiles: &[profiles::LocalProfile]) -> Vec<ProfileItemView> {
 }
 
 async fn refresh_profile_projection(ui: &UiHandle, status: Option<String>) {
+    let selected_id = profiles::active_profile_id()
+        .await
+        .ok()
+        .map(|id| id.as_str().to_owned());
     match profiles::list_profiles().await {
         Ok(list) => {
             ui.emit(UiEvent::LocalProfilesUpdated {
                 profiles: profile_items(&list),
-                selected_id: None,
+                selected_id,
             });
             ui.emit(UiEvent::ProfileManagerError(status.unwrap_or_default()));
         }

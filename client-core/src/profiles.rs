@@ -361,6 +361,92 @@ pub async fn delete_profile(profile_id: &ProfileId) -> Result<(), ProfileError> 
     Ok(())
 }
 
+pub async fn update_profile(
+    profile_id: &ProfileId,
+    name: &str,
+    role: ProfileRole,
+    avatar: Option<&str>,
+) -> Result<LocalProfile, ProfileError> {
+    let name = validated_name(name)?;
+    let now = chrono::Utc::now().timestamp();
+    let mut conn = crate::db::get_conn()
+        .await
+        .map_err(|error| ProfileError::Database(error.to_string()))?;
+    let transaction = conn.transaction().await?;
+    let mut rows = transaction
+        .query(
+            "SELECT role, pin_hash IS NOT NULL, created_at FROM local_profiles WHERE id = ?",
+            [profile_id.as_str()],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Err(ProfileError::NotFound);
+    };
+    let current_role: String = row.get(0)?;
+    let has_pin = row.get::<i64>(1)? != 0;
+    let created_at: i64 = row.get(2)?;
+    drop(rows);
+
+    if current_role == "owner" && role != ProfileRole::Owner {
+        let mut owner_rows = transaction
+            .query(
+                "SELECT COUNT(*) FROM local_profiles WHERE role = 'owner'",
+                (),
+            )
+            .await?;
+        let owner_count = owner_rows
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?
+            .unwrap_or_default();
+        drop(owner_rows);
+        if owner_count <= 1 {
+            return Err(ProfileError::LastOwner);
+        }
+    }
+
+    transaction
+        .execute(
+            "UPDATE local_profiles SET name = ?, role = ?, avatar = ?, updated_at = ? WHERE id = ?",
+            (
+                name.as_str(),
+                role.as_db(),
+                avatar,
+                now,
+                profile_id.as_str(),
+            ),
+        )
+        .await?;
+    transaction.commit().await?;
+
+    Ok(LocalProfile {
+        id: profile_id.clone(),
+        name,
+        avatar: avatar.map(ToOwned::to_owned),
+        role,
+        has_pin,
+        created_at,
+        updated_at: now,
+    })
+}
+
+pub async fn clear_pin(profile_id: &ProfileId) -> Result<(), ProfileError> {
+    let conn = crate::db::get_conn()
+        .await
+        .map_err(|error| ProfileError::Database(error.to_string()))?;
+    let changed = conn
+        .execute(
+            "UPDATE local_profiles SET pin_hash = NULL, updated_at = ? WHERE id = ?",
+            (chrono::Utc::now().timestamp(), profile_id.as_str()),
+        )
+        .await?;
+    if changed == 0 {
+        return Err(ProfileError::NotFound);
+    }
+    Ok(())
+}
+
 pub async fn authorize_owner_pin(
     pin: &str,
     limiter: &PinAttemptLimiter,

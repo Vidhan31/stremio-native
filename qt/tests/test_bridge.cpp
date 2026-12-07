@@ -727,6 +727,50 @@ private slots:
         emit bridge.profileSwitchedCleanup();
         QCOMPARE(addons.itemsModel()->count(), 0);
     }
+
+    void managesProfilesAndDataExportControllerState() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::ProfilePickerController picker(&bridge);
+        stremio::qt::AuthController auth(&bridge);
+
+        stremio::qt::ProfileEntry owner;
+        owner.id = QStringLiteral("00000000-0000-0000-0000-000000000001");
+        owner.name = QStringLiteral("Main");
+        owner.role = QStringLiteral("Owner");
+        owner.hasPin = false;
+
+        stremio::qt::ProfileEntry kids;
+        kids.id = QStringLiteral("00000000-0000-0000-0000-000000000002");
+        kids.name = QStringLiteral("Kids");
+        kids.role = QStringLiteral("Kids");
+        kids.hasPin = true;
+
+        emit bridge.localProfilesUpdated({owner, kids}, owner.id);
+        QCOMPARE(picker.profiles()->count(), 2);
+        QCOMPARE(picker.selectedProfileId(), owner.id);
+        QCOMPARE(picker.selectedProfileName(), QStringLiteral("Main"));
+
+        emit bridge.profilePickerStateUpdated(true, QString());
+        QVERIFY(picker.open());
+
+        emit bridge.profileManagerMessageReceived(QStringLiteral("Profile created"));
+        QCOMPARE(picker.managerMessage(), QStringLiteral("Profile created"));
+        QVERIFY(picker.managerIsSuccess());
+
+        emit bridge.profileManagerMessageReceived(QStringLiteral("PIN is incorrect"));
+        QCOMPARE(picker.managerMessage(), QStringLiteral("PIN is incorrect"));
+        QVERIFY(!picker.managerIsSuccess());
+
+        picker.clearManagerMessage();
+        QVERIFY(picker.managerMessage().isEmpty());
+
+        emit bridge.dataExportSynced(false, 3, QString());
+        QVERIFY(!auth.dataExportLoading());
+        QVERIFY(!auth.dataExportMessage().isEmpty());
+
+        auth.clearDataExportMessage();
+        QVERIFY(auth.dataExportMessage().isEmpty());
+    }
 };
 
 QTEST_MAIN(BridgeSmokeTest)

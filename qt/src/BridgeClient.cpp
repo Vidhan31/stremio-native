@@ -205,6 +205,10 @@ struct CallbackAccess {
                        [open, error](BridgeClient* client) { client->handleRustProfilePickerState(open, error); });
     }
 
+    static void onProfileManagerMessage(std::size_t receiver, const QString& message) {
+        postToReceiver(receiver, [message](BridgeClient* client) { client->handleRustProfileManagerMessage(message); });
+    }
+
     static void onAuthUpdated(std::size_t receiver, const AuthState& state) {
         postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustAuthUpdated(state); });
     }
@@ -223,6 +227,12 @@ struct CallbackAccess {
 
     static void onLoggedOut(std::size_t receiver) {
         postToReceiver(receiver, [](BridgeClient* client) { client->handleRustLoggedOut(); });
+    }
+
+    static void onDataExportSynced(std::size_t receiver, bool loading, int state, const QString& detail) {
+        postToReceiver(receiver, [loading, state, detail](BridgeClient* client) {
+            client->handleRustDataExportSynced(loading, state, detail);
+        });
     }
 
     static void onNavigationChanged(std::size_t receiver, const NavigationSnapshotState& state) {
@@ -603,6 +613,10 @@ void BridgeClient::dispatchFocusSync() {
     withActiveSession([](const auto& session) { session.dispatch_focus_sync(); });
 }
 
+void BridgeClient::syncNow() {
+    withActiveSession([](const auto& session) { session.sync_now(); });
+}
+
 void BridgeClient::setLogicalWidth(float width) {
     m_impl->pendingLogicalWidth = width;
     withSession([width](const auto& session) { session.set_logical_width(width); });
@@ -824,6 +838,10 @@ void BridgeClient::handleRustProfilePickerState(bool open, const QString& error)
     emit profilePickerStateUpdated(open, error);
 }
 
+void BridgeClient::handleRustProfileManagerMessage(const QString& message) {
+    emit profileManagerMessageReceived(message);
+}
+
 void BridgeClient::handleRustAuthUpdated(const AuthState& state) {
     m_impl->lastAuth = state;
     {
@@ -860,6 +878,10 @@ void BridgeClient::handleRustLoggedOut() {
         }
     }
     emit loggedOut();
+}
+
+void BridgeClient::handleRustDataExportSynced(bool loading, int state, const QString& detail) {
+    emit dataExportSynced(loading, state, detail);
 }
 
 void BridgeClient::handleRustNavigationChanged(const NavigationSnapshotState& state) {
@@ -1092,6 +1114,10 @@ void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error) {
     stremio::qt::CallbackAccess::onProfilePickerState(receiver, open, stremio::qt::toQString(error));
 }
 
+void on_profile_manager_message(std::size_t receiver, rust::Str message) {
+    stremio::qt::CallbackAccess::onProfileManagerMessage(receiver, stremio::qt::toQString(message));
+}
+
 void on_auth_updated(std::size_t receiver, const AuthStateData& state) {
     QImage avatarImg;
     if (state.has_avatar_rgba && state.avatar_width > 0 && state.avatar_height > 0) {
@@ -1130,6 +1156,11 @@ void on_guest_login(std::size_t receiver) {
 
 void on_logged_out(std::size_t receiver) {
     stremio::qt::CallbackAccess::onLoggedOut(receiver);
+}
+
+void on_data_export_synced(std::size_t receiver, bool loading, std::int32_t state, rust::Str detail) {
+    stremio::qt::CallbackAccess::onDataExportSynced(receiver, loading, static_cast<int>(state),
+                                                    stremio::qt::toQString(detail));
 }
 
 void on_navigation_changed(std::size_t receiver, const NavigationStateData& state) {

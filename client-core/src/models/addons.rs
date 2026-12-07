@@ -17,7 +17,7 @@ use stremio_core::{
     },
     types::{
         addon::Descriptor,
-        api::{APIRequest, APIResult, SuccessResponse, fetch_api},
+        api::{APIRequest, APIResult, AddonAction, SuccessResponse, fetch_api},
     },
 };
 use url::Url;
@@ -111,7 +111,9 @@ async fn persist_addon_reorder(task: AddonReorderPersistTask) {
     };
     let request = APIRequest::AddonCollectionSet {
         auth_key,
-        addons: profile.addons,
+        action: AddonAction::SetAddons {
+            addons: profile.addons,
+        },
     };
     match fetch_api::<DesktopEnv, _, _, SuccessResponse>(&request).await {
         Ok(APIResult::Ok(_)) => {

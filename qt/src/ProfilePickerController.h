@@ -22,7 +22,10 @@ class ProfilePickerController final : public QObject {
 
     Q_PROPERTY(bool open READ open NOTIFY stateChanged FINAL)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY stateChanged FINAL)
+    Q_PROPERTY(QString managerMessage READ managerMessage NOTIFY managerMessageChanged FINAL)
+    Q_PROPERTY(bool managerIsSuccess READ managerIsSuccess NOTIFY managerMessageChanged FINAL)
     Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY profilesChanged FINAL)
     Q_PROPERTY(stremio::qt::ProfileListModel* profiles READ profiles CONSTANT FINAL)
 
 public:
@@ -31,25 +34,41 @@ public:
 
     bool open() const;
     QString errorMessage() const;
+    QString managerMessage() const;
+    bool managerIsSuccess() const;
     QString selectedProfileId() const;
+    QString selectedProfileName() const;
     ProfileListModel* profiles() const;
 
+    Q_INVOKABLE void openPicker();
+    Q_INVOKABLE void closePicker();
     Q_INVOKABLE void selectProfile(const QString& profileId, const QString& pin);
+    Q_INVOKABLE void createProfile(const QString& name, const QString& role, const QString& profilePin,
+                                   const QString& ownerPin);
+    Q_INVOKABLE void updateProfile(const QString& profileId, const QString& name, const QString& role,
+                                   const QString& newPin, bool clearPin, const QString& ownerPin);
+    Q_INVOKABLE void deleteProfile(const QString& profileId, const QString& ownerPin);
     Q_INVOKABLE void clearError();
+    Q_INVOKABLE void clearManagerMessage();
 
 signals:
     void stateChanged();
     void profilesChanged();
+    void managerMessageChanged();
 
 private:
     void handleProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId);
     void handlePickerState(bool open, const QString& error);
+    void handleManagerMessage(const QString& message);
 
     QPointer<BridgeClient> m_bridge;
     ProfileListModel* m_profilesModel = nullptr;
     QString m_selectedProfileId;
+    QString m_selectedProfileName;
     bool m_open = false;
     QString m_errorMessage;
+    QString m_managerMessage;
+    bool m_managerIsSuccess = false;
 };
 
 } // namespace stremio::qt

@@ -687,6 +687,17 @@ pub(crate) fn dispatch_ui_event(
             UiEvent::ProfilePickerState { open, error } => {
                 ffi::on_profile_picker_state(receiver, *open, error);
             }
+            UiEvent::ProfileManagerError(message) => {
+                ffi::on_profile_manager_message(receiver, message);
+            }
+            UiEvent::DataExportSynced(view) => {
+                ffi::on_data_export_synced(
+                    receiver,
+                    view.loading,
+                    view.state.unwrap_or(0),
+                    view.detail.as_deref().unwrap_or(""),
+                );
+            }
             _ => {}
         }
     }

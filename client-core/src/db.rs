@@ -634,7 +634,11 @@ async fn checkpoint_wal(conn: &Connection) -> anyhow::Result<(i64, i64, i64)> {
         .next()
         .await?
         .ok_or_else(|| anyhow::anyhow!("WAL checkpoint returned no status row"))?;
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    Ok((
+        row.get::<Option<i64>>(0)?.unwrap_or(0),
+        row.get::<Option<i64>>(1)?.unwrap_or(0),
+        row.get::<Option<i64>>(2)?.unwrap_or(0),
+    ))
 }
 
 #[cfg(test)]

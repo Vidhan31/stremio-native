@@ -327,10 +327,19 @@ Rectangle {
                             }
 
                             Text {
-                                text: AuthController.authenticated ? qsTr("Signed in") : qsTr("Limited guest browsing")
+                                text: {
+                                    const accountText = AuthController.authenticated ? qsTr("Signed in") : qsTr(
+                                                                                           "Limited guest browsing");
+                                    if (ProfilePickerController.selectedProfileName.length > 0) {
+                                        return ProfilePickerController.selectedProfileName + " • " + accountText;
+                                    }
+                                    return accountText;
+                                }
                                 color: Theme.textMuted
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontCaption
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
                             }
                         }
 
@@ -338,6 +347,42 @@ Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 1
                             color: Theme.borderSubtle
+                        }
+
+                        AppButton {
+                            Layout.fillWidth: true
+                            variant: "ghost"
+                            iconName: "home-outline"
+                            text: qsTr("Switch / Manage Profiles")
+                            onClicked: {
+                                accountMenu.close();
+                                ProfilePickerController.openPicker();
+                            }
+                        }
+
+                        AppButton {
+                            Layout.fillWidth: true
+                            variant: "ghost"
+                            iconName: "sort-up-down"
+                            text: qsTr("Sync Now")
+                            onClicked: {
+                                accountMenu.close();
+                                BridgeClient.syncNow();
+                            }
+                        }
+
+                        AppButton {
+                            visible: AuthController.authenticated
+                            Layout.fillWidth: true
+                            variant: "ghost"
+                            iconName: "download"
+                            text: AuthController.dataExportLoading ? qsTr("Exporting Data…") : qsTr(
+                                                                         "Export Account Data")
+                            enabled: !AuthController.dataExportLoading
+                            onClicked: {
+                                accountMenu.close();
+                                AuthController.exportAccountData();
+                            }
                         }
 
                         AppButton {

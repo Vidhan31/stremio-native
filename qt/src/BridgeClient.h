@@ -66,6 +66,7 @@ public:
     Q_INVOKABLE void openExternalUrl(const QString& url);
     Q_INVOKABLE void playClipboardUrl();
     Q_INVOKABLE void dispatchFocusSync();
+    Q_INVOKABLE void syncNow();
     Q_INVOKABLE void setLogicalWidth(float width);
 
     // Internal C++ collaboration APIs for sibling controllers and providers.
@@ -97,6 +98,7 @@ signals:
     // Forwarded Rust events consumed by focused controllers/models.
     void localProfilesUpdated(const QVector<stremio::qt::ProfileEntry>& profiles, const QString& selectedId);
     void profilePickerStateUpdated(bool open, const QString& error);
+    void profileManagerMessageReceived(const QString& message);
     void profileSwitchedCleanup();
 
     void authUpdated(const stremio::qt::AuthState& state);
@@ -104,6 +106,7 @@ signals:
     void authErrorReceived(const QString& error);
     void guestLoginActivated();
     void loggedOut();
+    void dataExportSynced(bool loading, int state, const QString& detail);
 
     void navigationChanged(const stremio::qt::NavigationSnapshotState& state);
     void selectTabRequested(int tab);
@@ -159,11 +162,13 @@ private:
     void handleRustSelectTab(int tab);
     void handleRustLocalProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId);
     void handleRustProfilePickerState(bool open, const QString& error);
+    void handleRustProfileManagerMessage(const QString& message);
     void handleRustAuthUpdated(const AuthState& state);
     void handleRustAuthLoading(bool loading);
     void handleRustAuthError(const QString& error);
     void handleRustGuestLogin();
     void handleRustLoggedOut();
+    void handleRustDataExportSynced(bool loading, int state, const QString& detail);
     void handleRustNavigationChanged(const NavigationSnapshotState& state);
     void handleRustBoardSynced(const BoardSyncState& state);
     void handleRustDiscoverSynced(const DiscoverSyncState& state);

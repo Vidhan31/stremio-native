@@ -446,8 +446,7 @@ pub fn start_event_loop(
                         || ((fields.contains(&AppModelField::Ctx)
                             || fields.contains(&AppModelField::StreamingServer))
                             && active_tab == 4);
-                    let data_export_sync_needed =
-                        fields.contains(&AppModelField::DataExport) && active_tab == 4;
+                    let data_export_sync_needed = fields.contains(&AppModelField::DataExport);
                     let calendar_fingerprint_changed = if active_tab == 5
                         && (first_render
                             || fields.contains(&AppModelField::Calendar)
@@ -915,7 +914,18 @@ fn handle_core_event(
                     action: Action::Ctx(ActionCtx::Logout),
                 });
                 ui.emit(UiEvent::AuthLoading(false));
+            } else {
+                for action in [ActionCtx::SyncLibraryWithAPI, ActionCtx::PullNotifications] {
+                    runtime.dispatch(RuntimeAction {
+                        field: Some(crate::app_model::AppModelField::Ctx),
+                        action: Action::Ctx(action),
+                    });
+                }
             }
+        }
+        Event::UserAccountDeleted { .. } => {
+            ui.emit(UiEvent::Loading(false));
+            ui.emit(UiEvent::LoggedOut);
         }
         Event::Error { error, source } => match source.as_ref() {
             Event::UserAuthenticated { .. } => {
@@ -1003,10 +1013,10 @@ mod tests {
         use stremio_core::{
             models::{ctx::Ctx, streaming_server::StreamingServer},
             types::{
-                events::DismissedEventsBucket, library::LibraryBucket,
-                notifications::NotificationsBucket, profile::Profile,
+                content_settings::ContentSettingsBucket, events::DismissedEventsBucket,
+                library::LibraryBucket, notifications::NotificationsBucket, profile::Profile,
                 search_history::SearchHistoryBucket, server_urls::ServerUrlsBucket,
-                streams::StreamsBucket,
+                stream_presets::StreamPresetsBucket, streams::StreamsBucket,
             },
         };
         let profile = Profile::default();
@@ -1017,6 +1027,8 @@ mod tests {
                 profile,
                 LibraryBucket::new(uid.clone(), vec![]),
                 StreamsBucket::new(uid.clone()),
+                ContentSettingsBucket::new(uid.clone()),
+                StreamPresetsBucket::new(uid.clone()),
                 ServerUrlsBucket::new::<core_env::DesktopEnv>(uid.clone()),
                 NotificationsBucket::new::<core_env::DesktopEnv>(uid.clone(), vec![]),
                 SearchHistoryBucket::new(uid.clone()),
@@ -1141,5 +1153,27 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(recorded.len(), 1);
         assert!(matches!(recorded[0], UiEvent::AuthLoading(false)));
+    }
+
+    #[test]
+    fn emits_logged_out_on_account_deleted() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = AppUiState::new();
+        let runtime = test_runtime();
+
+        handle_core_event(
+            Event::UserAccountDeleted { uid: None },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 2);
+        assert!(matches!(recorded[0], UiEvent::Loading(false)));
+        assert!(matches!(recorded[1], UiEvent::LoggedOut));
     }
 }

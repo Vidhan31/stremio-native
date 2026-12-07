@@ -18,7 +18,7 @@ use playback_mpv::{
 use stremio_core::{
     models::{
         common::Loadable,
-        player::{Player, Selected, VideoParams},
+        player::{Player, Selected},
     },
     runtime::{
         Runtime, RuntimeAction,
@@ -27,6 +27,7 @@ use stremio_core::{
     types::{
         addon::ResourcePath,
         library::LibraryBucket,
+        player::VideoParams,
         resource::{Stream, StreamSource, Subtitles},
         streaming_server::StatisticsRequest,
         streams::{
@@ -3223,6 +3224,8 @@ fn dispatch_state_to_core(
                 hash: current.cached_video_hash.clone(),
                 size: state.file_size,
                 filename: state.filename.clone(),
+                fps_milli: None,
+                embedded_subtitle_signature: None,
             };
             current.last_video_params = Some(params.clone());
             video_params_action = Some(ActionPlayer::VideoParamsChanged {

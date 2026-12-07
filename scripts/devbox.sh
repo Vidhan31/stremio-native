@@ -29,7 +29,7 @@ case "$cmd" in
         if [[ ! -f "$PARENT_CARGO_CONFIG" ]]; then
             mkdir -p "$PARENT_DIR/.cargo"
             cat << 'EOF' > "$PARENT_CARGO_CONFIG"
-[patch."https://github.com/Vidhan31/stremio-core.git"]
+[patch."https://github.com/Stremio/stremio-core.git"]
 stremio-core = { path = "stremio-core" }
 EOF
         fi

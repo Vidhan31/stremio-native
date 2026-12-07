@@ -58,7 +58,7 @@ zip = { version = "9.7.3", default-features = false, features = ["deflate"] }
 slint = { version = "=1.19.0", default-features = false }
 # Keep the compiler aligned with the runtime and local renderer patch.
 slint-build = "=1.19.0"
-stremio-core = { git = "https://github.com/Vidhan31/stremio-core.git", rev = "7fb155ff838f1425d75b136c2373b6f70af3f108", features = ["derive", "analytics", "env-future-send"] }
+stremio-core = { git = "https://github.com/Stremio/stremio-core.git", rev = "feff147bc1be9585ecde5a902065704b8d7414d7", features = ["derive", "analytics", "env-future-send"] }
 stream-server = { path = "server", package = "server", default-features = false, features = ["libtorrent"] }
 sys-locale = "0.3.2"
 thiserror = "2.0.21"

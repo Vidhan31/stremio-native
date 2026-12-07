@@ -20,6 +20,7 @@ AuthController::AuthController(BridgeClient* bridge, QObject* parent)
         connect(m_bridge, &BridgeClient::authErrorReceived, this, &AuthController::handleAuthError);
         connect(m_bridge, &BridgeClient::guestLoginActivated, this, &AuthController::handleGuestLogin);
         connect(m_bridge, &BridgeClient::loggedOut, this, &AuthController::handleLoggedOut);
+        connect(m_bridge, &BridgeClient::dataExportSynced, this, &AuthController::handleDataExportSynced);
         connect(m_bridge, &BridgeClient::profileSwitchedCleanup, this, &AuthController::handleProfileSwitchedCleanup);
         m_bridge->replayAuthState();
     }
@@ -59,6 +60,14 @@ QString AuthController::avatarSource() const {
 
 QString AuthController::errorMessage() const {
     return m_errorMessage;
+}
+
+bool AuthController::dataExportLoading() const {
+    return m_dataExportLoading;
+}
+
+QString AuthController::dataExportMessage() const {
+    return m_dataExportMessage;
 }
 
 void AuthController::submitLogin(const QString& email, const QString& password) {
@@ -124,12 +133,23 @@ void AuthController::cancelAuth() {
     m_bridge->withActiveSession([](const auto& session) { session.auth_cancel(); });
 }
 
-void AuthController::requestPasswordReset(const QString& email) {
-    if (m_bridge.isNull()) {
-        return;
+bool AuthController::requestPasswordReset(const QString& email) {
+    const QString trimmed = email.trimmed();
+    const qsizetype atIdx = trimmed.indexOf(u'@');
+    if (atIdx <= 0 || atIdx >= trimmed.size() - 1 || trimmed.indexOf(u'@', atIdx + 1) >= 0 ||
+        trimmed.at(atIdx + 1) == u'.' || trimmed.endsWith(u'.')) {
+        return false;
     }
-    const QByteArray emailUtf8 = email.toUtf8();
-    m_bridge->withActiveSession(
+    for (const QChar ch : trimmed) {
+        if (ch.isSpace()) {
+            return false;
+        }
+    }
+    if (m_bridge.isNull()) {
+        return false;
+    }
+    const QByteArray emailUtf8 = trimmed.toUtf8();
+    return m_bridge->withActiveSession(
         [&emailUtf8](const auto& session) { session.auth_request_password_reset(toRustStr(emailUtf8)); });
 }
 
@@ -152,8 +172,31 @@ void AuthController::guestLogin() {
     }
 }
 
+void AuthController::exportAccountData() {
+    if (m_bridge.isNull()) {
+        return;
+    }
+    m_bridge->withActiveSession([](const auto& session) { session.export_account_data(); });
+}
+
+void AuthController::deleteAccount(const QString& password) {
+    if (m_bridge.isNull()) {
+        return;
+    }
+    const QByteArray passwordUtf8 = password.toUtf8();
+    m_bridge->withActiveSession(
+        [&passwordUtf8](const auto& session) { session.auth_delete_account(toRustStr(passwordUtf8)); });
+}
+
 void AuthController::clearError() {
     setErrorMessage(QString {});
+}
+
+void AuthController::clearDataExportMessage() {
+    if (!m_dataExportMessage.isEmpty()) {
+        m_dataExportMessage.clear();
+        emit dataExportChanged();
+    }
 }
 
 void AuthController::handleAuthUpdated(const AuthState& state) {
@@ -203,7 +246,10 @@ void AuthController::handleGuestLogin() {
     m_email.clear();
     m_avatarLetter.clear();
     m_avatarSource.clear();
+    m_dataExportLoading = false;
+    m_dataExportMessage.clear();
     setErrorMessage(QString {});
+    emit dataExportChanged();
     emit submissionCompleted();
     emit authLoadingChanged();
     emit authStateChanged();
@@ -217,9 +263,38 @@ void AuthController::handleLoggedOut() {
     m_email.clear();
     m_avatarLetter.clear();
     m_avatarSource.clear();
+    m_dataExportLoading = false;
+    m_dataExportMessage.clear();
+    emit dataExportChanged();
     emit submissionCompleted();
     emit authLoadingChanged();
     emit authStateChanged();
+}
+
+void AuthController::handleDataExportSynced(bool loading, int state, const QString& detail) {
+    QString message;
+    switch (state) {
+        case 1:
+            message = tr("Sign in to export your account data.");
+            break;
+        case 2:
+            message = tr("Preparing account data export…");
+            break;
+        case 3:
+            message = tr("Account data export opened in your browser.");
+            break;
+        case 4:
+            message = detail.isEmpty() ? tr("Account data export failed.") : detail;
+            break;
+        default:
+            break;
+    }
+    if (m_dataExportLoading == loading && m_dataExportMessage == message) {
+        return;
+    }
+    m_dataExportLoading = loading;
+    m_dataExportMessage = message;
+    emit dataExportChanged();
 }
 
 void AuthController::handleProfileSwitchedCleanup() {
@@ -229,7 +304,10 @@ void AuthController::handleProfileSwitchedCleanup() {
     m_email.clear();
     m_avatarLetter.clear();
     m_avatarSource.clear();
+    m_dataExportLoading = false;
+    m_dataExportMessage.clear();
     setErrorMessage(QString {});
+    emit dataExportChanged();
     emit submissionCompleted();
     emit authLoadingChanged();
     emit authStateChanged();

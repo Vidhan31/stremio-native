@@ -37,12 +37,14 @@ void on_select_tab(std::size_t receiver, std::int32_t tab);
 
 void on_local_profiles_updated(std::size_t receiver, rust::Slice<const ProfileItem> profiles, rust::Str selected_id);
 void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error);
+void on_profile_manager_message(std::size_t receiver, rust::Str message);
 
 void on_auth_updated(std::size_t receiver, const AuthStateData& state);
 void on_auth_loading(std::size_t receiver, bool loading);
 void on_auth_error(std::size_t receiver, rust::Str error);
 void on_guest_login(std::size_t receiver);
 void on_logged_out(std::size_t receiver);
+void on_data_export_synced(std::size_t receiver, bool loading, std::int32_t state, rust::Str detail);
 
 void on_navigation_changed(std::size_t receiver, const NavigationStateData& state);
 

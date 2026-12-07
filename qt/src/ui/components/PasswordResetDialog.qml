@@ -9,6 +9,7 @@ T.Popup {
     id: passwordResetDialogRoot
 
     property string initialEmail: ""
+    property string validationError: ""
 
     modal: true
     anchors.centerIn: T.Overlay.overlay
@@ -16,7 +17,17 @@ T.Popup {
     padding: Theme.spaceXl
     closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutside
 
+    function submitReset(): void {
+        if (!AuthController.requestPasswordReset(emailInput.text)) {
+            passwordResetDialogRoot.validationError = qsTr("Please enter a valid email address");
+            return;
+        }
+        passwordResetDialogRoot.validationError = "";
+        passwordResetDialogRoot.close();
+    }
+
     onOpened: {
+        passwordResetDialogRoot.validationError = "";
         emailInput.text = passwordResetDialogRoot.initialEmail;
         emailInput.forceInputFocus();
     }
@@ -48,16 +59,22 @@ T.Popup {
             wrapMode: Text.WordWrap
         }
 
+        AppBanner {
+            Layout.fillWidth: true
+            message: passwordResetDialogRoot.validationError
+            severity: "error"
+            onDismissed: passwordResetDialogRoot.validationError = ""
+        }
+
         AppTextField {
             id: emailInput
 
             Layout.fillWidth: true
             label: qsTr("Email address")
             placeholderText: qsTr("you@example.com")
-            onSubmitted: {
-                AuthController.requestPasswordReset(emailInput.text);
-                passwordResetDialogRoot.close();
-            }
+            hasError: passwordResetDialogRoot.validationError.length > 0
+            onTextEditedByUser: passwordResetDialogRoot.validationError = ""
+            onSubmitted: passwordResetDialogRoot.submitReset()
         }
 
         RowLayout {
@@ -75,10 +92,7 @@ T.Popup {
                 Layout.fillWidth: true
                 variant: "primary"
                 text: qsTr("Continue")
-                onClicked: {
-                    AuthController.requestPasswordReset(emailInput.text);
-                    passwordResetDialogRoot.close();
-                }
+                onClicked: passwordResetDialogRoot.submitReset()
             }
         }
     }
