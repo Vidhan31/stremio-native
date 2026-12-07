@@ -12,6 +12,8 @@ NavigationState::NavigationState(BridgeClient* bridge, QObject* parent)
     if (m_bridge != nullptr) {
         connect(m_bridge, &BridgeClient::navigationChanged, this, &NavigationState::handleNavigationChanged);
         connect(m_bridge, &BridgeClient::selectTabRequested, this, &NavigationState::handleSelectTabRequested);
+        connect(m_bridge, &BridgeClient::selectLibraryContinueWatchingRequested, this,
+                [this]() { selectTab(LibraryTab); });
         m_bridge->replayNavigationState();
     }
 }

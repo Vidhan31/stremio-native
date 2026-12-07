@@ -213,6 +213,29 @@ struct CallbackAccess {
         postToReceiver(receiver, [](BridgeClient* client) { client->handleRustDiscoverResetScroll(); });
     }
 
+    static void onLibrarySynced(std::size_t receiver, const LibrarySyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustLibrarySynced(state); });
+    }
+
+    static void onLibraryMeta(std::size_t receiver, bool hasNextPage, bool authenticated) {
+        postToReceiver(receiver, [hasNextPage, authenticated](BridgeClient* client) {
+            client->handleRustLibraryMeta(hasNextPage, authenticated);
+        });
+    }
+
+    static void onLibraryContinueWatchingMode(std::size_t receiver, bool enabled) {
+        postToReceiver(receiver,
+                       [enabled](BridgeClient* client) { client->handleRustLibraryContinueWatchingMode(enabled); });
+    }
+
+    static void onLibraryResetScroll(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustLibraryResetScroll(); });
+    }
+
+    static void onSelectLibraryContinueWatching(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustSelectLibraryContinueWatching(); });
+    }
+
     static void onDetailsLoading(std::size_t receiver, bool loading) {
         postToReceiver(receiver, [loading](BridgeClient* client) { client->handleRustDetailsLoading(loading); });
     }
@@ -313,6 +336,8 @@ struct BridgeClient::Impl {
     std::optional<NavigationSnapshotState> lastNav;
     std::optional<BoardSyncState> lastBoard;
     std::optional<DiscoverSyncState> lastDiscover;
+    std::optional<LibrarySyncState> lastLibrary;
+    std::optional<bool> lastLibraryContinueWatchingMode;
     std::optional<DetailsSyncState> lastDetails;
     std::optional<QVector<StreamEntry>> lastStreams;
     QStringList lastProviders;
@@ -596,6 +621,16 @@ void BridgeClient::replayDiscoverState() const {
     }
 }
 
+void BridgeClient::replayLibraryState() const {
+    if (m_impl->lastLibrary.has_value()) {
+        emit const_cast<BridgeClient*>(this)->librarySynced(*m_impl->lastLibrary);
+    }
+    if (m_impl->lastLibraryContinueWatchingMode.has_value()) {
+        emit const_cast<BridgeClient*>(this)->libraryContinueWatchingModeChanged(
+            *m_impl->lastLibraryContinueWatchingMode);
+    }
+}
+
 void BridgeClient::replayDetailsState() const {
     if (m_impl->lastDetails.has_value()) {
         emit const_cast<BridgeClient*>(this)->detailsSynced(*m_impl->lastDetails);
@@ -666,6 +701,8 @@ void BridgeClient::handleRustServerStatus(const QString& url, const QString& sta
 void BridgeClient::handleRustProfileSwitchedCleanup() {
     m_impl->lastBoard.reset();
     m_impl->lastDiscover.reset();
+    m_impl->lastLibrary.reset();
+    m_impl->lastLibraryContinueWatchingMode.reset();
     m_impl->lastDetails.reset();
     m_impl->lastStreams.reset();
     m_impl->lastProviders.clear();
@@ -750,6 +787,32 @@ void BridgeClient::handleRustDiscoverHasNextPage(bool hasNextPage) {
 
 void BridgeClient::handleRustDiscoverResetScroll() {
     emit discoverResetScroll();
+}
+
+void BridgeClient::handleRustLibrarySynced(const LibrarySyncState& state) {
+    m_impl->lastLibrary = state;
+    emit librarySynced(state);
+}
+
+void BridgeClient::handleRustLibraryMeta(bool hasNextPage, bool authenticated) {
+    if (m_impl->lastLibrary.has_value()) {
+        m_impl->lastLibrary->hasNextPage = hasNextPage;
+        m_impl->lastLibrary->authenticated = authenticated;
+    }
+    emit libraryMetaUpdated(hasNextPage, authenticated);
+}
+
+void BridgeClient::handleRustLibraryContinueWatchingMode(bool enabled) {
+    m_impl->lastLibraryContinueWatchingMode = enabled;
+    emit libraryContinueWatchingModeChanged(enabled);
+}
+
+void BridgeClient::handleRustLibraryResetScroll() {
+    emit libraryResetScroll();
+}
+
+void BridgeClient::handleRustSelectLibraryContinueWatching() {
+    emit selectLibraryContinueWatchingRequested();
 }
 
 void BridgeClient::handleRustDetailsLoading(bool loading) {
@@ -990,6 +1053,34 @@ void on_discover_has_next_page(std::size_t receiver, bool has_next_page) {
 
 void on_discover_reset_scroll(std::size_t receiver) {
     stremio::qt::CallbackAccess::onDiscoverResetScroll(receiver);
+}
+
+void on_library_synced(std::size_t receiver, const LibrarySyncData& data) {
+    stremio::qt::CallbackAccess::onLibrarySynced(receiver, stremio::qt::LibrarySyncState {
+                                                               .hasNextPage = data.has_next_page,
+                                                               .authenticated = data.authenticated,
+                                                               .hasActiveType = data.has_active_type,
+                                                               .activeType = stremio::qt::toQString(data.active_type),
+                                                               .activeSort = stremio::qt::toQString(data.active_sort),
+                                                               .columnCount = static_cast<int>(data.column_count),
+                                                               .items = stremio::qt::convertMediaCards(data.items),
+                                                           });
+}
+
+void on_library_meta(std::size_t receiver, bool has_next_page, bool authenticated) {
+    stremio::qt::CallbackAccess::onLibraryMeta(receiver, has_next_page, authenticated);
+}
+
+void on_library_continue_watching_mode(std::size_t receiver, bool enabled) {
+    stremio::qt::CallbackAccess::onLibraryContinueWatchingMode(receiver, enabled);
+}
+
+void on_library_reset_scroll(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onLibraryResetScroll(receiver);
+}
+
+void on_select_library_continue_watching(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onSelectLibraryContinueWatching(receiver);
 }
 
 void on_details_loading(std::size_t receiver, bool loading) {

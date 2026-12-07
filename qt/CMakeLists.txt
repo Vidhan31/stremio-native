@@ -251,6 +251,7 @@ set(STREMIO_QML_FILES
     src/ui/pages/BoardPage.qml
     src/ui/pages/DetailsPage.qml
     src/ui/pages/DiscoverPage.qml
+    src/ui/pages/LibraryPage.qml
     src/ui/pages/PlaceholderTabPage.qml
     src/ui/pages/PlayerPlaceholderPage.qml
     src/ui/pages/SearchPage.qml
@@ -305,6 +306,8 @@ qt_add_qml_module(stremio_qt_ui
         src/DiscoverFilterModel.h
         src/EpisodeListModel.cpp
         src/EpisodeListModel.h
+        src/LibraryController.cpp
+        src/LibraryController.h
         src/MediaCardListModel.cpp
         src/MediaCardListModel.h
         src/NavigationState.cpp

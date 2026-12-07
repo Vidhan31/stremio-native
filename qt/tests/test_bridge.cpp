@@ -3,6 +3,7 @@
 #include "BridgeClient.h"
 #include "DetailsController.h"
 #include "DiscoverController.h"
+#include "LibraryController.h"
 #include "NavigationState.h"
 #include "ProfilePickerController.h"
 #include "SearchController.h"
@@ -493,6 +494,65 @@ private slots:
         QVERIFY(!details.loading());
         QVERIFY(details.hasContent());
         QCOMPARE(details.title(), QStringLiteral("VisionQuest"));
+    }
+
+    void libraryControllerUpdatesStateAndContinueWatchingMode() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::LibraryController library(&bridge);
+
+        QCOMPARE(library.types(), QStringList({QStringLiteral("All"), QStringLiteral("Movies"),
+                                               QStringLiteral("Series"), QStringLiteral("Others")}));
+        QCOMPARE(library.sortOptions().size(), 6);
+        QCOMPARE(library.activeType(), QStringLiteral("All"));
+        QCOMPARE(library.activeSort(), QStringLiteral("Last Watched"));
+        QVERIFY(!library.continueWatchingMode());
+        QCOMPARE(library.itemsModel()->count(), 0);
+
+        stremio::qt::LibrarySyncState state;
+        state.hasNextPage = true;
+        state.authenticated = true;
+        state.hasActiveType = true;
+        state.activeType = QStringLiteral("Series");
+        state.activeSort = QStringLiteral("Most Watched");
+        state.columnCount = 6;
+        state.items = {stremio::qt::MediaCardEntry {
+            .mediaId = QStringLiteral("tt0903747"),
+            .mediaType = QStringLiteral("series"),
+            .videoId = QStringLiteral("tt0903747:1:1"),
+            .title = QStringLiteral("Breaking Bad"),
+            .posterUrl = QString(),
+            .description = QStringLiteral("series"),
+            .showCheckmark = false,
+            .showProgress = true,
+            .progressValue = 0.45F,
+            .newVideos = 3,
+            .canPlay = true,
+        }};
+        emit bridge.librarySynced(state);
+
+        QVERIFY(library.hasNextPage());
+        QVERIFY(library.authenticated());
+        QCOMPARE(library.activeType(), QStringLiteral("Series"));
+        QCOMPARE(library.activeSort(), QStringLiteral("Most Watched"));
+        QCOMPARE(library.columnCount(), 6);
+        QCOMPARE(library.itemsModel()->count(), 1);
+
+        emit bridge.libraryMetaUpdated(false, true);
+        QVERIFY(!library.hasNextPage());
+        QVERIFY(library.authenticated());
+
+        emit bridge.libraryContinueWatchingModeChanged(true);
+        QVERIFY(library.continueWatchingMode());
+
+        QSignalSpy resetSpy(&library, &stremio::qt::LibraryController::resetScrollRequested);
+        emit bridge.libraryResetScroll();
+        QCOMPARE(resetSpy.count(), 1);
+
+        emit bridge.profileSwitchedCleanup();
+        QCOMPARE(library.itemsModel()->count(), 0);
+        QVERIFY(!library.continueWatchingMode());
+        QCOMPARE(library.activeType(), QStringLiteral("All"));
+        QCOMPARE(library.activeSort(), QStringLiteral("Last Watched"));
     }
 };
 

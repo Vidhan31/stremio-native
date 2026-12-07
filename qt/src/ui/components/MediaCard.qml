@@ -25,10 +25,13 @@ T.Button {
     property bool square: false
     property bool selected: false
     property bool dismissible: false
+    property bool libraryActionsEnabled: false
 
     signal activated
     signal playRequested
     signal dismissRequested
+    signal toggleWatchedRequested
+    signal removeRequested
 
     readonly property int cardW: landscape ? Theme.cardLandscapeWidth : Theme.cardWidth
     readonly property int posterH: landscape ? Theme.cardLandscapeHeight : (square ? Theme.cardSquareHeight :
@@ -155,6 +158,35 @@ T.Button {
                 fillColor: Theme.scrim
                 tooltipText: qsTr("Remove from Continue Watching")
                 onClicked: mediaCardRoot.dismissRequested()
+            }
+
+            // Library card hover actions (mark watched/unwatched, remove from library)
+            Row {
+                visible: mediaCardRoot.libraryActionsEnabled && !mediaCardRoot.dismissible && (mediaCardRoot.hovered
+                                                                                               || mediaCardRoot.activeFocus)
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.margins: Theme.spaceSm
+                spacing: Theme.spaceXs
+
+                AppIconButton {
+                    iconName: mediaCardRoot.showCheckmark ? "eye-off" : "eye"
+                    iconSize: 13
+                    buttonSize: 26
+                    fillColor: Theme.scrim
+                    tooltipText: mediaCardRoot.showCheckmark ? qsTr("Mark as Unwatched") : qsTr("Mark as Watched")
+                    onClicked: mediaCardRoot.toggleWatchedRequested()
+                }
+
+                AppIconButton {
+                    iconName: "remove-from-library"
+                    iconSize: 13
+                    buttonSize: 26
+                    fillColor: Theme.scrim
+                    hoverColor: Theme.danger
+                    tooltipText: qsTr("Remove from Library")
+                    onClicked: mediaCardRoot.removeRequested()
+                }
             }
 
             // Quick play button on hover

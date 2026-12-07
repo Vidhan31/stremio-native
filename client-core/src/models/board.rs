@@ -84,6 +84,7 @@ impl BoardController {
     }
 
     pub fn see_all_continue_watching(&self) {
+        self.ui_state.mark_continue_watching_tab_entry();
         self.ui_state.set_continue_watching_mode(true);
         self.ui.emit(UiEvent::LibraryContinueWatchingMode(true));
         self.ui.emit(UiEvent::SelectLibraryContinueWatching);

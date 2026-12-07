@@ -80,6 +80,7 @@ public:
     std::optional<NavigationSnapshotState> lastNavigation() const;
     void replayBoardState() const;
     void replayDiscoverState() const;
+    void replayLibraryState() const;
     void replayDetailsState() const;
     void replaySearchState() const;
 
@@ -110,6 +111,12 @@ signals:
     void discoverSynced(const stremio::qt::DiscoverSyncState& state);
     void discoverHasNextPageChanged(bool hasNextPage);
     void discoverResetScroll();
+
+    void librarySynced(const stremio::qt::LibrarySyncState& state);
+    void libraryMetaUpdated(bool hasNextPage, bool authenticated);
+    void libraryContinueWatchingModeChanged(bool enabled);
+    void libraryResetScroll();
+    void selectLibraryContinueWatchingRequested();
 
     void detailsLoadingChanged(bool loading);
     void detailsSynced(const stremio::qt::DetailsSyncState& state);
@@ -148,6 +155,11 @@ private:
     void handleRustDiscoverSynced(const DiscoverSyncState& state);
     void handleRustDiscoverHasNextPage(bool hasNextPage);
     void handleRustDiscoverResetScroll();
+    void handleRustLibrarySynced(const LibrarySyncState& state);
+    void handleRustLibraryMeta(bool hasNextPage, bool authenticated);
+    void handleRustLibraryContinueWatchingMode(bool enabled);
+    void handleRustLibraryResetScroll();
+    void handleRustSelectLibraryContinueWatching();
     void handleRustDetailsLoading(bool loading);
     void handleRustDetailsSynced(const DetailsSyncState& state);
     void handleRustDetailsLibraryFlags(bool isInLibrary, bool isWatched, bool notificationsEnabled);

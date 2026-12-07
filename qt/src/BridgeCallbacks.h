@@ -12,6 +12,7 @@ struct BoardSyncData;
 struct DetailsSyncData;
 struct DiscoverSyncData;
 struct ImageResultData;
+struct LibrarySyncData;
 struct NavigationStateData;
 struct PlayerOpeningData;
 struct ProfileItem;
@@ -46,6 +47,12 @@ void on_board_synced(std::size_t receiver, const BoardSyncData& data);
 void on_discover_synced(std::size_t receiver, const DiscoverSyncData& data);
 void on_discover_has_next_page(std::size_t receiver, bool has_next_page);
 void on_discover_reset_scroll(std::size_t receiver);
+
+void on_library_synced(std::size_t receiver, const LibrarySyncData& data);
+void on_library_meta(std::size_t receiver, bool has_next_page, bool authenticated);
+void on_library_continue_watching_mode(std::size_t receiver, bool enabled);
+void on_library_reset_scroll(std::size_t receiver);
+void on_select_library_continue_watching(std::size_t receiver);
 
 void on_details_loading(std::size_t receiver, bool loading);
 void on_details_synced(std::size_t receiver, const DetailsSyncData& data);

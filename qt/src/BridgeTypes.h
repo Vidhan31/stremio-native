@@ -97,6 +97,16 @@ struct DiscoverSyncState {
     QVector<MediaCardEntry> items;
 };
 
+struct LibrarySyncState {
+    bool hasNextPage = false;
+    bool authenticated = false;
+    bool hasActiveType = false;
+    QString activeType;
+    QString activeSort;
+    int columnCount = 5;
+    QVector<MediaCardEntry> items;
+};
+
 struct EpisodeEntry {
     QString episodeId;
     QString title;

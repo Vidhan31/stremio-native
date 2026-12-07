@@ -4,8 +4,8 @@ use client_core::{
     navigation::{DetailsPresentation, NavigationController, NavigationSnapshot, Route},
     ui::{
         BoardSectionView, BoardSyncView, DetailsSyncView, DiscoverSyncView, EpisodeItemView,
-        MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView, SearchSuggestionView,
-        StreamLinkView, UiEvent,
+        LibrarySyncView, MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView,
+        SearchSuggestionView, StreamLinkView, UiEvent,
     },
     ui_state::AppUiState,
 };
@@ -124,6 +124,18 @@ pub(crate) fn to_discover_sync(view: &DiscoverSyncView) -> ffi::DiscoverSyncData
             .collect(),
         selected_addon_installed: view.selected_addon_installed,
         selected_addon_name: view.selected_addon_name.clone(),
+        column_count: view.column_count,
+        items: view.items.iter().map(to_media_card).collect(),
+    }
+}
+
+pub(crate) fn to_library_sync(view: &LibrarySyncView) -> ffi::LibrarySyncData {
+    ffi::LibrarySyncData {
+        has_next_page: view.has_next_page,
+        authenticated: view.authenticated,
+        has_active_type: view.active_type.is_some(),
+        active_type: view.active_type.clone().unwrap_or_default(),
+        active_sort: view.active_sort.clone(),
         column_count: view.column_count,
         items: view.items.iter().map(to_media_card).collect(),
     }
@@ -427,6 +439,21 @@ fn dispatch_catalog_and_search_event(receiver: usize, event: &UiEvent) -> bool {
             ffi::on_discover_has_next_page(receiver, *has_next_page);
         }
         UiEvent::DiscoverResetScroll => ffi::on_discover_reset_scroll(receiver),
+        UiEvent::LibrarySynced(view) => {
+            let data = to_library_sync(view);
+            ffi::on_library_synced(receiver, &data);
+        }
+        UiEvent::LibraryMeta {
+            has_next_page,
+            authenticated,
+        } => ffi::on_library_meta(receiver, *has_next_page, *authenticated),
+        UiEvent::LibraryContinueWatchingMode(enabled) => {
+            ffi::on_library_continue_watching_mode(receiver, *enabled);
+        }
+        UiEvent::LibraryResetScroll => ffi::on_library_reset_scroll(receiver),
+        UiEvent::SelectLibraryContinueWatching => {
+            ffi::on_select_library_continue_watching(receiver);
+        }
         UiEvent::SearchLocalSynced(suggestions) => {
             let converted: Vec<ffi::SearchSuggestionData> =
                 suggestions.iter().map(to_search_suggestion).collect();
@@ -524,15 +551,16 @@ mod tests {
         navigation::{DetailsPresentation, NavigationSnapshot, Route, Tab},
         ui::{
             BoardSectionView, BoardSyncView, DetailsSyncView, DiscoverFilterOptionView,
-            DiscoverSyncView, EpisodeItemView, MediaCardView, PlayerOpeningView, RgbaImage,
-            SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent, UiHandle,
+            DiscoverSyncView, EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView,
+            RgbaImage, SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent,
+            UiHandle,
         },
     };
 
     use super::{
         AuthPresence, ForwardHistory, to_auth_state, to_board_sync, to_details_sync,
-        to_discover_sync, to_navigation_state, to_player_opening, to_search_results,
-        to_search_suggestion, to_stream_link,
+        to_discover_sync, to_library_sync, to_navigation_state, to_player_opening,
+        to_search_results, to_search_suggestion, to_stream_link,
     };
     use crate::bridge_impl::{QtUiSink, bridge_info, ping};
 
@@ -795,5 +823,21 @@ mod tests {
             clear_menus: true,
         });
         assert_eq!(opening.stream_name, "1080p");
+
+        let library = to_library_sync(&LibrarySyncView {
+            has_next_page: true,
+            authenticated: true,
+            active_type: Some("Movies".to_owned()),
+            active_sort: "A–Z".to_owned(),
+            column_count: 6,
+            items: vec![sample_card()],
+        });
+        assert!(library.has_next_page);
+        assert!(library.authenticated);
+        assert!(library.has_active_type);
+        assert_eq!(library.active_type, "Movies");
+        assert_eq!(library.active_sort, "A–Z");
+        assert_eq!(library.column_count, 6);
+        assert_eq!(library.items.len(), 1);
     }
 }

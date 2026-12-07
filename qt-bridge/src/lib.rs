@@ -35,7 +35,7 @@ mod bridge_impl {
         media_session::MediaSession,
         models::{
             auth::AuthController, board::BoardController, details::DetailsController,
-            discover::DiscoverController, search::SearchController,
+            discover::DiscoverController, library::LibraryController, search::SearchController,
         },
         navigation::NavigationController,
         paths,
@@ -167,6 +167,18 @@ mod bridge_impl {
             extra_options: Vec<DiscoverExtraOption>,
             selected_addon_installed: bool,
             selected_addon_name: String,
+            column_count: usize,
+            items: Vec<MediaCardData>,
+        }
+
+        /// Full Library catalog + filters snapshot.
+        #[derive(Debug, Clone, PartialEq)]
+        struct LibrarySyncData {
+            has_next_page: bool,
+            authenticated: bool,
+            has_active_type: bool,
+            active_type: String,
+            active_sort: String,
             column_count: usize,
             items: Vec<MediaCardData>,
         }
@@ -317,6 +329,12 @@ mod bridge_impl {
             fn on_discover_has_next_page(receiver: usize, has_next_page: bool);
             fn on_discover_reset_scroll(receiver: usize);
 
+            fn on_library_synced(receiver: usize, data: &LibrarySyncData);
+            fn on_library_meta(receiver: usize, has_next_page: bool, authenticated: bool);
+            fn on_library_continue_watching_mode(receiver: usize, enabled: bool);
+            fn on_library_reset_scroll(receiver: usize);
+            fn on_select_library_continue_watching(receiver: usize);
+
             fn on_details_loading(receiver: usize, loading: bool);
             fn on_details_synced(receiver: usize, data: &DetailsSyncData);
             fn on_details_library_flags(
@@ -419,6 +437,18 @@ mod bridge_impl {
             fn discover_play_preview(&self) -> Result<()>;
             fn discover_toggle_library_preview(&self) -> Result<()>;
 
+            // Library
+            fn library_load_next_page(&self) -> Result<()>;
+            fn library_type_changed(&self, label: &str) -> Result<()>;
+            fn library_sort_changed(&self, label: &str) -> Result<()>;
+            fn library_search_changed(&self, query: &str) -> Result<()>;
+            fn library_select_item(&self, id: &str, media_type: &str, video_id: &str)
+            -> Result<()>;
+            fn library_remove_item(&self, id: &str) -> Result<()>;
+            fn library_set_watched(&self, id: &str, is_watched: bool) -> Result<()>;
+            fn library_dismiss_item(&self, id: &str) -> Result<()>;
+            fn library_play_item(&self, id: &str) -> Result<()>;
+
             // Details & Streams
             fn details_toggle_library(&self) -> Result<()>;
             fn details_toggle_watched(&self) -> Result<()>;
@@ -458,6 +488,7 @@ mod bridge_impl {
         pub(crate) auth: AuthController,
         pub(crate) board: BoardController,
         pub(crate) discover: DiscoverController,
+        pub(crate) library: LibraryController,
         pub(crate) details: DetailsController,
         pub(crate) search: SearchController,
         pub(crate) streams: StreamActionController,
@@ -473,6 +504,7 @@ mod bridge_impl {
                 auth: session.auth.clone(),
                 board: session.board.clone(),
                 discover: session.discover.clone(),
+                library: session.library.clone(),
                 details: session.details.clone(),
                 search: session.search.clone(),
                 streams: session.streams.clone(),
@@ -790,6 +822,50 @@ mod bridge_impl {
 
         fn discover_toggle_library_preview(&self) -> Result<(), String> {
             self.with_controllers(|c| c.discover.toggle_library_preview())
+        }
+
+        fn library_load_next_page(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.library.load_next_page())
+        }
+
+        fn library_type_changed(&self, label: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.library.type_changed(label))
+        }
+
+        fn library_sort_changed(&self, label: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.library.sort_changed(label))
+        }
+
+        fn library_search_changed(&self, query: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.library.search_changed(query))
+        }
+
+        fn library_select_item(
+            &self,
+            id: &str,
+            media_type: &str,
+            video_id: &str,
+        ) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.library
+                    .select_item(id.to_owned(), media_type.to_owned(), video_id.to_owned());
+            })
+        }
+
+        fn library_remove_item(&self, id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.library.remove_item(id.to_owned()))
+        }
+
+        fn library_set_watched(&self, id: &str, is_watched: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.library.set_watched(id.to_owned(), is_watched))
+        }
+
+        fn library_dismiss_item(&self, id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.library.dismiss_item(id.to_owned()))
+        }
+
+        fn library_play_item(&self, id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.library.play_item(id))
         }
 
         fn details_toggle_library(&self) -> Result<(), String> {
@@ -1112,6 +1188,7 @@ mod bridge_impl {
                 profile_selection_tx: None,
                 ui_state: Some(Arc::clone(&ui_state)),
                 controllers: Arc::new(Mutex::new(None)),
+                _logger_guards: None,
             };
 
             handle.set_logical_width(1320.0);
@@ -1123,6 +1200,7 @@ mod bridge_impl {
                 profile_selection_tx: None,
                 ui_state: None,
                 controllers: Arc::new(Mutex::new(None)),
+                _logger_guards: None,
             };
             forwarded.set_logical_width(1280.0);
         }
