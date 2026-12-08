@@ -361,29 +361,31 @@ impl DiscoverController {
         tokio::spawn(async move {
             let model = rt.model().expect("model read failed");
             if let Some(selected) = &model.meta_details.selected {
-                let id = selected.meta_path.id.clone();
-                let mut meta_preview = None;
-                for resource in &model.meta_details.meta_items {
-                    if let Some(Loadable::Ready(meta_item)) = &resource.content
-                        && meta_item.preview.id == id
-                    {
-                        meta_preview = Some(meta_item.preview.clone());
-                        break;
-                    }
-                }
+                let selected_id = selected.meta_path.id.clone();
+                let meta_preview = crate::models::details::find_ready_meta_item(
+                    &model.meta_details.meta_items,
+                    &selected_id,
+                )
+                .map(|meta_item| meta_item.preview.clone());
+                // Match full Details: membership and removal use the resolved
+                // preview's library ID, falling back to the selected ID when
+                // no preview metadata is ready yet.
+                let library_id = meta_preview
+                    .as_ref()
+                    .map_or_else(|| selected_id.clone(), |preview| preview.id.clone());
 
                 let is_in_library = model
                     .ctx
                     .library
                     .items
-                    .get(&id)
+                    .get(&library_id)
                     .is_some_and(|item| !item.removed);
                 drop(model);
 
                 if is_in_library {
                     rt.dispatch(RuntimeAction {
                         field: None,
-                        action: Action::Ctx(ActionCtx::RemoveFromLibrary(id)),
+                        action: Action::Ctx(ActionCtx::RemoveFromLibrary(library_id)),
                     });
                 } else if let Some(preview) = meta_preview {
                     rt.dispatch(RuntimeAction {

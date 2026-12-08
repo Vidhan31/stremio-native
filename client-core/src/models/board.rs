@@ -408,5 +408,9 @@ mod tests {
         };
 
         assert!(!first_sync_complete(&board, &ui_state));
+
+        ui_state.arm_profile_addons_pull();
+        assert!(ui_state.finish_profile_addons_sync());
+        assert!(first_sync_complete(&board, &ui_state));
     }
 }

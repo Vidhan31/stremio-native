@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use stremio_core::types::api::AuthRequest;
+use stremio_core::types::{api::AuthRequest, profile::UID};
 
 #[derive(Debug)]
 pub struct AppUiState {
@@ -21,15 +21,44 @@ pub struct AppUiState {
     pending_continue_watching_entry: AtomicBool,
     addon_details_open: AtomicBool,
     guest_mode: AtomicBool,
-    profile_addons_sync_pending: AtomicBool,
+    profile_addons_sync: Mutex<ProfileAddonsSyncState>,
     profile_generation: AtomicU64,
-    pending_auth: Mutex<Option<AuthRequest>>,
-    cancelled_auth: Mutex<Option<AuthRequest>>,
-    retired_auth: Mutex<VecDeque<AuthRequest>>,
-    post_user_pull_sync_generation: Mutex<Option<u64>>,
+    auth: Mutex<AuthState>,
+    post_user_pull_sync: Mutex<Option<PostUserPullSync>>,
     local_search: Mutex<LocalSearchQueryState>,
     addons_search_query: Mutex<String>,
     event_modal_addon_manifest_url: Mutex<String>,
+}
+
+#[derive(Debug, Default)]
+struct ProfileAddonsSyncState {
+    pending: bool,
+    /// True only once the pull belonging to this sync has been dispatched.
+    /// Completions arriving while unarmed belong to an earlier pull and
+    /// must not settle this sync.
+    armed: bool,
+}
+
+#[derive(Debug)]
+struct PendingAuth {
+    id: u64,
+    request: AuthRequest,
+}
+
+#[derive(Debug, Default)]
+struct AuthState {
+    pending: Option<PendingAuth>,
+    cancelled: Option<PendingAuth>,
+    /// Opaque attempt identifiers only; the credential-bearing request of a
+    /// retired attempt is released as soon as it is retired.
+    retired: VecDeque<u64>,
+    next_attempt_id: u64,
+}
+
+#[derive(Debug)]
+struct PostUserPullSync {
+    generation: u64,
+    uid: UID,
 }
 
 impl Default for AppUiState {
@@ -47,12 +76,10 @@ impl AppUiState {
             pending_continue_watching_entry: AtomicBool::new(false),
             addon_details_open: AtomicBool::new(false),
             guest_mode: AtomicBool::new(false),
-            profile_addons_sync_pending: AtomicBool::new(false),
+            profile_addons_sync: Mutex::new(ProfileAddonsSyncState::default()),
             profile_generation: AtomicU64::new(0),
-            pending_auth: Mutex::new(None),
-            cancelled_auth: Mutex::new(None),
-            retired_auth: Mutex::new(VecDeque::new()),
-            post_user_pull_sync_generation: Mutex::new(None),
+            auth: Mutex::new(AuthState::default()),
+            post_user_pull_sync: Mutex::new(None),
             local_search: Mutex::new(LocalSearchQueryState::default()),
             addons_search_query: Mutex::new(String::new()),
             event_modal_addon_manifest_url: Mutex::new(String::new()),
@@ -123,19 +150,61 @@ impl AppUiState {
     }
 
     pub fn begin_profile_addons_sync(&self) {
-        self.profile_addons_sync_pending
-            .store(true, Ordering::Release);
+        let mut state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending = true;
+        state.armed = false;
+    }
+
+    /// Marks the pull dispatched for the pending sync as the one whose
+    /// completion (or failure) may settle it.
+    pub fn arm_profile_addons_pull(&self) {
+        let mut state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.pending {
+            state.armed = true;
+        }
     }
 
     #[must_use]
     pub fn finish_profile_addons_sync(&self) -> bool {
-        self.profile_addons_sync_pending
-            .swap(false, Ordering::AcqRel)
+        let mut state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.pending && state.armed {
+            state.pending = false;
+            state.armed = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Settles the pending sync without a pull, for a switch whose account
+    /// pull failed before any add-on pull was dispatched.
+    #[must_use]
+    pub fn settle_profile_addons_sync(&self) -> bool {
+        let mut state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_pending = state.pending;
+        state.pending = false;
+        state.armed = false;
+        was_pending
     }
 
     #[must_use]
     pub fn profile_addons_sync_pending(&self) -> bool {
-        self.profile_addons_sync_pending.load(Ordering::Acquire)
+        self.profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
     }
 
     pub fn advance_profile_generation(&self) -> u64 {
@@ -148,42 +217,76 @@ impl AppUiState {
     }
 
     /// Defers library/notification sync until the pulled account is installed.
-    pub fn begin_post_user_pull_sync(&self, generation: u64) {
+    pub fn begin_post_user_pull_sync(&self, generation: u64, uid: UID) {
         *self
-            .post_user_pull_sync_generation
+            .post_user_pull_sync
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(generation);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(PostUserPullSync { generation, uid });
     }
 
-    /// Returns true exactly once for a pending sync belonging to the current generation.
-    pub fn take_post_user_pull_sync(&self) -> bool {
+    #[must_use]
+    pub fn post_user_pull_sync_pending(&self) -> bool {
+        self.post_user_pull_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Returns true exactly once for the pending profile switch's pull.
+    ///
+    /// A success for a different account does not consume the ticket. Refresh
+    /// pulls are additionally serialized away while a ticket is pending (see
+    /// `WindowController::sync_now`), which covers local profiles that share
+    /// an account and therefore cannot be told apart by UID alone.
+    pub fn take_post_user_pull_sync(&self, uid: &UID) -> bool {
+        let mut pending = self
+            .post_user_pull_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ticket) = pending.as_ref() else {
+            return false;
+        };
+        if ticket.generation != self.profile_generation() {
+            *pending = None;
+            return false;
+        }
+        if ticket.uid.is_some() && ticket.uid != *uid {
+            return false;
+        }
+        pending.take();
+        true
+    }
+
+    /// Failure counterpart of [`Self::take_post_user_pull_sync`].
+    ///
+    /// A failed pull reports the account still installed in core rather than
+    /// the pull's target, so it cannot be correlated by UID; serialization of
+    /// refresh pulls while a ticket is pending is what keeps unrelated
+    /// failures from consuming it.
+    pub fn take_post_user_pull_sync_on_failure(&self) -> bool {
         let pending = self
-            .post_user_pull_sync_generation
+            .post_user_pull_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        pending == Some(self.profile_generation())
+        pending.is_some_and(|ticket| ticket.generation == self.profile_generation())
     }
 
     /// Records the authentication request whose completion the UI is waiting for.
     /// A cancelled request must settle before another attempt can start because
     /// core completion events identify requests by value, not by attempt.
     pub fn begin_auth(&self, request: AuthRequest) -> bool {
-        let cancelled = self
-            .cancelled_auth
+        let mut state = self
+            .auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cancelled.is_some() {
+        if state.cancelled.is_some() || state.pending.is_some() {
             return false;
         }
-        let mut pending = self
-            .pending_auth
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pending.is_some() {
-            return false;
-        }
-        *pending = Some(request);
+        state.next_attempt_id += 1;
+        let id = state.next_attempt_id;
+        state.pending = Some(PendingAuth { id, request });
         true
     }
 
@@ -191,108 +294,128 @@ impl AppUiState {
     ///
     /// Returns the cancelled request so callers can release its barrier if core invalidates it.
     pub fn cancel_auth_attempt(&self) -> Option<AuthRequest> {
-        let mut cancelled = self
-            .cancelled_auth
+        let mut state = self
+            .auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut pending = self
-            .pending_auth
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(request) = pending.take() {
-            *cancelled = Some(request);
+        if state.pending.is_some() {
+            state.cancelled = state.pending.take();
         }
-        cancelled.clone()
+        state
+            .cancelled
+            .as_ref()
+            .map(|cancelled| cancelled.request.clone())
     }
 
     /// Classifies a completion, retaining cancelled attempts until cleanup finishes.
     ///
-    /// Core identifies completions only by request value, so a retired attempt
-    /// (barrier already released, e.g. by logout) whose request equals a newer
-    /// pending attempt must be consumed first; the newer attempt stays pending
-    /// for the next matching completion.
+    /// Core identifies completions only by request value. A live pending
+    /// attempt therefore receives the first matching completion and any
+    /// retired attempts queued before it are dropped; a retired attempt is
+    /// only consumed as `Cancelled` when no live attempt matches.
     #[must_use]
     pub fn take_auth_completion(&self, request: &AuthRequest) -> AuthCompletion {
-        {
-            let cancelled = self
-                .cancelled_auth
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cancelled.as_ref() == Some(request) {
-                return AuthCompletion::Cancelled;
-            }
-        }
-        {
-            let mut retired = self
-                .retired_auth
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(position) = retired.iter().position(|retired| retired == request) {
-                retired.remove(position);
-                return AuthCompletion::Cancelled;
-            }
-        }
-        let mut pending = self
-            .pending_auth
+        let mut state = self
+            .auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pending.as_ref() == Some(request) {
-            *pending = None;
-            AuthCompletion::Active
-        } else {
-            AuthCompletion::Stale
+        if state
+            .cancelled
+            .as_ref()
+            .is_some_and(|cancelled| &cancelled.request == request)
+        {
+            return AuthCompletion::Cancelled;
         }
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| &pending.request == request)
+        {
+            let attempt_id = state.pending.as_ref().expect("pending checked above").id;
+            state.pending = None;
+            while state
+                .retired
+                .front()
+                .is_some_and(|retired| *retired < attempt_id)
+            {
+                state.retired.pop_front();
+            }
+            return AuthCompletion::Active;
+        }
+        if state.retired.pop_front().is_some() {
+            return AuthCompletion::Cancelled;
+        }
+        AuthCompletion::Stale
     }
 
     /// Releases the cancelled barrier without consuming a completion.
     ///
-    /// The request is retired so a late completion arriving after an identical
-    /// retry has begun is rejected instead of being accepted as the retry's.
+    /// Records the attempt's opaque identifier in the retired queue before
+    /// releasing the cancelled slot, in the same locked state, so
+    /// `begin_auth` can never observe an intermediate state with neither
+    /// rejection recorded. The credential-bearing request itself is dropped
+    /// with the cancelled slot.
     pub fn finish_cancelled_auth(&self, request: &AuthRequest) {
-        let released = {
-            let mut cancelled = self
-                .cancelled_auth
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cancelled.as_ref() == Some(request) {
-                *cancelled = None;
-                true
-            } else {
-                false
-            }
-        };
-        if released {
-            self.retired_auth
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push_back(request.clone());
+        let mut state = self
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .cancelled
+            .as_ref()
+            .is_some_and(|cancelled| &cancelled.request == request)
+        {
+            let attempt_id = state
+                .cancelled
+                .as_ref()
+                .expect("cancelled checked above")
+                .id;
+            state.retired.push_back(attempt_id);
+            state.cancelled = None;
         }
+    }
+
+    /// Drops the oldest retired attempt when core confirms the logout that
+    /// invalidated it, so its (suppressed) completion can never be awaited.
+    pub fn invalidate_retired_auth(&self) {
+        self.auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired
+            .pop_front();
     }
 
     /// Releases the cancelled barrier after its completion was already consumed.
     pub fn settle_cancelled_auth(&self, request: &AuthRequest) {
-        let mut cancelled = self
-            .cancelled_auth
+        let mut state = self
+            .auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cancelled.as_ref() == Some(request) {
-            *cancelled = None;
+        if state
+            .cancelled
+            .as_ref()
+            .is_some_and(|cancelled| &cancelled.request == request)
+        {
+            state.cancelled = None;
         }
     }
 
     #[must_use]
     pub fn pending_auth_request(&self) -> Option<AuthRequest> {
-        self.pending_auth
+        self.auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .pending
+            .as_ref()
+            .map(|pending| pending.request.clone())
     }
 
     #[must_use]
     pub fn has_cancelled_auth(&self) -> bool {
-        self.cancelled_auth
+        self.auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancelled
             .is_some()
     }
 
@@ -393,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn released_cancelled_attempt_is_rejected_before_identical_retry() {
+    fn live_attempt_receives_first_completion_after_retirement() {
         let ui_state = AppUiState::new();
         let request = login_request();
 
@@ -401,31 +524,96 @@ mod tests {
         let cancelled = ui_state.cancel_auth_attempt();
         assert_eq!(cancelled.as_ref(), Some(&request));
         // Logout releases the barrier before the cancelled attempt settles;
-        // its late completion must not be mistaken for the retry's.
+        // the live identical retry receives the first completion core emits
+        // for that request value instead of waiting for a second one.
         ui_state.finish_cancelled_auth(&request);
         assert!(ui_state.begin_auth(request.clone()));
-        assert_eq!(
-            ui_state.take_auth_completion(&request),
-            AuthCompletion::Cancelled
-        );
-        assert_eq!(ui_state.pending_auth_request(), Some(request.clone()));
         assert_eq!(
             ui_state.take_auth_completion(&request),
             AuthCompletion::Active
         );
         assert_eq!(ui_state.pending_auth_request(), None);
+        assert_eq!(
+            ui_state.take_auth_completion(&request),
+            AuthCompletion::Stale
+        );
     }
 
     #[test]
-    fn post_user_pull_sync_only_fires_for_current_generation() {
+    fn retired_attempt_without_live_attempt_is_consumed_once() {
+        let ui_state = AppUiState::new();
+        let request = login_request();
+
+        assert!(ui_state.begin_auth(request.clone()));
+        let _ = ui_state.cancel_auth_attempt();
+        ui_state.finish_cancelled_auth(&request);
+
+        assert_eq!(
+            ui_state.take_auth_completion(&request),
+            AuthCompletion::Cancelled
+        );
+        assert_eq!(
+            ui_state.take_auth_completion(&request),
+            AuthCompletion::Stale
+        );
+    }
+
+    #[test]
+    fn logout_invalidation_releases_retired_attempt() {
+        let ui_state = AppUiState::new();
+        let request = login_request();
+
+        assert!(ui_state.begin_auth(request.clone()));
+        let _ = ui_state.cancel_auth_attempt();
+        ui_state.finish_cancelled_auth(&request);
+        ui_state.invalidate_retired_auth();
+
+        // Core confirmed the logout, so the suppressed completion must not
+        // be classified (or awaited) as a retired completion any more.
+        assert_eq!(
+            ui_state.take_auth_completion(&request),
+            AuthCompletion::Stale
+        );
+    }
+
+    #[test]
+    fn post_user_pull_sync_only_fires_for_current_generation_and_account() {
+        use stremio_core::types::profile::UserId;
+
         let ui_state = AppUiState::new();
         let generation = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(generation);
-        assert!(ui_state.take_post_user_pull_sync());
-        assert!(!ui_state.take_post_user_pull_sync());
+        let target_uid = Some(UserId("target-user".to_owned()));
+        let other_uid = Some(UserId("other-user".to_owned()));
+        ui_state.begin_post_user_pull_sync(generation, target_uid.clone());
+        // An unrelated pull for another account cannot consume the ticket.
+        assert!(!ui_state.take_post_user_pull_sync(&other_uid));
+        assert!(ui_state.post_user_pull_sync_pending());
+        assert!(ui_state.take_post_user_pull_sync(&target_uid));
+        assert!(!ui_state.take_post_user_pull_sync(&target_uid));
 
-        ui_state.begin_post_user_pull_sync(generation);
+        ui_state.begin_post_user_pull_sync(generation, target_uid.clone());
         ui_state.advance_profile_generation();
-        assert!(!ui_state.take_post_user_pull_sync());
+        assert!(!ui_state.take_post_user_pull_sync(&target_uid));
+
+        // Failure consumption is exactly-once for the current generation.
+        let generation = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(generation, target_uid);
+        assert!(ui_state.take_post_user_pull_sync_on_failure());
+        assert!(!ui_state.take_post_user_pull_sync_on_failure());
+    }
+
+    #[test]
+    fn unarmed_addons_pull_cannot_settle_profile_addons_sync() {
+        let ui_state = AppUiState::new();
+
+        ui_state.begin_profile_addons_sync();
+        assert!(ui_state.profile_addons_sync_pending());
+        assert!(!ui_state.finish_profile_addons_sync());
+        assert!(ui_state.profile_addons_sync_pending());
+
+        ui_state.arm_profile_addons_pull();
+        assert!(ui_state.finish_profile_addons_sync());
+        assert!(!ui_state.profile_addons_sync_pending());
+        assert!(!ui_state.finish_profile_addons_sync());
     }
 }

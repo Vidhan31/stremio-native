@@ -972,22 +972,17 @@ fn handle_cancelled_auth_completion(
             });
         }
         ui_state.settle_cancelled_auth(auth_request);
-    } else if let Some(pending) = ui_state.pending_auth_request() {
-        // A retired attempt (same request value) settled first. Core left its
-        // loading state for the pending attempt, so re-dispatch it to produce
-        // that attempt's own completion.
-        runtime.dispatch(RuntimeAction {
-            field: None,
-            action: Action::Ctx(ActionCtx::Authenticate(pending)),
-        });
-    } else if logout_on_settle {
-        runtime.dispatch(RuntimeAction {
-            field: None,
-            action: Action::Ctx(ActionCtx::Logout),
-        });
     }
+    // A retired attempt never triggers another Authenticate dispatch: its
+    // logout was already dispatched when it was retired, and a live pending
+    // attempt receives the first matching completion through
+    // `take_auth_completion` instead.
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the core event dispatcher handles every authentication, pull, and error transition in one ordered match"
+)]
 fn handle_core_event(
     event: &Event,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
@@ -1007,8 +1002,8 @@ fn handle_core_event(
     }
 
     match &event {
-        Event::UserPulledFromAPI { .. } => {
-            if ui_state.take_post_user_pull_sync() {
+        Event::UserPulledFromAPI { uid } => {
+            if ui_state.take_post_user_pull_sync(uid) {
                 tracing::debug!("profile account installed; starting deferred library sync");
                 for action in [ActionCtx::SyncLibraryWithAPI, ActionCtx::PullNotifications] {
                     runtime.dispatch(RuntimeAction {
@@ -1016,7 +1011,17 @@ fn handle_core_event(
                         action: Action::Ctx(action),
                     });
                 }
+                // Only now is the target account installed, so the add-on
+                // pull reads that account's key instead of the outgoing one.
+                ui_state.arm_profile_addons_pull();
+                runtime.dispatch(RuntimeAction {
+                    field: Some(crate::app_model::AppModelField::Ctx),
+                    action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+                });
             }
+        }
+        Event::UserLoggedOut { .. } => {
+            ui_state.invalidate_retired_auth();
         }
         Event::UserAuthenticated { auth_request } => {
             match ui_state.take_auth_completion(auth_request) {
@@ -1066,7 +1071,13 @@ fn handle_core_event(
             }
             Event::UserPulledFromAPI { .. } => {
                 // The pulled account was not installed, so no deferred sync may follow.
-                let _ = ui_state.take_post_user_pull_sync();
+                // Settle the add-on loading state here: no add-on pull will be
+                // dispatched for an account that was never installed.
+                if ui_state.take_post_user_pull_sync_on_failure()
+                    && ui_state.settle_profile_addons_sync()
+                {
+                    models::board::sync_from_runtime(runtime, ui, ui_state);
+                }
                 if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) {
                     tracing::debug!("ignored user pull while logged out");
                     return;
@@ -1244,6 +1255,18 @@ mod tests {
         ui_state.begin_profile_addons_sync();
 
         crate::models::board::sync_from_runtime(&runtime, &ui, &ui_state);
+        // A stale pull completing before this sync's own pull was dispatched
+        // must not settle the new sync.
+        handle_core_event(
+            &Event::AddonsPulledFromAPI {
+                transport_urls: vec![],
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+        assert!(ui_state.profile_addons_sync_pending());
+        ui_state.arm_profile_addons_pull();
         handle_core_event(
             &Event::AddonsPulledFromAPI {
                 transport_urls: vec![],
@@ -1277,6 +1300,7 @@ mod tests {
         let ui_state = AppUiState::new();
         let runtime = test_runtime_with_selected_board();
         ui_state.begin_profile_addons_sync();
+        ui_state.arm_profile_addons_pull();
 
         handle_core_event(
             &Event::Error {
@@ -1386,6 +1410,97 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(recorded.is_empty());
         assert!(ui_state.begin_auth(auth_request));
+    }
+
+    #[test]
+    fn retired_auth_completion_never_redispatches_pending_auth() {
+        use stremio_core::models::ctx::CtxStatus;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = AppUiState::new();
+        let retired_request = AuthRequest::Login {
+            email: "old@example.com".to_owned(),
+            password: String::new(),
+            facebook: false,
+        };
+        let live_request = AuthRequest::Login {
+            email: "viewer@example.com".to_owned(),
+            password: String::new(),
+            facebook: false,
+        };
+        assert!(ui_state.begin_auth(retired_request.clone()));
+        let _ = ui_state.cancel_auth_attempt();
+        ui_state.finish_cancelled_auth(&retired_request);
+        assert!(ui_state.begin_auth(live_request.clone()));
+        let runtime = test_runtime();
+
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::Env(EnvError::Fetch("timed out".to_owned())),
+                source: Box::new(Event::UserAuthenticated {
+                    auth_request: retired_request,
+                }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        // The retired completion is ignored without dispatching Authenticate
+        // for the live attempt: core must not enter its loading state. Yield
+        // so a wrongful dispatch would have time to be processed.
+        for _ in 0..1_000 {
+            let model = runtime.model().expect("model read");
+            if model.ctx.status != CtxStatus::Ready {
+                break;
+            }
+            drop(model);
+            std::thread::yield_now();
+        }
+        let model = runtime.model().expect("model read");
+        assert_eq!(model.ctx.status, CtxStatus::Ready);
+        drop(model);
+        assert_eq!(ui_state.pending_auth_request(), Some(live_request));
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(recorded.is_empty());
+    }
+
+    #[test]
+    fn failed_switch_user_pull_settles_profile_addons_loading() {
+        let _board_guard = BOARD_SYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::models::board::clear_sync_state();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = AppUiState::new();
+        let runtime = test_runtime_with_selected_board();
+        let generation = ui_state.advance_profile_generation();
+        ui_state.begin_profile_addons_sync();
+        ui_state.begin_post_user_pull_sync(generation, None);
+
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::Env(EnvError::Fetch("offline".to_owned())),
+                source: Box::new(Event::UserPulledFromAPI { uid: None }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        assert!(!ui_state.profile_addons_sync_pending());
+        assert!(!ui_state.post_user_pull_sync_pending());
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(recorded.iter().any(|event| matches!(
+            event,
+            UiEvent::BoardSynced(view) if view.first_sync_complete
+        )));
     }
 
     #[test]

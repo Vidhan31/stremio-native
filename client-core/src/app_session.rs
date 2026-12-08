@@ -234,7 +234,7 @@ impl ProfileController {
             let result = async {
                 let previous_id = profiles::active_profile_id().await?;
                 if previous_id == target_id {
-                    return Ok::<_, anyhow::Error>((previous_id, None, false));
+                    return Ok::<_, anyhow::Error>((previous_id, None, None, false));
                 }
                 let all_profiles = profiles::list_profiles().await?;
                 let target = all_profiles
@@ -258,18 +258,19 @@ impl ProfileController {
                     tracing::warn!(%error, "could not pause every previous-profile download");
                 }
                 let token = target_core_profile.auth_key().cloned();
-                Ok((previous_id, token, true))
+                let switch_uid = target_core_profile.uid();
+                Ok((previous_id, token, switch_uid, true))
             }
             .await;
 
             match result {
-                Ok((_previous_id, _token, false)) => {
+                Ok((_previous_id, _token, _target_uid, false)) => {
                     ui.emit(UiEvent::ProfilePickerState {
                         open: false,
                         error: String::new(),
                     });
                 }
-                Ok((_previous_id, token, true)) => {
+                Ok((_previous_id, token, switch_uid, true)) => {
                     playback_selections.clear();
                     metadata_enrichment::clear();
                     community_addons.reset_for_profile_switch();
@@ -316,9 +317,12 @@ impl ProfileController {
                     let has_token = token.is_some();
                     if has_token {
                         // The previous account is still installed until the pull
-                        // finishes; defer library/notification sync until then
-                        // (see the UserPulledFromAPI handling in the event loop).
-                        ui_state.begin_post_user_pull_sync(ui_state.profile_generation());
+                        // finishes; defer library/notification sync and the
+                        // add-on pull until then (see the UserPulledFromAPI
+                        // handling in the event loop), so neither reads the
+                        // outgoing account's key under the new local scope.
+                        ui_state
+                            .begin_post_user_pull_sync(ui_state.profile_generation(), switch_uid);
                     }
                     runtime.dispatch(RuntimeAction {
                         field: None,
@@ -335,10 +339,17 @@ impl ProfileController {
                         // attempt so any late completion is still rejected).
                         ui_state.finish_cancelled_auth(request);
                     }
-                    runtime.dispatch(RuntimeAction {
-                        field: Some(AppModelField::Ctx),
-                        action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
-                    });
+                    drop(cancelled_auth);
+                    if !has_token {
+                        // Logout was dispatched first, so core installs the
+                        // default profile before processing this pull; its
+                        // completion settles the add-on loading state.
+                        ui_state.arm_profile_addons_pull();
+                        runtime.dispatch(RuntimeAction {
+                            field: Some(AppModelField::Ctx),
+                            action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+                        });
+                    }
                     trigger_initial_load(&runtime);
                     ui_state.set_addon_details_open(false);
                     refresh_profile_projection(&ui, None).await;
@@ -1593,6 +1604,7 @@ const FOCUS_SYNC_DEBOUNCE: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct WindowController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: Arc<AppUiState>,
     last_sync: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
@@ -1623,6 +1635,13 @@ impl WindowController {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *last = Some(std::time::Instant::now());
+        }
+        // Serialize refresh pulls behind a pending profile-switch pull: core
+        // reports only an account UID on completion, which cannot separate a
+        // refresh (tokenless) pull from the switch pull when local profiles
+        // share an account.
+        if self.ui_state.post_user_pull_sync_pending() {
+            return;
         }
         let has_auth = self
             .runtime
@@ -2068,6 +2087,7 @@ impl AppSession {
         };
         let window_controller = WindowController {
             runtime: Arc::clone(&runtime),
+            ui_state: Arc::clone(&ui_state),
             last_sync: Arc::new(Mutex::new(None)),
         };
 
@@ -2094,6 +2114,18 @@ impl AppSession {
             let plugin_dir = paths::get().plugins().to_path_buf();
             crate::plugins::PluginManager::new(ui.clone(), plugin_dir)
         };
+
+        // Track the initial add-on refresh explicitly so the board stays in
+        // its loading state (instead of flashing an empty state) until it
+        // settles. The stored account is already installed at startup, and
+        // for a guest core answers the pull synchronously with its official
+        // add-ons, so every path settles through the pull's completion.
+        ui_state.begin_profile_addons_sync();
+        ui_state.arm_profile_addons_pull();
+        runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::Ctx),
+            action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+        });
 
         if let Ok(initial_tab) = Tab::try_from(navigation.active_tab_index()) {
             sync_tab_from_model(initial_tab, &runtime, &navigation, &ui, &ui_state);

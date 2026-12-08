@@ -101,7 +101,7 @@ fn get_search_query() -> &'static Mutex<String> {
     EPISODE_SEARCH_QUERY.get_or_init(|| Mutex::new(String::new()))
 }
 
-fn find_ready_meta_item<'a>(
+pub(crate) fn find_ready_meta_item<'a>(
     meta_items: &'a [ResourceLoadable<MetaItem>],
     selected_id: &str,
 ) -> Option<&'a MetaItem> {
@@ -147,6 +147,22 @@ pub(crate) fn resolved_library_membership(
 ) -> LibraryMembership {
     let library_id = resolved_library_item_id(&model.meta_details.meta_items, selected_id);
     LibraryMembership::from_resolved_item(model.ctx.library.items.get(&library_id))
+}
+
+/// Watched state of the saved record under the resolved preview ID, matching
+/// the UI projection; `false` when there is no selection or no saved record.
+pub(crate) fn resolved_is_watched(model: &AppModel) -> bool {
+    let Some(selected) = model.meta_details.selected.as_ref() else {
+        return false;
+    };
+    let library_id =
+        resolved_library_item_id(&model.meta_details.meta_items, &selected.meta_path.id);
+    model
+        .ctx
+        .library
+        .items
+        .get(&library_id)
+        .is_some_and(LibraryItem::watched)
 }
 
 pub(crate) fn selected_details_are_ready(model: &AppModel, id: &str) -> bool {
@@ -241,12 +257,14 @@ impl DetailsController {
 
     /// Toggles the watched flag for the active title.
     pub fn toggle_watched(&self) {
+        // Read the same saved record the UI projection uses: the one stored
+        // under the resolved preview ID, which may differ from the selected
+        // ID (`meta_details.library_item` is derived from the selected ID).
+        // Titles without a saved record stay unwatched, as before.
         let is_watched = self
             .runtime
             .model()
-            .ok()
-            .and_then(|model| model.meta_details.library_item.clone())
-            .is_some_and(|item| item.watched());
+            .is_ok_and(|model| resolved_is_watched(&model));
         self.runtime.dispatch(RuntimeAction {
             field: None,
             action: Action::MetaDetails(ActionMetaDetails::MarkAsWatched(!is_watched)),
@@ -1639,5 +1657,134 @@ mod tests {
         assert!(view.is_in_library);
         assert!(view.is_watched);
         assert!(!view.notifications_enabled);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers the resolved preview record and the no-record fallback"
+    )]
+    fn resolved_is_watched_reads_saved_record_under_preview_id() {
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            types::{
+                addon::ResourceRequest,
+                content_settings::ContentSettingsBucket,
+                events::DismissedEventsBucket,
+                library::{LibraryBucket, LibraryItemState},
+                notifications::NotificationsBucket,
+                profile::Profile,
+                resource::{MetaItemBehaviorHints, PosterShape},
+                search_history::SearchHistoryBucket,
+                server_urls::ServerUrlsBucket,
+                stream_presets::StreamPresetsBucket,
+                streams::StreamsBucket,
+            },
+        };
+        let profile = Profile::default();
+        let uid = profile.uid();
+        let watched_item = |id: &str, times_watched: u32| LibraryItem {
+            id: id.to_owned(),
+            name: String::new(),
+            r#type: "series".to_owned(),
+            poster: None,
+            poster_shape: PosterShape::default(),
+            removed: false,
+            temp: false,
+            ctime: None,
+            mtime: chrono::Utc::now(),
+            state: LibraryItemState {
+                times_watched,
+                ..Default::default()
+            },
+            behavior_hints: MetaItemBehaviorHints::default(),
+        };
+        let (streaming_server, _) = stremio_core::models::streaming_server::StreamingServer::new::<
+            core_env::DesktopEnv,
+        >(&profile);
+        let mut model = AppModel {
+            ctx: stremio_core::models::ctx::Ctx::new(
+                profile,
+                LibraryBucket::new(uid.clone(), vec![watched_item("tt123456", 1)]),
+                StreamsBucket::new(uid.clone()),
+                ContentSettingsBucket::new(uid.clone()),
+                StreamPresetsBucket::new(uid.clone()),
+                ServerUrlsBucket::new::<core_env::DesktopEnv>(uid.clone()),
+                NotificationsBucket::new::<core_env::DesktopEnv>(uid.clone(), vec![]),
+                SearchHistoryBucket::new(uid.clone()),
+                DismissedEventsBucket::new(uid),
+            ),
+            auth_link: stremio_core::models::link::Link::default(),
+            data_export: stremio_core::models::data_export::DataExport::default(),
+            continue_watching_preview:
+                stremio_core::models::continue_watching_preview::ContinueWatchingPreview::default(),
+            board: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+            discover: stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            library: stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            continue_watching:
+                stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            search: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+            local_search: stremio_core::models::local_search::LocalSearch::default(),
+            calendar: stremio_core::models::calendar::Calendar::default(),
+            meta_details: MetaDetails {
+                selected: Some(DetailsSelected {
+                    meta_path: ResourcePath {
+                        resource: "meta".to_owned(),
+                        r#type: "series".to_owned(),
+                        id: "tmdb:999".to_owned(),
+                        extra: vec![],
+                    },
+                    stream_path: None,
+                    guess_stream: true,
+                }),
+                ..Default::default()
+            },
+            player: stremio_core::models::player::Player::default(),
+            remote_addons: stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            installed_addons:
+                stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
+            addon_details: stremio_core::models::addon_details::AddonDetails::default(),
+            streaming_server,
+        };
+        model.meta_details.meta_items.push(ResourceLoadable {
+            request: ResourceRequest {
+                base: url::Url::parse("https://addon.example/manifest.json").expect("valid url"),
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Ready(MetaItem {
+                preview: stremio_core::types::resource::MetaItemPreview {
+                    id: "tt123456".to_owned(),
+                    r#type: "series".to_owned(),
+                    name: "VisionQuest".to_owned(),
+                    poster: None,
+                    background: None,
+                    logo: None,
+                    description: None,
+                    release_info: None,
+                    runtime: None,
+                    released: None,
+                    poster_shape: PosterShape::default(),
+                    links: vec![],
+                    trailer_streams: vec![],
+                    behavior_hints: MetaItemBehaviorHints::default(),
+                },
+                videos: vec![],
+            })),
+        });
+
+        // The selected-ID record core derives `library_item` from is absent;
+        // the saved record lives under the preview ID and is watched.
+        assert!(model.meta_details.library_item.is_none());
+        assert!(resolved_is_watched(&model));
+
+        // Without the preview resolving to it, the same title has no saved
+        // record under the selected ID and reads as unwatched.
+        model.meta_details.meta_items.clear();
+        assert!(!resolved_is_watched(&model));
     }
 }
