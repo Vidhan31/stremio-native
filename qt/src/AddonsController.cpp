@@ -212,8 +212,7 @@ void AddonsController::setSource(const QString& source) {
     }
     m_activeSource = source;
     emit filtersChanged();
-    if (m_activeSource == QStringLiteral("Community") &&
-        (!m_communityFetchedOnce || m_communityFetchedFilters != communityFilterValues())) {
+    if (m_activeSource == QStringLiteral("Community")) {
         triggerCommunityFetch();
     }
     rebuildVisibleItems();
@@ -597,7 +596,7 @@ void AddonsController::triggerCommunityFetch() {
     }
     const QStringList filters = communityFilterValues();
     if ((m_communityRequestPending && m_communityRequestedFilters == filters) ||
-        (m_communityFetchedOnce && m_communityFetchedFilters == filters)) {
+        (!m_communityRequestPending && m_communityFetchedOnce && m_communityFetchedFilters == filters)) {
         return;
     }
     m_communityRequestedPage = 1;

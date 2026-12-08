@@ -6,7 +6,7 @@
 
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use stremio_core::types::api::AuthRequest;
@@ -18,6 +18,7 @@ pub struct AppUiState {
     pending_continue_watching_entry: AtomicBool,
     addon_details_open: AtomicBool,
     guest_mode: AtomicBool,
+    profile_generation: AtomicU64,
     pending_auth: Mutex<Option<AuthRequest>>,
     cancelled_auth: Mutex<Option<AuthRequest>>,
     local_search: Mutex<LocalSearchQueryState>,
@@ -40,6 +41,7 @@ impl AppUiState {
             pending_continue_watching_entry: AtomicBool::new(false),
             addon_details_open: AtomicBool::new(false),
             guest_mode: AtomicBool::new(false),
+            profile_generation: AtomicU64::new(0),
             pending_auth: Mutex::new(None),
             cancelled_auth: Mutex::new(None),
             local_search: Mutex::new(LocalSearchQueryState::default()),
@@ -111,6 +113,15 @@ impl AppUiState {
         self.guest_mode.load(Ordering::Acquire)
     }
 
+    pub fn advance_profile_generation(&self) -> u64 {
+        self.profile_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[must_use]
+    pub fn profile_generation(&self) -> u64 {
+        self.profile_generation.load(Ordering::Acquire)
+    }
+
     /// Records the authentication request whose completion the UI is waiting for.
     /// A cancelled request must settle before another attempt can start because
     /// core completion events identify requests by value, not by attempt.
@@ -134,7 +145,9 @@ impl AppUiState {
     }
 
     /// Marks the active attempt cancelled and blocks retries until its result settles.
-    pub fn cancel_auth_attempt(&self) {
+    ///
+    /// Returns the cancelled request so callers can release its barrier if core invalidates it.
+    pub fn cancel_auth_attempt(&self) -> Option<AuthRequest> {
         let mut cancelled = self
             .cancelled_auth
             .lock()
@@ -146,6 +159,7 @@ impl AppUiState {
         if let Some(request) = pending.take() {
             *cancelled = Some(request);
         }
+        cancelled.clone()
     }
 
     /// Classifies a completion, retaining cancelled attempts until cleanup finishes.
@@ -269,7 +283,7 @@ mod tests {
 
         assert!(ui_state.begin_auth(request.clone()));
         assert!(!ui_state.begin_auth(request.clone()));
-        ui_state.cancel_auth_attempt();
+        let _ = ui_state.cancel_auth_attempt();
         assert!(!ui_state.begin_auth(request.clone()));
         assert_eq!(
             ui_state.take_auth_completion(&request),

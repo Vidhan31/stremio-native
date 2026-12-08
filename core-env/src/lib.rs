@@ -492,6 +492,7 @@ async fn set_profile_storage_json(
         // Serialize vault and database work for the profile credential without holding the
         // database operation lock while the credential store is awaited.
         let _profile_guard = profile_storage_lock().lock().await;
+        drop(get_db_conn().await?);
         if let Some(value) = value_json.as_mut() {
             prepare_profile_for_storage(profile_id, value).await?;
         } else {
@@ -1317,6 +1318,8 @@ mod tests {
         time::Duration,
     };
 
+    static DATABASE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn sequential_executor_awaits_each_effect_in_submission_order() {
         let (sender, receiver) = mpsc::sync_channel::<SequentialFuture>(2);
@@ -1999,6 +2002,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_db_connection_guards_serialize_cleanly() {
+        let _test_guard = DATABASE_TEST_LOCK.lock().await;
         let db = turso::Builder::new_local(":memory:")
             .build()
             .await
@@ -2030,5 +2034,38 @@ mod tests {
         }
 
         super::shutdown_database().await;
+    }
+
+    #[tokio::test]
+    async fn profile_storage_does_not_change_vault_after_database_shutdown() {
+        use credential_store::{CredentialError, CredentialStore, MemoryCredentialStore};
+
+        let _test_guard = DATABASE_TEST_LOCK.lock().await;
+        let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::default());
+        super::install_credential_store(Arc::clone(&store));
+        super::shutdown_database().await;
+
+        let profile_id = "database-shutdown-profile";
+        let result = super::set_profile_storage_json(
+            profile_id,
+            stremio_core::constants::PROFILE_STORAGE_KEY,
+            Some(serde_json::json!({"auth": {"key": "profile-auth-secret"}})),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(super::EnvError::Other(message))
+                    if message.contains("application database must be installed")
+            ),
+            "storage writes must fail because the database is unavailable"
+        );
+        let reference = super::vault_reference(profile_id).expect("credential reference");
+        assert_eq!(
+            store.get(&reference).await,
+            Err(CredentialError::Missing),
+            "database failure must not leave a changed vault credential"
+        );
     }
 }

@@ -667,6 +667,8 @@ mod bridge_impl {
 
             /// Shuts down `AppSession` and checkpoints the Turso database cleanly.
             fn shutdown_session(handle: Box<SessionHandle>) -> Result<()>;
+            /// Flushes and releases process-wide logger guards after Qt shutdown.
+            fn finalize_logger_guards();
         }
     }
 
@@ -1433,21 +1435,32 @@ mod bridge_impl {
         }
     }
 
-    static LOGGER_GUARDS: OnceLock<Mutex<Option<client_core::logger::LoggerGuards>>> =
-        OnceLock::new();
+    enum LoggerState {
+        Uninitialized,
+        Active {
+            _guards: client_core::logger::LoggerGuards,
+        },
+        Finalized,
+    }
+
+    static LOGGER_GUARDS: OnceLock<Mutex<LoggerState>> = OnceLock::new();
 
     fn retain_logger_guards(paths: &client_core::paths::AppPaths) {
-        let guards = LOGGER_GUARDS.get_or_init(|| Mutex::new(None));
+        let guards = LOGGER_GUARDS.get_or_init(|| Mutex::new(LoggerState::Uninitialized));
         let mut guards = guards
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guards.is_some() {
+        if !matches!(*guards, LoggerState::Uninitialized) {
             return;
         }
 
         let profile = client_core::performance::ProfileConfig::from_args(std::env::args());
         match client_core::logger::init_logger(&profile, paths) {
-            Ok(logger_guards) => *guards = Some(logger_guards),
+            Ok(logger_guards) => {
+                *guards = LoggerState::Active {
+                    _guards: logger_guards,
+                };
+            }
             Err(error) => {
                 #[expect(
                     clippy::print_stderr,
@@ -1458,6 +1471,15 @@ mod bridge_impl {
                 }
             }
         }
+    }
+
+    pub(super) fn finalize_logger_guards() {
+        let guards = LOGGER_GUARDS.get_or_init(|| Mutex::new(LoggerState::Uninitialized));
+        let mut guards = guards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = std::mem::replace(&mut *guards, LoggerState::Finalized);
+        drop(previous);
     }
 
     pub(super) fn start_session(receiver: usize) -> Result<Box<SessionHandle>, String> {

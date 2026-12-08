@@ -201,6 +201,7 @@ int main(int argc, char* argv[]) {
     if (bridge != nullptr) {
         bridge->shutdownSession();
     }
+    stremio::bridge::finalize_logger_guards();
 
     return exitCode;
 }

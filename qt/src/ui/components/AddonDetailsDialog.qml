@@ -9,6 +9,7 @@ T.Popup {
     id: addonDetailsDialogRoot
 
     modal: true
+    focus: true
     anchors.centerIn: T.Overlay.overlay
     width: Math.min(540, parent ? parent.width - Theme.spaceXl * 2 : 540)
     height: Math.min(contentItem.implicitHeight + padding * 2, parent ? parent.height - Theme.spaceXl * 2 : contentItem.implicitHeight
@@ -282,10 +283,15 @@ T.Popup {
             AppButton {
                 variant: AddonsController.detailsIsInstalled ? "danger" : "primary"
                 enabled: !AddonsController.detailsIsInstalled || !AddonsController.detailsProtectedAddon
-                text: AddonsController.detailsIsInstalled ? qsTr("Uninstall") : qsTr("Install")
+                text: AddonsController.detailsIsInstalled ? qsTr("Uninstall") : (
+                                                                AddonsController.detailsConfigurationRequired ? qsTr(
+                                                                                                                    "Configure") :
+                                                                                                                qsTr("Install"))
                 onClicked: {
                     if (AddonsController.detailsIsInstalled) {
                         AddonsController.uninstallAddon(AddonsController.detailsTransportUrl);
+                    } else if (AddonsController.detailsConfigurationRequired) {
+                        AddonsController.configureAddon(AddonsController.detailsConfigurationUrl);
                     } else {
                         AddonsController.installAddon(AddonsController.detailsTransportUrl);
                     }

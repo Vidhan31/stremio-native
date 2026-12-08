@@ -276,7 +276,7 @@ pub fn start_event_loop(
         let mut last_discord_enabled: Option<bool> = None;
         let mut last_profile_catalogs_fingerprint = None;
         let mut last_profile_addons_fingerprint = None;
-        let mut last_auth_projection: Option<(String, Option<String>)> = None;
+        let mut last_auth_projection: Option<(u64, String, Option<String>)> = None;
         let mut last_calendar_fingerprint = None;
         let mut last_details_projection_fingerprint = None;
         let last_stream_fingerprint = Arc::new(Mutex::new(None));
@@ -367,6 +367,7 @@ pub fn start_event_loop(
                         (email, avatar)
                     });
                     let auth_update = auth_update_for_projection(
+                        ui_state.profile_generation(),
                         auth_projection,
                         &ui_state,
                         &mut last_auth_projection,
@@ -432,8 +433,14 @@ pub fn start_event_loop(
                     let details_route_id = details_route
                         .as_ref()
                         .map(|(media_id, _presentation)| media_id.clone());
+                    let details_library_id = details_route_id.as_deref().map(|id| {
+                        models::details::resolved_library_item_id(
+                            &model.meta_details.meta_items,
+                            id,
+                        )
+                    });
                     let (details_is_in_library, details_is_watched, details_notifications_enabled) =
-                        details_route_id
+                        details_library_id
                             .as_deref()
                             .and_then(|id| model.ctx.library.items.get(id))
                             .map_or((false, false, true), |item| {
@@ -920,9 +927,10 @@ fn format_ctx_error(error: &CtxError) -> String {
 }
 
 fn auth_update_for_projection(
+    profile_generation: u64,
     projection: Option<(String, Option<String>)>,
     ui_state: &AppUiState,
-    last_auth_projection: &mut Option<(String, Option<String>)>,
+    last_auth_projection: &mut Option<(u64, String, Option<String>)>,
 ) -> Option<(String, Option<String>)> {
     if projection
         .as_ref()
@@ -933,10 +941,15 @@ fn auth_update_for_projection(
     }
 
     projection.and_then(|projection| {
-        if last_auth_projection.as_ref() == Some(&projection) {
+        let identity = (
+            profile_generation,
+            projection.0.clone(),
+            projection.1.clone(),
+        );
+        if last_auth_projection.as_ref() == Some(&identity) {
             None
         } else {
-            *last_auth_projection = Some(projection.clone());
+            *last_auth_projection = Some(identity);
             Some(projection)
         }
     })
@@ -1196,7 +1209,7 @@ mod tests {
             facebook: false,
         };
         assert!(ui_state.begin_auth(auth_request.clone()));
-        ui_state.cancel_auth_attempt();
+        let _ = ui_state.cancel_auth_attempt();
         let runtime = test_runtime();
 
         handle_core_event(
@@ -1222,9 +1235,10 @@ mod tests {
     fn guest_mode_is_not_overwritten_by_auth_projection() {
         let ui_state = AppUiState::new();
         ui_state.set_guest_mode(true);
-        let mut last_auth_projection = Some((String::new(), None));
+        let mut last_auth_projection = Some((0, String::new(), None));
 
         let auth_update = super::auth_update_for_projection(
+            ui_state.profile_generation(),
             Some(("viewer@example.com".to_owned(), None)),
             &ui_state,
             &mut last_auth_projection,
@@ -1232,15 +1246,53 @@ mod tests {
 
         assert_eq!(auth_update, None);
         assert!(ui_state.guest_mode());
-        assert_eq!(last_auth_projection, Some((String::new(), None)));
+        assert_eq!(last_auth_projection, Some((0, String::new(), None)));
 
         let authenticated_state = AppUiState::new();
         let mut last_auth_projection = None;
         let projection = ("viewer@example.com".to_owned(), None);
         assert_eq!(
             super::auth_update_for_projection(
+                authenticated_state.profile_generation(),
                 Some(projection.clone()),
                 &authenticated_state,
+                &mut last_auth_projection,
+            ),
+            Some(projection)
+        );
+    }
+
+    #[test]
+    fn identical_auth_projection_is_emitted_after_profile_switch() {
+        let ui_state = AppUiState::new();
+        let projection = ("viewer@example.com".to_owned(), None);
+        let mut last_auth_projection = None;
+
+        assert_eq!(
+            super::auth_update_for_projection(
+                ui_state.profile_generation(),
+                Some(projection.clone()),
+                &ui_state,
+                &mut last_auth_projection,
+            ),
+            Some(projection.clone())
+        );
+        assert_eq!(
+            super::auth_update_for_projection(
+                ui_state.profile_generation(),
+                Some(projection.clone()),
+                &ui_state,
+                &mut last_auth_projection,
+            ),
+            None
+        );
+
+        ui_state.advance_profile_generation();
+        assert_eq!(
+            super::auth_update_for_projection(
+                ui_state.profile_generation(),
+                Some(projection.clone()),
+                &ui_state,
                 &mut last_auth_projection,
             ),
             Some(projection)

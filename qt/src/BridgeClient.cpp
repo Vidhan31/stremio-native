@@ -567,6 +567,7 @@ void BridgeClient::startSession() {
         }
     }
 
+    m_impl->lastNav.reset();
     m_loading = true;
     m_loadingUiThreadVerified = false;
     m_sessionReady = false;

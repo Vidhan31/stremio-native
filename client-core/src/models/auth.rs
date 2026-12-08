@@ -248,7 +248,7 @@ impl AuthController {
         let login_url = format!("{STREMIO_URL}/login-fb/{state}");
 
         self.ui_state.set_guest_mode(false);
-        self.ui_state.cancel_auth_attempt();
+        let _ = self.ui_state.cancel_auth_attempt();
         self.ui.emit(UiEvent::AuthLoading(true));
 
         if let Err(error) = open::that(&login_url) {
@@ -318,7 +318,7 @@ impl AuthController {
         let login_url = format!("{STREMIO_URL}/login-apple/{state}");
 
         self.ui_state.set_guest_mode(false);
-        self.ui_state.cancel_auth_attempt();
+        let _ = self.ui_state.cancel_auth_attempt();
         self.ui.emit(UiEvent::AuthLoading(true));
 
         if let Err(error) = open::that(&login_url) {
@@ -385,7 +385,7 @@ impl AuthController {
 
     pub fn cancel_auth(&self) {
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
-        self.ui_state.cancel_auth_attempt();
+        let _ = self.ui_state.cancel_auth_attempt();
         self.ui.emit(UiEvent::AuthLoading(false));
         self.ui.emit(UiEvent::Loading(false));
     }
@@ -414,21 +414,25 @@ impl AuthController {
     pub fn logout(&self) {
         let rt = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
+        let ui_state = Arc::clone(&self.ui_state);
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
-        self.ui_state.cancel_auth_attempt();
+        let cancelled_auth = self.ui_state.cancel_auth_attempt();
         self.ui_state.set_guest_mode(false);
         tokio::spawn(async move {
             rt.dispatch(RuntimeAction {
                 field: None,
                 action: Action::Ctx(ActionCtx::Logout),
             });
+            if let Some(request) = cancelled_auth.as_ref() {
+                ui_state.finish_cancelled_auth(request);
+            }
             ui.emit(UiEvent::LoggedOut);
         });
     }
 
     pub fn guest_login(&self) {
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
-        self.ui_state.cancel_auth_attempt();
+        let _ = self.ui_state.cancel_auth_attempt();
         self.ui_state.set_guest_mode(true);
         self.ui.emit(UiEvent::GuestLogin);
     }
@@ -490,7 +494,16 @@ mod tests {
         fn quit(&self) {}
     }
 
-    fn make_controller() -> (AuthController, Arc<Mutex<Vec<UiEvent>>>, Arc<AppUiState>) {
+    struct AuthControllerFixture {
+        controller: AuthController,
+        events: Arc<Mutex<Vec<UiEvent>>>,
+        ui_state: Arc<AppUiState>,
+        _receiver: futures::channel::mpsc::Receiver<
+            stremio_core::runtime::RuntimeEvent<DesktopEnv, AppModel>,
+        >,
+    }
+
+    fn make_controller() -> AuthControllerFixture {
         let profile = Profile::default();
         let uid = profile.uid();
         let (streaming_server, _) = StreamingServer::new::<DesktopEnv>(&profile);
@@ -529,12 +542,17 @@ mod tests {
             addon_details: stremio_core::models::addon_details::AddonDetails::default(),
             streaming_server,
         };
-        let (runtime, _rx) = Runtime::<DesktopEnv, _>::new(model, vec![], 16);
+        let (runtime, receiver) = Runtime::<DesktopEnv, _>::new(model, vec![], 16);
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
         let ui_state = Arc::new(AppUiState::new());
         let controller = AuthController::new(Arc::new(runtime), ui, Arc::clone(&ui_state));
-        (controller, events, ui_state)
+        AuthControllerFixture {
+            controller,
+            events,
+            ui_state,
+            _receiver: receiver,
+        }
     }
 
     #[test]
@@ -548,7 +566,9 @@ mod tests {
 
     #[test]
     fn rejects_invalid_login_and_register_inputs_via_auth_error() {
-        let (controller, events, _) = make_controller();
+        let AuthControllerFixture {
+            controller, events, ..
+        } = make_controller();
         controller.submit_login("invalid-email", "secret");
         controller.submit_login("viewer@example.com", "");
         controller.submit_register("viewer@example.com", "secret", false, true, false);
@@ -567,7 +587,12 @@ mod tests {
 
     #[test]
     fn cancel_and_guest_update_guest_state() {
-        let (controller, events, ui_state) = make_controller();
+        let AuthControllerFixture {
+            controller,
+            events,
+            ui_state,
+            ..
+        } = make_controller();
         controller.cancel_auth();
 
         controller.guest_login();
@@ -585,7 +610,11 @@ mod tests {
     async fn pending_auth_is_bound_to_the_submitted_credentials() {
         use stremio_core::types::api::AuthRequest;
 
-        let (controller, _events, ui_state) = make_controller();
+        let AuthControllerFixture {
+            controller,
+            ui_state,
+            ..
+        } = make_controller();
         controller.submit_login("viewer@example.com", "secret");
 
         let matching = AuthRequest::Login {
@@ -607,7 +636,11 @@ mod tests {
     async fn cancel_auth_invalidates_pending_completion() {
         use stremio_core::types::api::AuthRequest;
 
-        let (controller, _events, ui_state) = make_controller();
+        let AuthControllerFixture {
+            controller,
+            ui_state,
+            ..
+        } = make_controller();
         controller.submit_login("viewer@example.com", "secret");
         controller.cancel_auth();
 
@@ -622,9 +655,49 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn logout_releases_cancelled_auth_for_a_later_sign_in() {
+        use stremio_core::types::api::AuthRequest;
+
+        let AuthControllerFixture {
+            controller,
+            events,
+            ui_state,
+            _receiver,
+        } = make_controller();
+        controller.submit_login("viewer@example.com", "secret");
+        controller.logout();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::LoggedOut))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("logout action should finish");
+
+        let matching = AuthRequest::Login {
+            email: "viewer@example.com".to_owned(),
+            password: "secret".to_owned(),
+            facebook: false,
+        };
+        assert!(!ui_state.has_cancelled_auth());
+        assert!(ui_state.begin_auth(matching));
+    }
+
     #[test]
     fn delete_account_rejects_empty_password() {
-        let (controller, events, _) = make_controller();
+        let AuthControllerFixture {
+            controller, events, ..
+        } = make_controller();
         controller.delete_account("");
 
         let recorded = events

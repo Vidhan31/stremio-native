@@ -188,11 +188,9 @@ void LibraryController::handleLibrarySynced(const LibrarySyncState& state) {
 }
 
 void LibraryController::handleLibraryMetaUpdated(bool hasNextPage, bool authenticated) {
-    if (m_hasNextPage == hasNextPage && m_authenticated == authenticated) {
-        return;
-    }
     m_hasNextPage = hasNextPage;
     m_authenticated = authenticated;
+    // A filtered page can advance without changing the visible card projection.
     emit libraryChanged();
 }
 

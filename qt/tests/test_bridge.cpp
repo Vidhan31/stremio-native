@@ -631,6 +631,10 @@ private slots:
         QCOMPARE(library.columnCount(), 6);
         QCOMPARE(library.itemsModel()->count(), 1);
 
+        QSignalSpy libraryChangedSpy(&library, &stremio::qt::LibraryController::libraryChanged);
+        emit bridge.libraryMetaUpdated(true, true);
+        QCOMPARE(libraryChangedSpy.count(), 1);
+
         emit bridge.libraryMetaUpdated(false, true);
         QVERIFY(!library.hasNextPage());
         QVERIFY(library.authenticated());

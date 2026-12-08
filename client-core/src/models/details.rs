@@ -103,6 +103,14 @@ fn find_ready_meta_item<'a>(
         })
 }
 
+pub(crate) fn resolved_library_item_id(
+    meta_items: &[ResourceLoadable<MetaItem>],
+    selected_id: &str,
+) -> String {
+    find_ready_meta_item(meta_items, selected_id)
+        .map_or_else(|| selected_id.to_owned(), |item| item.preview.id.clone())
+}
+
 pub(crate) fn selected_details_are_ready(model: &AppModel, id: &str) -> bool {
     model
         .meta_details
@@ -508,14 +516,11 @@ impl DetailsController {
             .meta_details
             .selected
             .as_ref()
-            .filter(|selected| {
-                model
-                    .ctx
-                    .library
-                    .items
-                    .get(&selected.meta_path.id)
-                    .is_some_and(|item| !item.removed)
+            .map(|selected| {
+                resolved_library_item_id(&model.meta_details.meta_items, &selected.meta_path.id)
             })
+            .and_then(|id| model.ctx.library.items.get(&id))
+            .filter(|item| !item.removed)
             .map_or(LibraryMembership::NotInLibrary, |_| {
                 LibraryMembership::InLibrary
             });
@@ -550,11 +555,12 @@ pub fn open_details_route(
         if !selected_details_are_ready(&model, id) {
             return false;
         }
+        let library_id = resolved_library_item_id(&model.meta_details.meta_items, id);
         let membership = model
             .ctx
             .library
             .items
-            .get(id)
+            .get(&library_id)
             .filter(|item| !item.removed)
             .map_or(LibraryMembership::NotInLibrary, |_| {
                 LibraryMembership::InLibrary
@@ -1425,6 +1431,11 @@ mod tests {
         let found = find_ready_meta_item(&resources, "tmdb:202555")
             .expect("should match meta item by request path id");
         assert_eq!(found.preview.name, "VisionQuest");
+        assert_eq!(
+            resolved_library_item_id(&resources, "tmdb:202555"),
+            "tt123456"
+        );
+        assert_eq!(resolved_library_item_id(&resources, "tt123456"), "tt123456");
     }
 
     #[test]
