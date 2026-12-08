@@ -30,6 +30,10 @@ QString SearchController::query() const {
     return m_query;
 }
 
+QString SearchController::submittedQuery() const {
+    return m_submittedQuery;
+}
+
 int SearchController::catalogCount() const {
     return m_catalogCount;
 }
@@ -110,9 +114,9 @@ void SearchController::handleLocalSynced(const QVector<SearchSuggestionEntry>& s
 }
 
 void SearchController::handleSearchSubmitted(const QString& query) {
-    if (m_query != query) {
-        m_query = query;
-        emit queryChanged();
+    if (m_submittedQuery != query) {
+        m_submittedQuery = query;
+        emit submittedQueryChanged();
     }
     m_suggestionsModel->clear();
     emit suggestionsChanged();
@@ -127,11 +131,13 @@ void SearchController::handleResultsSynced(const SearchResultsSyncState& state) 
 
 void SearchController::handleProfileSwitchedCleanup() {
     m_query.clear();
+    m_submittedQuery.clear();
     m_catalogCount = 0;
     m_loading = false;
     m_suggestionsModel->clear();
     m_resultsModel->clear();
     emit queryChanged();
+    emit submittedQueryChanged();
     emit suggestionsChanged();
     emit resultsChanged();
 }

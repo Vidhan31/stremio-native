@@ -12,8 +12,10 @@
 #include <QThread>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
 namespace stremio::qt {
@@ -24,11 +26,28 @@ struct CallbackGate {
     explicit CallbackGate(BridgeClient* target)
         : receiver(target) { }
 
+    QMutex receiverMutex;
     BridgeClient* receiver = nullptr;
     std::atomic<bool> alive {true};
     QMutex imageProviderMutex;
     StremioImageProvider* imageProvider = nullptr;
 };
+
+std::atomic<std::size_t> nextCallbackToken {1};
+QMutex callbackGatesMutex;
+std::unordered_map<std::size_t, std::weak_ptr<CallbackGate>> callbackGates;
+
+std::size_t registerCallbackGate(const std::shared_ptr<CallbackGate>& gate) {
+    const std::size_t token = nextCallbackToken.fetch_add(1, std::memory_order_relaxed);
+    const QMutexLocker lock(&callbackGatesMutex);
+    callbackGates.insert_or_assign(token, gate);
+    return token;
+}
+
+void unregisterCallbackGate(std::size_t token) {
+    const QMutexLocker lock(&callbackGatesMutex);
+    callbackGates.erase(token);
+}
 
 QString toQString(rust::Str value) {
     return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
@@ -130,30 +149,45 @@ QVector<AddonItemEntry> convertAddonItems(rust::Slice<const stremio::bridge::Add
     return out;
 }
 
-CallbackGate* fromReceiverToken(std::size_t token) {
-    return reinterpret_cast<CallbackGate*>(token);
+std::shared_ptr<CallbackGate> fromReceiverToken(std::size_t token) {
+    const QMutexLocker lock(&callbackGatesMutex);
+    const auto it = callbackGates.find(token);
+    if (it == callbackGates.end()) {
+        return {};
+    }
+    auto gate = it->second.lock();
+    if (!gate) {
+        callbackGates.erase(it);
+    }
+    return gate;
 }
 
 template <typename Callback> void postToReceiver(std::size_t receiverToken, Callback&& callback) {
-    auto* gate = fromReceiverToken(receiverToken);
-    if (gate == nullptr || !gate->alive.load(std::memory_order_acquire)) {
+    const auto gate = fromReceiverToken(receiverToken);
+    if (!gate) {
         return;
     }
 
-    auto* client = gate->receiver;
-    if (client == nullptr) {
-        return;
+    BridgeClient* client = nullptr;
+    {
+        const QMutexLocker lock(&gate->receiverMutex);
+        if (!gate->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+        client = gate->receiver;
+        if (client == nullptr) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            client,
+            [gate, client, fn = std::forward<Callback>(callback)]() mutable {
+                if (!gate->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                fn(client);
+            },
+            Qt::QueuedConnection);
     }
-
-    QMetaObject::invokeMethod(
-        client,
-        [gate, client, fn = std::forward<Callback>(callback)]() mutable {
-            if (!gate->alive.load(std::memory_order_acquire)) {
-                return;
-            }
-            fn(client);
-        },
-        Qt::QueuedConnection);
 }
 
 } // namespace
@@ -388,8 +422,8 @@ struct CallbackAccess {
 
     static void onImageFetched(std::size_t receiver, std::uint64_t requestId, bool ok, std::uint32_t width,
                                std::uint32_t height, const QByteArray& rgba, const QString& error) {
-        auto* gate = fromReceiverToken(receiver);
-        if (gate == nullptr || !gate->alive.load(std::memory_order_acquire)) {
+        const auto gate = fromReceiverToken(receiver);
+        if (!gate || !gate->alive.load(std::memory_order_acquire)) {
             return;
         }
         {
@@ -407,9 +441,13 @@ struct CallbackAccess {
 
 struct BridgeClient::Impl {
     explicit Impl(BridgeClient* owner)
-        : callbackGate(std::make_unique<CallbackGate>(owner)) { }
+        : callbackGate(std::make_shared<CallbackGate>(owner))
+        , callbackToken(registerCallbackGate(callbackGate)) { }
 
-    std::unique_ptr<CallbackGate> callbackGate;
+    ~Impl() { unregisterCallbackGate(callbackToken); }
+
+    std::shared_ptr<CallbackGate> callbackGate;
+    std::size_t callbackToken = 0;
     mutable QMutex sessionMutex;
     std::optional<rust::Box<stremio::bridge::SessionHandle>> session;
     std::optional<float> pendingLogicalWidth;
@@ -428,6 +466,7 @@ struct BridgeClient::Impl {
     std::optional<DetailsSyncState> lastDetails;
     std::optional<QVector<StreamEntry>> lastStreams;
     QStringList lastProviders;
+    std::optional<std::pair<QString, bool>> lastRankingSettings;
     std::optional<SearchResultsSyncState> lastSearchResults;
     std::optional<AddonsSyncState> lastAddons;
     std::optional<AddonDetailsSyncState> lastAddonDetails;
@@ -446,7 +485,11 @@ BridgeClient::BridgeClient(QObject* parent)
 
 BridgeClient::~BridgeClient() {
     m_sessionReady = false;
-    m_impl->callbackGate->alive.store(false, std::memory_order_release);
+    {
+        const QMutexLocker lock(&m_impl->callbackGate->receiverMutex);
+        m_impl->callbackGate->alive.store(false, std::memory_order_release);
+        m_impl->callbackGate->receiver = nullptr;
+    }
     {
         const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
         m_impl->callbackGate->imageProvider = nullptr;
@@ -533,7 +576,7 @@ void BridgeClient::startSession() {
     emit sessionStateChanged();
 
     try {
-        const auto receiverToken = reinterpret_cast<std::size_t>(m_impl->callbackGate.get());
+        const auto receiverToken = m_impl->callbackToken;
         auto started = stremio::bridge::start_session(receiverToken);
         const std::optional<float> widthToSync = m_impl->pendingLogicalWidth;
         {
@@ -636,7 +679,7 @@ bool BridgeClient::requestImageAsync(std::uint64_t requestId, const QString& url
         return false;
     }
     try {
-        const auto receiverToken = reinterpret_cast<std::size_t>(m_impl->callbackGate.get());
+        const auto receiverToken = m_impl->callbackToken;
         const QByteArray utf8 = url.toUtf8();
         (*m_impl->session)
             ->fetch_image(receiverToken, requestId, rust::Str(utf8.constData(), static_cast<std::size_t>(utf8.size())));
@@ -739,6 +782,10 @@ void BridgeClient::replayDetailsState() const {
     }
     if (m_impl->lastStreams.has_value()) {
         emit const_cast<BridgeClient*>(this)->streamsSynced(*m_impl->lastStreams, m_impl->lastProviders);
+    }
+    if (m_impl->lastRankingSettings.has_value()) {
+        emit const_cast<BridgeClient*>(this)->rankingSettingsUpdated(m_impl->lastRankingSettings->first,
+                                                                     m_impl->lastRankingSettings->second);
     }
 }
 
@@ -990,6 +1037,7 @@ void BridgeClient::handleRustDetailsStreamLoadingCount(int count) {
 }
 
 void BridgeClient::handleRustRankingSettings(const QString& mode, bool showFiltered) {
+    m_impl->lastRankingSettings = std::make_pair(mode, showFiltered);
     emit rankingSettingsUpdated(mode, showFiltered);
 }
 

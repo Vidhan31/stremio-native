@@ -212,7 +212,8 @@ void AddonsController::setSource(const QString& source) {
     }
     m_activeSource = source;
     emit filtersChanged();
-    if (m_activeSource == QStringLiteral("Community") && !m_communityFetchedOnce) {
+    if (m_activeSource == QStringLiteral("Community") &&
+        (!m_communityFetchedOnce || m_communityFetchedFilters != communityFilterValues())) {
         triggerCommunityFetch();
     }
     rebuildVisibleItems();
@@ -269,18 +270,24 @@ void AddonsController::loadNextPage() {
     }
     if (m_activeSource == QStringLiteral("Official") && m_officialHasNextPage) {
         m_bridge->withActiveSession([](const auto& session) { session.addons_load_next_page(); });
-    } else if (m_activeSource == QStringLiteral("Community") && m_communityHasNextPage && !m_communityLoading) {
+    } else if (m_activeSource == QStringLiteral("Community") && m_communityHasNextPage && !m_communityLoading &&
+               !m_communityRequestPending && !m_communityAppendPending && m_communityFetchedOnce &&
+               m_communityFetchedFilters == communityFilterValues()) {
         const int nextPage = m_communityPage + 1;
         const QByteArray typeUtf8 = communityTypeParam(m_activeType).toUtf8();
         const QByteArray sortUtf8 = communitySortParam(m_activeCommunitySort).toUtf8();
         const QByteArray queryUtf8 = m_searchQuery.trimmed().toUtf8();
-        m_bridge->withActiveSession([&typeUtf8, &sortUtf8, &queryUtf8, nextPage](const auto& session) {
-            session.addons_community_load_next(
-                rust::Str(typeUtf8.constData(), static_cast<size_t>(typeUtf8.size())),
-                rust::Str(sortUtf8.constData(), static_cast<size_t>(sortUtf8.size())), rust::Str("", 0),
-                rust::Str(queryUtf8.constData(), static_cast<size_t>(queryUtf8.size())), nextPage);
-        });
-        m_communityPage = nextPage;
+        const bool dispatched =
+            m_bridge->withActiveSession([&typeUtf8, &sortUtf8, &queryUtf8, nextPage](const auto& session) {
+                session.addons_community_load_next(
+                    rust::Str(typeUtf8.constData(), static_cast<size_t>(typeUtf8.size())),
+                    rust::Str(sortUtf8.constData(), static_cast<size_t>(sortUtf8.size())), rust::Str("", 0),
+                    rust::Str(queryUtf8.constData(), static_cast<size_t>(queryUtf8.size())), nextPage);
+            });
+        if (dispatched) {
+            m_communityRequestedPage = nextPage;
+            m_communityAppendPending = true;
+        }
     }
 }
 
@@ -472,9 +479,21 @@ void AddonsController::handleCommunityAddonsLoading() {
 
 void AddonsController::handleCommunityAddonsLoaded(const QVector<AddonItemEntry>& items, bool hasNextPage, bool append,
                                                    std::uint64_t revision) {
-    Q_UNUSED(revision);
+    if (!stremio::bridge::community_addons_revision_is_current(revision) ||
+        m_communityRequestedFilters != communityFilterValues()) {
+        return;
+    }
     m_communityFetchedOnce = true;
+    m_communityFetchedFilters = communityFilterValues();
     m_communityLoading = false;
+    m_communityRequestPending = false;
+    if (append) {
+        m_communityPage = m_communityRequestedPage;
+        m_communityAppendPending = false;
+    } else {
+        m_communityPage = 1;
+        m_communityAppendPending = false;
+    }
     m_communityAvailable = true;
     m_communityError.clear();
     m_communityHasNextPage = hasNextPage;
@@ -490,8 +509,17 @@ void AddonsController::handleCommunityAddonsLoaded(const QVector<AddonItemEntry>
 }
 
 void AddonsController::handleCommunityAddonsUnavailable(const QString& message, std::uint64_t revision) {
-    Q_UNUSED(revision);
+    if (!stremio::bridge::community_addons_revision_is_current(revision) ||
+        m_communityRequestedFilters != communityFilterValues()) {
+        return;
+    }
+    const bool failedAppend = m_communityAppendPending;
     m_communityLoading = false;
+    m_communityRequestPending = false;
+    m_communityAppendPending = false;
+    if (!failedAppend) {
+        m_communityFetchedOnce = false;
+    }
     m_communityAvailable = false;
     m_communityError = message;
     emit communityStateChanged();
@@ -499,6 +527,11 @@ void AddonsController::handleCommunityAddonsUnavailable(const QString& message, 
 
 void AddonsController::handleCommunityAdultUnlocked() {
     m_communityAdultUnlocked = true;
+    m_communityRequestedFilters = communityFilterValues();
+    m_communityRequestedPage = 1;
+    m_communityRequestPending = true;
+    m_communityAppendPending = false;
+    m_communityLoading = true;
     emit communityStateChanged();
 }
 
@@ -514,13 +547,21 @@ void AddonsController::handleProfileSwitchedCleanup() {
     m_communityError.clear();
     m_communityAdultUnlocked = false;
     m_communityPage = 1;
+    m_communityRequestedPage = 1;
     m_communityFetchedOnce = false;
+    m_communityRequestPending = false;
+    m_communityAppendPending = false;
+    m_communityFetchedFilters.clear();
+    m_communityRequestedFilters.clear();
+
+    m_activeSource = QStringLiteral("Installed");
 
     m_detailsOpen = false;
     m_addMode = false;
     m_detailsState = AddonDetailsSyncState {};
 
     m_itemsModel->clear();
+    emit filtersChanged();
     emit communityStateChanged();
     emit detailsChanged();
     emit addonsChanged();
@@ -560,17 +601,35 @@ void AddonsController::triggerCommunityFetch() {
     if (m_bridge.isNull()) {
         return;
     }
-    m_communityPage = 1;
-    m_communityFetchedOnce = true;
+    const QStringList filters = communityFilterValues();
+    if ((m_communityRequestPending && m_communityRequestedFilters == filters) ||
+        (m_communityFetchedOnce && m_communityFetchedFilters == filters)) {
+        return;
+    }
+    m_communityRequestedPage = 1;
+    m_communityAppendPending = false;
     const QByteArray typeUtf8 = communityTypeParam(m_activeType).toUtf8();
     const QByteArray sortUtf8 = communitySortParam(m_activeCommunitySort).toUtf8();
     const QByteArray queryUtf8 = m_searchQuery.trimmed().toUtf8();
-    m_bridge->withActiveSession([&typeUtf8, &sortUtf8, &queryUtf8](const auto& session) {
+    const bool dispatched = m_bridge->withActiveSession([&typeUtf8, &sortUtf8, &queryUtf8](const auto& session) {
         session.addons_community_filters_changed(
             rust::Str(typeUtf8.constData(), static_cast<size_t>(typeUtf8.size())),
             rust::Str(sortUtf8.constData(), static_cast<size_t>(sortUtf8.size())), rust::Str("", 0),
             rust::Str(queryUtf8.constData(), static_cast<size_t>(queryUtf8.size())));
     });
+    if (dispatched) {
+        m_communityRequestedFilters = filters;
+        m_communityRequestPending = true;
+    }
+}
+
+QStringList AddonsController::communityFilterValues() const {
+    return {
+        communityTypeParam(m_activeType),
+        communitySortParam(m_activeCommunitySort),
+        m_searchQuery.trimmed(),
+        m_communityAdultUnlocked ? QStringLiteral("unlocked") : QStringLiteral("locked"),
+    };
 }
 
 QString AddonsController::communityTypeParam(const QString& typeLabel) {

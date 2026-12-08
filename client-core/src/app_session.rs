@@ -274,6 +274,29 @@ impl ProfileController {
                     metadata_enrichment::clear();
                     community_addons.reset_for_profile_switch();
                     crate::models::addons::clear_pending_order();
+                    let ranking_mode_str = profiles::setting(&target_id, "stream-ranking-mode")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "Smart".to_owned());
+                    let ranking_mode = match ranking_mode_str.as_str() {
+                        "Quality" => stream_ranking::RankingMode::Quality,
+                        "Smallest" => stream_ranking::RankingMode::Smallest,
+                        "Seeders" => stream_ranking::RankingMode::Seeders,
+                        "Original" => stream_ranking::RankingMode::Original,
+                        _ => stream_ranking::RankingMode::Smart,
+                    };
+                    playback_selections.set_ranking_mode(ranking_mode);
+                    let show_filtered = matches!(
+                        profiles::setting(&target_id, "stream-show-filtered").await,
+                        Ok(Some(value)) if value == "true"
+                    );
+                    playback_selections.set_show_filtered(show_filtered);
+                    ui.emit(UiEvent::RankingSettings {
+                        mode: ranking_mode_str,
+                        show_filtered,
+                    });
+                    models::calendar::clear_sync_state();
                     ui_state.set_guest_mode(false);
                     ui_state.cancel_pending_auth();
                     ui_state.set_auth_cancelled(false);

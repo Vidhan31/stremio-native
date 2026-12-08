@@ -21,8 +21,8 @@ Item {
             spacing: Theme.spaceMd
 
             Text {
-                text: SearchController.query.length > 0 ? qsTr("Search results for \"%1\"").arg(SearchController.query) :
-                                                          qsTr("Search")
+                text: SearchController.submittedQuery.length > 0 ? qsTr("Search results for \"%1\"").arg(
+                                                                       SearchController.submittedQuery) : qsTr("Search")
                 color: Theme.textPrimary
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontH1
@@ -102,8 +102,8 @@ Item {
                 }
 
                 Text {
-                    text: SearchController.query.length > 0 ? qsTr("No matching titles found") : qsTr(
-                                                                  "Type a movie, show, or magnet link above")
+                    text: SearchController.submittedQuery.length > 0 ? qsTr("No matching titles found") : qsTr(
+                                                                           "Type a movie, show, or magnet link above")
                     color: Theme.textSecondary
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontBody

@@ -394,10 +394,16 @@ void DetailsController::handleLoadingChanged(bool loading) {
         m_trailerSelectionId.clear();
         m_ratings = RatingsEntry {};
         m_episodesModel->clear();
+        m_allStreams.clear();
+        m_providers.clear();
+        m_activeProvider = QStringLiteral("All");
+        m_streamLoadingCount = 0;
+        m_streamsModel->clear();
         emit detailsChanged();
         emit flagsChanged();
         emit seasonChanged();
         emit trailerChanged();
+        emit streamsChanged();
         emit ratingsChanged();
     }
     emit loadingChanged();
@@ -517,8 +523,6 @@ void DetailsController::handleProfileSwitchedCleanup() {
     m_allStreams.clear();
     m_providers.clear();
     m_activeProvider = QStringLiteral("All");
-    m_rankingMode = QStringLiteral("Smart");
-    m_showFilteredStreams = false;
     m_ratings = RatingsEntry {};
     m_playerOpening = PlayerOpeningEntry {};
     m_episodesModel->clear();

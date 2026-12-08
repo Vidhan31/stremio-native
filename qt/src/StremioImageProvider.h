@@ -52,7 +52,7 @@ class StremioImageResponse final : public QQuickImageResponse {
 
 public:
     StremioImageResponse(std::shared_ptr<ImageRequestRegistry> registry, std::uint64_t requestId,
-                         const QSize& requestedSize);
+                         const QSize& requestedSize, QString url = {});
     ~StremioImageResponse() override;
 
     QQuickTextureFactory* textureFactory() const override;
@@ -60,12 +60,17 @@ public:
     void cancel() override;
 
     QSize requestedSize() const;
+    QString url() const;
+    int nextRetryDelayMs();
+    bool isCancelled() const;
     void finishWithImage(QImage image, QString error);
 
 private:
     std::shared_ptr<ImageRequestRegistry> m_registry;
     std::uint64_t m_requestId = 0;
     QSize m_requestedSize;
+    QString m_url;
+    std::atomic<int> m_retryCount {0};
     QImage m_image;
     QString m_error;
     std::atomic<bool> m_cancelled {false};

@@ -7,6 +7,7 @@
 #include <QMetaObject>
 #include <QMutexLocker>
 #include <QQmlEngine>
+#include <QTimer>
 #include <QUrl>
 
 #include <cstring>
@@ -30,10 +31,11 @@ QImage scaleIfRequested(const QImage& source, const QSize& requestedSize) {
 } // namespace
 
 StremioImageResponse::StremioImageResponse(std::shared_ptr<ImageRequestRegistry> registry, std::uint64_t requestId,
-                                           const QSize& requestedSize)
+                                           const QSize& requestedSize, QString url)
     : m_registry(std::move(registry))
     , m_requestId(requestId)
-    , m_requestedSize(requestedSize) { }
+    , m_requestedSize(requestedSize)
+    , m_url(std::move(url)) { }
 
 StremioImageResponse::~StremioImageResponse() {
     if (m_registry && m_requestId != 0) {
@@ -65,6 +67,22 @@ void StremioImageResponse::cancel() {
 
 QSize StremioImageResponse::requestedSize() const {
     return m_requestedSize;
+}
+
+QString StremioImageResponse::url() const {
+    return m_url;
+}
+
+int StremioImageResponse::nextRetryDelayMs() {
+    const int retry = m_retryCount.fetch_add(1, std::memory_order_acq_rel);
+    if (retry >= 3) {
+        return 0;
+    }
+    return 2500 * (1 << retry);
+}
+
+bool StremioImageResponse::isCancelled() const {
+    return m_cancelled.load(std::memory_order_acquire);
 }
 
 void StremioImageResponse::finishWithImage(QImage image, QString error) {
@@ -162,7 +180,7 @@ QQuickImageResponse* StremioImageProvider::requestImageResponse(const QString& i
     }
 
     const std::uint64_t requestId = m_nextRequestId.fetch_add(1, std::memory_order_relaxed);
-    auto* response = new StremioImageResponse(m_registry, requestId, requestedSize);
+    auto* response = new StremioImageResponse(m_registry, requestId, requestedSize, url);
     {
         const QMutexLocker lock(&m_registry->mutex);
         if (m_registry->detached) {
@@ -175,11 +193,7 @@ QQuickImageResponse* StremioImageProvider::requestImageResponse(const QString& i
     }
 
     if (!m_bridge->requestImageAsync(requestId, url)) {
-        const QMutexLocker lock(&m_registry->mutex);
-        m_registry->pending.remove(requestId);
-        QMetaObject::invokeMethod(
-            response, [response]() { response->finishWithImage({}, QStringLiteral("Session runtime not started")); },
-            Qt::QueuedConnection);
+        deliverResult(requestId, false, 0, 0, {}, QStringLiteral("Session runtime not started"));
     }
 
     return response;
@@ -201,10 +215,43 @@ void StremioImageProvider::deliverResult(std::uint64_t requestId, bool ok, std::
     }
 
     const QMutexLocker lock(&m_registry->mutex);
-    auto* response = m_registry->pending.take(requestId);
+    auto* response = m_registry->pending.value(requestId);
     if (response == nullptr) {
         return;
     }
+    if (decoded.isNull() && errMsg.isEmpty()) {
+        errMsg = QStringLiteral("Invalid image data");
+    }
+    const int retryDelayMs = decoded.isNull() ? response->nextRetryDelayMs() : 0;
+    if (retryDelayMs > 0 && !m_registry->detached) {
+        const QPointer<StremioImageResponse> weakResponse(response);
+        const QPointer<BridgeClient> weakBridge(m_bridge);
+        const auto registry = m_registry;
+        const QString url = response->url();
+        QTimer::singleShot(retryDelayMs, response, [weakResponse, weakBridge, registry, requestId, url]() {
+            if (weakResponse.isNull() || weakResponse->isCancelled()) {
+                return;
+            }
+            {
+                const QMutexLocker registryLock(&registry->mutex);
+                if (registry->detached || registry->pending.value(requestId) != weakResponse.data()) {
+                    return;
+                }
+            }
+            if (!weakBridge.isNull() && weakBridge->requestImageAsync(requestId, url)) {
+                return;
+            }
+            {
+                const QMutexLocker registryLock(&registry->mutex);
+                if (registry->pending.value(requestId) == weakResponse.data()) {
+                    registry->pending.remove(requestId);
+                }
+            }
+            weakResponse->finishWithImage({}, QStringLiteral("Image retry unavailable"));
+        });
+        return;
+    }
+    m_registry->pending.remove(requestId);
     QImage scaled = scaleIfRequested(decoded, response->requestedSize());
     QPointer<StremioImageResponse> weakResponse(response);
     QMetaObject::invokeMethod(

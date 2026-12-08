@@ -24,6 +24,7 @@ class ProfilePickerController final : public QObject {
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY stateChanged FINAL)
     Q_PROPERTY(QString managerMessage READ managerMessage NOTIFY managerMessageChanged FINAL)
     Q_PROPERTY(bool managerIsSuccess READ managerIsSuccess NOTIFY managerMessageChanged FINAL)
+    Q_PROPERTY(bool managerIsWarning READ managerIsWarning NOTIFY managerMessageChanged FINAL)
     Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY profilesChanged FINAL)
     Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY profilesChanged FINAL)
     Q_PROPERTY(stremio::qt::ProfileListModel* profiles READ profiles CONSTANT FINAL)
@@ -36,6 +37,7 @@ public:
     QString errorMessage() const;
     QString managerMessage() const;
     bool managerIsSuccess() const;
+    bool managerIsWarning() const;
     QString selectedProfileId() const;
     QString selectedProfileName() const;
     ProfileListModel* profiles() const;
@@ -69,6 +71,7 @@ private:
     QString m_errorMessage;
     QString m_managerMessage;
     bool m_managerIsSuccess = false;
+    bool m_managerIsWarning = false;
 };
 
 } // namespace stremio::qt

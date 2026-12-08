@@ -157,8 +157,15 @@ Rectangle {
                 Layout.fillWidth: true
                 message: ProfilePickerController.errorMessage.length > 0 ? ProfilePickerController.errorMessage :
                                                                            ProfilePickerController.managerMessage
-                severity: (ProfilePickerController.errorMessage.length === 0
-                           && ProfilePickerController.managerIsSuccess) ? "info" : "error"
+                severity: {
+                    if (ProfilePickerController.errorMessage.length > 0) {
+                        return "error";
+                    }
+                    if (ProfilePickerController.managerIsWarning) {
+                        return "warning";
+                    }
+                    return ProfilePickerController.managerIsSuccess ? "info" : "error";
+                }
                 onDismissed: {
                     ProfilePickerController.clearError();
                     ProfilePickerController.clearManagerMessage();

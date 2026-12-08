@@ -42,6 +42,10 @@ bool ProfilePickerController::managerIsSuccess() const {
     return m_managerIsSuccess;
 }
 
+bool ProfilePickerController::managerIsWarning() const {
+    return m_managerIsWarning;
+}
+
 QString ProfilePickerController::selectedProfileId() const {
     return m_selectedProfileId;
 }
@@ -146,9 +150,10 @@ void ProfilePickerController::clearError() {
 }
 
 void ProfilePickerController::clearManagerMessage() {
-    if (!m_managerMessage.isEmpty() || m_managerIsSuccess) {
+    if (!m_managerMessage.isEmpty() || m_managerIsSuccess || m_managerIsWarning) {
         m_managerMessage.clear();
         m_managerIsSuccess = false;
+        m_managerIsWarning = false;
         emit managerMessageChanged();
     }
 }
@@ -178,13 +183,15 @@ void ProfilePickerController::handlePickerState(bool open, const QString& error)
 }
 
 void ProfilePickerController::handleManagerMessage(const QString& message) {
+    const bool isWarning = message.startsWith(QLatin1String("Profile deleted, but"));
     const bool isSuccess = message == QLatin1String("Profile created") || message == QLatin1String("Profile updated") ||
-                           message == QLatin1String("Profile deleted");
-    if (m_managerMessage == message && m_managerIsSuccess == isSuccess) {
+                           message.startsWith(QLatin1String("Profile deleted"));
+    if (m_managerMessage == message && m_managerIsSuccess == isSuccess && m_managerIsWarning == isWarning) {
         return;
     }
     m_managerMessage = message;
     m_managerIsSuccess = isSuccess;
+    m_managerIsWarning = isWarning;
     emit managerMessageChanged();
 }
 

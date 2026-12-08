@@ -135,6 +135,7 @@ private:
 
     void rebuildVisibleItems();
     void triggerCommunityFetch();
+    QStringList communityFilterValues() const;
     static QString communityTypeParam(const QString& typeLabel);
     static QString communitySortParam(const QString& sortLabel);
 
@@ -157,7 +158,12 @@ private:
     QString m_communityError;
     bool m_communityAdultUnlocked = false;
     int m_communityPage = 1;
+    int m_communityRequestedPage = 1;
     bool m_communityFetchedOnce = false;
+    bool m_communityRequestPending = false;
+    bool m_communityAppendPending = false;
+    QStringList m_communityFetchedFilters;
+    QStringList m_communityRequestedFilters;
 
     bool m_detailsOpen = false;
     bool m_addMode = false;

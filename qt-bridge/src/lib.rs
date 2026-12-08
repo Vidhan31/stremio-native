@@ -472,6 +472,9 @@ mod bridge_impl {
             /// Echoes a trimmed greeting to verify Rust-to-Qt string round-tripping.
             fn ping(message: &str) -> String;
 
+            /// Checks whether a queued Community addon response is still current.
+            fn community_addons_revision_is_current(revision: u64) -> bool;
+
             /// Boots `AppSession` on a dedicated Tokio runtime owned by the returned handle.
             fn start_session(receiver: usize) -> Result<Box<SessionHandle>>;
 
@@ -1395,6 +1398,10 @@ mod bridge_impl {
             target: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             greeting: "Connected to Rust via CXX".to_owned(),
         }
+    }
+
+    pub(super) fn community_addons_revision_is_current(revision: u64) -> bool {
+        client_core::community_addons::is_revision_current(revision)
     }
 
     pub(super) fn ping(message: &str) -> String {

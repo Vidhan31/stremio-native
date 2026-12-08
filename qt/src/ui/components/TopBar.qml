@@ -92,7 +92,6 @@ Rectangle {
                     }
                     Keys.onEscapePressed: {
                         suggestionPopup.close();
-                        SearchController.clearSuggestions();
                         searchField.focus = false;
                     }
                 }

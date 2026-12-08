@@ -28,6 +28,7 @@
 #include <QtTest/QTest>
 
 #include <clocale>
+#include <limits>
 
 Q_IMPORT_QML_PLUGIN(StremioPlugin)
 
@@ -507,6 +508,81 @@ private slots:
         QVERIFY(!details.loading());
         QVERIFY(details.hasContent());
         QCOMPARE(details.title(), QStringLiteral("VisionQuest"));
+    }
+
+    void controllersDiscardStaleStateAndKeepSubmittedSearchStable() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::AddonsController addons(&bridge);
+        stremio::qt::CalendarController calendar(&bridge);
+        stremio::qt::DetailsController details(&bridge);
+        stremio::qt::ProfilePickerController profiles(&bridge);
+        stremio::qt::SearchController search(&bridge);
+
+        addons.setSource(QStringLiteral("Community"));
+        QSignalSpy filtersSpy(&addons, &stremio::qt::AddonsController::filtersChanged);
+        emit bridge.profileSwitchedCleanup();
+        QCOMPARE(addons.activeSource(), QStringLiteral("Installed"));
+        QCOMPARE(filtersSpy.count(), 1);
+
+        emit bridge.communityAddonsLoading();
+        QVERIFY(addons.communityLoading());
+        stremio::qt::AddonItemEntry staleAddon;
+        staleAddon.name = QStringLiteral("Stale");
+        emit bridge.communityAddonsLoaded({staleAddon}, true, false, std::numeric_limits<std::uint64_t>::max());
+        emit bridge.communityAddonsUnavailable(QStringLiteral("Stale failure"),
+                                               std::numeric_limits<std::uint64_t>::max());
+        QVERIFY(addons.communityLoading());
+        QCOMPARE(addons.itemsModel()->count(), 0);
+
+        stremio::qt::CalendarCellEntry cell;
+        cell.blank = false;
+        cell.day = 4;
+        stremio::qt::CalendarMediaItemEntry calendarItem;
+        calendarItem.metaId = QStringLiteral("tt01");
+        cell.items = {calendarItem};
+        stremio::qt::CalendarSyncState calendarState;
+        calendarState.selectedYear = 2026;
+        calendarState.selectedMonth = QStringLiteral("December");
+        calendarState.previousMonth = QStringLiteral("November");
+        calendarState.nextMonth = QStringLiteral("January");
+        calendarState.rowCount = 1;
+        calendarState.cells = {cell};
+        emit bridge.calendarSynced(calendarState);
+        QCOMPARE(calendar.selectedMonth(), QStringLiteral("December"));
+        QCOMPARE(calendar.selectedDayItemsModel()->count(), 1);
+        emit bridge.profileSwitchedCleanup();
+        QVERIFY(calendar.selectedMonth().isEmpty());
+        QCOMPARE(calendar.cellsModel()->count(), 0);
+        QCOMPARE(calendar.selectedDayItemsModel()->count(), 0);
+        emit bridge.calendarSynced(calendarState);
+        QCOMPARE(calendar.selectedMonth(), QStringLiteral("December"));
+
+        stremio::qt::StreamEntry stream;
+        stream.streamId = QStringLiteral("s1");
+        stream.provider = QStringLiteral("Torrentio");
+        emit bridge.streamsSynced({stream}, {QStringLiteral("All"), QStringLiteral("Torrentio")});
+        details.setActiveProvider(QStringLiteral("Torrentio"));
+        emit bridge.rankingSettingsUpdated(QStringLiteral("Quality"), true);
+        emit bridge.detailsLoadingChanged(true);
+        QCOMPARE(details.streamsModel()->count(), 0);
+        QVERIFY(details.providers().isEmpty());
+        QCOMPARE(details.activeProvider(), QStringLiteral("All"));
+        emit bridge.profileSwitchedCleanup();
+        QCOMPARE(details.rankingMode(), QStringLiteral("Quality"));
+        QVERIFY(details.showFilteredStreams());
+
+        emit bridge.profileManagerMessageReceived(
+            QStringLiteral("Profile deleted, but account and integration credential cleanup is pending."));
+        QVERIFY(profiles.managerIsSuccess());
+        QVERIFY(profiles.managerIsWarning());
+
+        stremio::qt::SearchSuggestionEntry suggestion;
+        suggestion.title = QStringLiteral("Existing suggestion");
+        emit bridge.searchLocalSynced({suggestion});
+        emit bridge.searchSubmitted(QStringLiteral("submitted query"));
+        search.editQuery(QStringLiteral("draft query"));
+        QCOMPARE(search.query(), QStringLiteral("draft query"));
+        QCOMPARE(search.submittedQuery(), QStringLiteral("submitted query"));
     }
 
     void libraryControllerUpdatesStateAndContinueWatchingMode() {

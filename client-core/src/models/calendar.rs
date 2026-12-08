@@ -38,6 +38,17 @@ const MONTH_NAMES: [&str; 12] = [
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 static LAST_SOURCE_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 
+pub fn clear_sync_state() {
+    *LAST_SYNC_STATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *LAST_SOURCE_STATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
 fn month_name(month: u32) -> &'static str {
     month
         .checked_sub(1)
@@ -64,9 +75,7 @@ fn dispatch_calendar(
         let mut previous = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = previous
-            .as_ref()
-            .is_some_and(|previous| previous != &source);
+        let changed = previous.as_ref().is_none_or(|previous| previous != &source);
         *previous = Some(source);
         changed
     };
@@ -313,4 +322,43 @@ pub fn source_fingerprint(library: &LibraryBucket, addons: &[Descriptor]) -> Syn
         }
     }
     fingerprint.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_cleanup_invalidates_identical_calendar_sync() {
+        let calendar_fingerprint = [1; 32];
+        let source_fingerprint = [2; 32];
+
+        clear_sync_state();
+        assert!(sync_fingerprint_changed(
+            &LAST_SYNC_STATE,
+            calendar_fingerprint
+        ));
+        assert!(sync_fingerprint_changed(
+            &LAST_SOURCE_STATE,
+            source_fingerprint
+        ));
+        assert!(!sync_fingerprint_changed(
+            &LAST_SYNC_STATE,
+            calendar_fingerprint
+        ));
+        assert!(!sync_fingerprint_changed(
+            &LAST_SOURCE_STATE,
+            source_fingerprint
+        ));
+
+        clear_sync_state();
+        assert!(sync_fingerprint_changed(
+            &LAST_SYNC_STATE,
+            calendar_fingerprint
+        ));
+        assert!(sync_fingerprint_changed(
+            &LAST_SOURCE_STATE,
+            source_fingerprint
+        ));
+    }
 }

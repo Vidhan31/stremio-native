@@ -22,6 +22,7 @@ class SearchController final : public QObject {
     QML_SINGLETON
 
     Q_PROPERTY(QString query READ query NOTIFY queryChanged FINAL)
+    Q_PROPERTY(QString submittedQuery READ submittedQuery NOTIFY submittedQueryChanged FINAL)
     Q_PROPERTY(int catalogCount READ catalogCount NOTIFY resultsChanged FINAL)
     Q_PROPERTY(bool loading READ loading NOTIFY resultsChanged FINAL)
     Q_PROPERTY(bool hasSuggestions READ hasSuggestions NOTIFY suggestionsChanged FINAL)
@@ -33,6 +34,7 @@ public:
     static SearchController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
 
     QString query() const;
+    QString submittedQuery() const;
     int catalogCount() const;
     bool loading() const;
     bool hasSuggestions() const;
@@ -47,6 +49,7 @@ public:
 
 signals:
     void queryChanged();
+    void submittedQueryChanged();
     void suggestionsChanged();
     void resultsChanged();
 
@@ -60,6 +63,7 @@ private:
     SearchSuggestionModel* m_suggestionsModel = nullptr;
     BoardSectionModel* m_resultsModel = nullptr;
     QString m_query;
+    QString m_submittedQuery;
     int m_catalogCount = 0;
     bool m_loading = false;
 };
