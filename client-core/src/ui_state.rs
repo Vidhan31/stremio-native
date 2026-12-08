@@ -13,7 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use stremio_core::types::{api::AuthRequest, profile::UID};
+use stremio_core::types::{
+    api::AuthRequest,
+    profile::{AuthKey, UID},
+};
 
 #[derive(Debug)]
 pub struct AppUiState {
@@ -26,6 +29,7 @@ pub struct AppUiState {
     profile_generation: AtomicU64,
     auth: Mutex<AuthState>,
     post_user_pull_sync: Mutex<Option<PostUserPullSync>>,
+    user_pull: Mutex<UserPullState>,
     pending_sync: AtomicBool,
     last_sync_started: Mutex<Option<Instant>>,
     local_search: Mutex<LocalSearchQueryState>,
@@ -116,6 +120,56 @@ struct PostUserPullSync {
     uid: UID,
 }
 
+/// Which user pull currently owns the single in-flight slot. Core reports
+/// completions with only an account UID (success) or the still-installed
+/// profile's UID (failure), so overlapping pulls cannot be told apart by
+/// their completions; serializing dispatch keeps each completion correlated
+/// with the pull that owns it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UserPullKind {
+    /// Tokenless refresh pull against the installed profile.
+    Refresh,
+    /// Profile-switch pull carrying the target profile's token.
+    Switch { generation: u64 },
+}
+
+/// A profile-switch pull deferred until the in-flight pull completes.
+#[derive(Debug)]
+struct QueuedSwitchUserPull {
+    token: AuthKey,
+    generation: u64,
+}
+
+#[derive(Debug, Default)]
+struct UserPullState {
+    in_flight: Option<UserPullKind>,
+    queued_switch: Option<QueuedSwitchUserPull>,
+}
+
+/// Outcome of consuming one user-pull completion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserPullCompletion {
+    /// `Some` only when the completion belonged to the current profile
+    /// switch's pull and consumed its ticket; the inner value is the
+    /// ticket's account UID.
+    pub resolved_switch_uid: Option<UID>,
+    /// A switch pull deferred behind this one, now claimed; the caller
+    /// dispatches it.
+    pub queued_switch_token: Option<AuthKey>,
+    /// The completed pull was a tokenless refresh.
+    pub completed_refresh: bool,
+}
+
+/// Takes the queued switch pull (if any) and claims it as the next
+/// in-flight pull.
+fn take_queued_switch_pull(state: &mut UserPullState) -> Option<AuthKey> {
+    let queued = state.queued_switch.take()?;
+    state.in_flight = Some(UserPullKind::Switch {
+        generation: queued.generation,
+    });
+    Some(queued.token)
+}
+
 impl Default for AppUiState {
     fn default() -> Self {
         Self::new()
@@ -135,6 +189,7 @@ impl AppUiState {
             profile_generation: AtomicU64::new(0),
             auth: Mutex::new(AuthState::default()),
             post_user_pull_sync: Mutex::new(None),
+            user_pull: Mutex::new(UserPullState::default()),
             pending_sync: AtomicBool::new(false),
             last_sync_started: Mutex::new(None),
             local_search: Mutex::new(LocalSearchQueryState::default()),
@@ -432,6 +487,133 @@ impl AppUiState {
         pending
             .filter(|ticket| ticket.generation == self.profile_generation())
             .map(|ticket| ticket.uid)
+    }
+
+    /// Claims the single in-flight slot for a tokenless refresh pull.
+    /// Returns `false` when a pull is already in flight; the caller then
+    /// retains the refresh instead of dispatching, so at most one user pull
+    /// is ever outstanding.
+    pub fn try_claim_refresh_user_pull(&self) -> bool {
+        let mut state = self
+            .user_pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.in_flight.is_some() {
+            return false;
+        }
+        state.in_flight = Some(UserPullKind::Refresh);
+        true
+    }
+
+    /// Claims the single in-flight slot for a profile-switch pull. When a
+    /// pull is already in flight (e.g. a refresh started before the switch)
+    /// the switch is queued instead and the caller must not dispatch yet;
+    /// the event loop dispatches it once the in-flight completion is
+    /// consumed, keeping completions correlated with their pull.
+    pub fn try_claim_switch_user_pull(&self, token: AuthKey, generation: u64) -> bool {
+        let mut state = self
+            .user_pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.in_flight.is_some() {
+            state.queued_switch = Some(QueuedSwitchUserPull { token, generation });
+            return false;
+        }
+        state.in_flight = Some(UserPullKind::Switch { generation });
+        true
+    }
+
+    /// Consumes the completion of the one in-flight pull.
+    ///
+    /// Only a completion of the current generation's switch pull resolves
+    /// (and consumes) the switch ticket; a refresh completion never touches
+    /// it, even when the refresh started before the switch was requested.
+    /// A completion with no claimed pull falls back to the UID/generation
+    /// ticket check, which is the best correlation available for it.
+    #[must_use]
+    pub fn consume_user_pull_success(&self, uid: &UID) -> UserPullCompletion {
+        let mut state = self
+            .user_pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kind = state.in_flight.take();
+        let queued_switch_token = take_queued_switch_pull(&mut state);
+        let (resolved_switch_uid, completed_refresh) = match kind {
+            Some(UserPullKind::Refresh) => (None, true),
+            Some(UserPullKind::Switch { generation }) => {
+                (self.take_switch_ticket(generation), false)
+            }
+            None => {
+                let resolved = self.take_post_user_pull_sync(uid);
+                (resolved.then(|| uid.clone()), false)
+            }
+        };
+        UserPullCompletion {
+            resolved_switch_uid,
+            queued_switch_token,
+            completed_refresh,
+        }
+    }
+
+    /// Failure counterpart of [`Self::consume_user_pull_success`]. A failed
+    /// refresh cannot consume the switch ticket, and a failed superseded
+    /// switch pull leaves the newer switch's ticket untouched.
+    #[must_use]
+    pub fn consume_user_pull_failure(&self) -> UserPullCompletion {
+        let mut state = self
+            .user_pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kind = state.in_flight.take();
+        let queued_switch_token = take_queued_switch_pull(&mut state);
+        let (resolved_switch_uid, completed_refresh) = match kind {
+            Some(UserPullKind::Refresh) => (None, true),
+            Some(UserPullKind::Switch { generation }) => {
+                (self.take_switch_ticket(generation), false)
+            }
+            // An unclaimed failure cannot be correlated with the ticket at
+            // all, so it must not consume it.
+            None => (None, false),
+        };
+        UserPullCompletion {
+            resolved_switch_uid,
+            queued_switch_token,
+            completed_refresh,
+        }
+    }
+
+    /// Drops a tokenless refresh pull's claim after an account change whose
+    /// result core discards silently instead of emitting a completion
+    /// (logout, or a successful authentication installing another account).
+    /// A queued switch pull is claimed and returned for dispatch. A switch
+    /// pull's claim is left alone: core always emits its completion.
+    #[must_use]
+    pub fn invalidate_inflight_refresh_user_pull(&self) -> Option<AuthKey> {
+        let mut state = self
+            .user_pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(state.in_flight, Some(UserPullKind::Refresh)) {
+            return None;
+        }
+        state.in_flight = None;
+        take_queued_switch_pull(&mut state)
+    }
+
+    /// Takes the switch ticket only when it belongs to `generation` and
+    /// that generation is still current.
+    fn take_switch_ticket(&self, generation: u64) -> Option<UID> {
+        if generation != self.profile_generation() {
+            return None;
+        }
+        let mut pending = self
+            .post_user_pull_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match pending.as_ref() {
+            Some(ticket) if ticket.generation == generation => pending.take().map(|t| t.uid),
+            _ => None,
+        }
     }
 
     /// Retains a manual refresh requested while a profile-switch pull is
@@ -811,6 +993,124 @@ mod tests {
             Some(target_uid)
         );
         assert_eq!(ui_state.take_post_user_pull_sync_on_failure(), None);
+    }
+
+    #[test]
+    fn refresh_user_pull_cannot_consume_pending_switch_ticket() {
+        use stremio_core::types::profile::UserId;
+
+        let ui_state = AppUiState::new();
+        let generation = ui_state.advance_profile_generation();
+        let target_uid = Some(UserId("target-user".to_owned()));
+        let switch_token = AuthKey("switch-token".to_owned());
+
+        // A tokenless refresh is already in flight when the switch to the
+        // target profile is requested.
+        assert!(ui_state.try_claim_refresh_user_pull());
+        ui_state.begin_post_user_pull_sync(generation, target_uid.clone());
+        assert!(!ui_state.try_claim_switch_user_pull(switch_token.clone(), generation));
+
+        // The refresh fails against the still-installed outgoing account:
+        // it must not consume the switch ticket, and the queued switch pull
+        // takes over the in-flight slot.
+        let failed = ui_state.consume_user_pull_failure();
+        assert_eq!(failed.resolved_switch_uid, None);
+        assert!(failed.completed_refresh);
+        assert_eq!(failed.queued_switch_token, Some(switch_token));
+        assert!(ui_state.post_user_pull_sync_pending());
+
+        // The switch pull itself then resolves the ticket exactly once.
+        let succeeded = ui_state.consume_user_pull_success(&target_uid);
+        assert_eq!(succeeded.resolved_switch_uid, Some(target_uid));
+        assert!(!succeeded.completed_refresh);
+        assert_eq!(succeeded.queued_switch_token, None);
+        assert!(!ui_state.post_user_pull_sync_pending());
+    }
+
+    #[test]
+    fn superseded_switch_user_pull_leaves_newer_ticket_untouched() {
+        use stremio_core::types::profile::UserId;
+
+        let ui_state = AppUiState::new();
+        let first_generation = ui_state.advance_profile_generation();
+        let first_token = AuthKey("first-token".to_owned());
+        let second_token = AuthKey("second-token".to_owned());
+        let second_uid = Some(UserId("second-user".to_owned()));
+
+        assert!(ui_state.try_claim_switch_user_pull(first_token, first_generation));
+        ui_state.begin_post_user_pull_sync(first_generation, None);
+
+        // A second switch supersedes the first while its pull is in flight.
+        let second_generation = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(second_generation, second_uid.clone());
+        assert!(!ui_state.try_claim_switch_user_pull(second_token.clone(), second_generation));
+
+        // The first pull's failure resolves nothing and dispatches the
+        // second switch, whose pull then resolves its own ticket.
+        let failed = ui_state.consume_user_pull_failure();
+        assert_eq!(failed.resolved_switch_uid, None);
+        assert_eq!(failed.queued_switch_token, Some(second_token));
+        assert!(ui_state.post_user_pull_sync_pending());
+
+        let succeeded = ui_state.consume_user_pull_success(&second_uid);
+        assert_eq!(succeeded.resolved_switch_uid, Some(second_uid));
+        assert!(!ui_state.post_user_pull_sync_pending());
+    }
+
+    #[test]
+    fn finish_cancelled_auth_retirement_is_visible_to_concurrent_retry() {
+        use std::sync::{Arc, Barrier};
+
+        // Regression test for the cancelled-login race: retiring the
+        // cancelled attempt records its retirement before releasing the
+        // barrier, under the same lock `begin_auth` checks. A retry that
+        // wins admission therefore always observes the retirement, and the
+        // cancelled attempt's late completion is consumed as Cancelled
+        // rather than matching the retry.
+        for _ in 0..100 {
+            let ui_state = Arc::new(AppUiState::new());
+            let cancelled_request = login_request();
+            let retry_request = AuthRequest::Login {
+                email: "retry@example.com".to_owned(),
+                password: "retry-password".to_owned(),
+                facebook: false,
+            };
+            assert!(ui_state.begin_auth(cancelled_request.clone()));
+            let _ = ui_state.cancel_auth_attempt();
+
+            let barrier = Arc::new(Barrier::new(2));
+            let finisher = {
+                let ui_state = Arc::clone(&ui_state);
+                let barrier = Arc::clone(&barrier);
+                let request = cancelled_request.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    ui_state.finish_cancelled_auth(&request);
+                })
+            };
+            let beginner = {
+                let ui_state = Arc::clone(&ui_state);
+                let barrier = Arc::clone(&barrier);
+                let request = retry_request.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    while !ui_state.begin_auth(request.clone()) {
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            finisher.join().expect("finisher thread");
+            beginner.join().expect("beginner thread");
+
+            assert_eq!(
+                ui_state.take_auth_completion(&cancelled_request),
+                AuthCompletion::Cancelled
+            );
+            assert_eq!(
+                ui_state.take_auth_completion(&retry_request),
+                AuthCompletion::Active
+            );
+        }
     }
 
     #[test]

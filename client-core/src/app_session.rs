@@ -315,24 +315,38 @@ impl ProfileController {
                         error: String::new(),
                     });
                     let has_token = token.is_some();
+                    let generation = ui_state.profile_generation();
                     if has_token {
                         // The previous account is still installed until the pull
                         // finishes; defer library/notification sync and the
                         // add-on pull until then (see the UserPulledFromAPI
                         // handling in the event loop), so neither reads the
                         // outgoing account's key under the new local scope.
-                        ui_state
-                            .begin_post_user_pull_sync(ui_state.profile_generation(), switch_uid);
+                        ui_state.begin_post_user_pull_sync(generation, switch_uid);
                     }
-                    runtime.dispatch(RuntimeAction {
-                        field: None,
-                        action: match token {
-                            Some(token) => {
-                                Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) })
+                    match token {
+                        Some(token) => {
+                            // Serialize behind any in-flight user pull (e.g. a
+                            // refresh started before the switch): core reports
+                            // no request identity on completion, so the queued
+                            // pull is dispatched by the event loop only once
+                            // the in-flight completion has been consumed.
+                            if ui_state.try_claim_switch_user_pull(token.clone(), generation) {
+                                runtime.dispatch(RuntimeAction {
+                                    field: None,
+                                    action: Action::Ctx(ActionCtx::PullUserFromAPI {
+                                        token: Some(token),
+                                    }),
+                                });
                             }
-                            None => Action::Ctx(ActionCtx::Logout),
-                        },
-                    });
+                        }
+                        None => {
+                            runtime.dispatch(RuntimeAction {
+                                field: None,
+                                action: Action::Ctx(ActionCtx::Logout),
+                            });
+                        }
+                    }
                     drop(cancelled_auth);
                     if !has_token {
                         // Logout was dispatched first, so core installs the
@@ -1676,10 +1690,17 @@ pub(crate) fn dispatch_sync_now_actions(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: &AppUiState,
 ) {
-    ui_state.mark_sync_started();
     let has_auth = runtime
         .model()
         .is_ok_and(|model| model.ctx.profile.auth.is_some());
+    // Serialize user pulls behind the one in-flight pull: when busy, retain
+    // the whole refresh instead of dispatching; the event loop replays it
+    // once the in-flight completion is consumed.
+    if has_auth && !ui_state.try_claim_refresh_user_pull() {
+        ui_state.request_pending_sync();
+        return;
+    }
+    ui_state.mark_sync_started();
     let claim_addon_pull = ui_state.try_claim_standalone_addon_pull();
     for action in [
         claim_addon_pull.then_some(ActionCtx::PullAddonsFromAPI),

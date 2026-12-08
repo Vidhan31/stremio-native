@@ -1003,7 +1003,11 @@ fn handle_core_event(
 
     match &event {
         Event::UserPulledFromAPI { uid } => {
-            if ui_state.take_post_user_pull_sync(uid) {
+            // Completions are correlated with the one claimed pull: only the
+            // current switch's own pull may consume its ticket, so a refresh
+            // that started before the switch cannot resolve it early.
+            let outcome = ui_state.consume_user_pull_success(uid);
+            if outcome.resolved_switch_uid.is_some() {
                 tracing::debug!("profile account installed; starting deferred library sync");
                 for action in [ActionCtx::SyncLibraryWithAPI, ActionCtx::PullNotifications] {
                     runtime.dispatch(RuntimeAction {
@@ -1029,18 +1033,33 @@ fn handle_core_event(
                 // notification, and add-on components were dispatched
                 // above as part of resolving the switch; the remaining
                 // component is the user pull.
-                if ui_state.take_pending_sync() {
-                    ui_state.mark_sync_started();
-                    if runtime
+                if ui_state.take_pending_sync()
+                    && runtime
                         .model()
                         .is_ok_and(|model| model.ctx.profile.auth.is_some())
-                    {
+                {
+                    if ui_state.try_claim_refresh_user_pull() {
+                        ui_state.mark_sync_started();
                         runtime.dispatch(RuntimeAction {
                             field: Some(crate::app_model::AppModelField::Ctx),
                             action: Action::Ctx(ActionCtx::PullUserFromAPI { token: None }),
                         });
+                    } else {
+                        ui_state.request_pending_sync();
                     }
                 }
+            } else if outcome.completed_refresh
+                && outcome.queued_switch_token.is_none()
+                && ui_state.take_pending_sync()
+            {
+                // A refresh retained behind this one runs now.
+                crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
+            }
+            if let Some(token) = outcome.queued_switch_token {
+                runtime.dispatch(RuntimeAction {
+                    field: Some(crate::app_model::AppModelField::Ctx),
+                    action: Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) }),
+                });
             }
         }
         Event::UserLoggedOut { .. } => {
@@ -1058,6 +1077,15 @@ fn handle_core_event(
                     action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
                 });
             }
+            // A refresh pull under the outgoing account will be discarded
+            // by core without a completion; release its claim and dispatch
+            // any switch pull queued behind it.
+            if let Some(token) = ui_state.invalidate_inflight_refresh_user_pull() {
+                runtime.dispatch(RuntimeAction {
+                    field: Some(crate::app_model::AppModelField::Ctx),
+                    action: Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) }),
+                });
+            }
         }
         Event::UserAuthenticated { auth_request } => {
             match ui_state.take_auth_completion(auth_request) {
@@ -1073,6 +1101,16 @@ fn handle_core_event(
                         runtime.dispatch(RuntimeAction {
                             field: Some(crate::app_model::AppModelField::Ctx),
                             action: Action::Ctx(action),
+                        });
+                    }
+                    // The newly installed account supersedes any refresh pull
+                    // in flight for the previous one, whose completion core
+                    // will discard silently; release it and dispatch a
+                    // switch pull queued behind it.
+                    if let Some(token) = ui_state.invalidate_inflight_refresh_user_pull() {
+                        runtime.dispatch(RuntimeAction {
+                            field: Some(crate::app_model::AppModelField::Ctx),
+                            action: Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) }),
                         });
                     }
                 }
@@ -1106,10 +1144,15 @@ fn handle_core_event(
                 );
             }
             Event::UserPulledFromAPI { .. } => {
+                // Only the switch pull's own failure may consume its ticket:
+                // a refresh that started before the switch fails against the
+                // still-installed outgoing account and says nothing about
+                // the switch pull still to come.
+                let outcome = ui_state.consume_user_pull_failure();
                 // The pulled account was not installed, so no deferred sync may follow.
                 // Settle the add-on loading state here: no add-on pull will be
                 // dispatched for an account that was never installed.
-                if let Some(expected_uid) = ui_state.take_post_user_pull_sync_on_failure()
+                if let Some(expected_uid) = outcome.resolved_switch_uid
                     && ui_state.settle_profile_addons_sync()
                 {
                     // The runtime model still holds the outgoing account:
@@ -1127,6 +1170,18 @@ fn handle_core_event(
                     if ui_state.take_pending_sync() {
                         crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
                     }
+                } else if outcome.completed_refresh
+                    && outcome.queued_switch_token.is_none()
+                    && ui_state.take_pending_sync()
+                {
+                    // A refresh retained behind this one runs now.
+                    crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
+                }
+                if let Some(token) = outcome.queued_switch_token {
+                    runtime.dispatch(RuntimeAction {
+                        field: Some(crate::app_model::AppModelField::Ctx),
+                        action: Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) }),
+                    });
                 }
                 if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) {
                     tracing::debug!("ignored user pull while logged out");
@@ -1574,6 +1629,9 @@ mod tests {
         let generation = ui_state.advance_profile_generation();
         ui_state.begin_profile_addons_sync();
         ui_state.begin_post_user_pull_sync(generation, None);
+        assert!(
+            ui_state.try_claim_switch_user_pull(AuthKey("switch-token".to_owned()), generation)
+        );
 
         handle_core_event(
             &Event::Error {
