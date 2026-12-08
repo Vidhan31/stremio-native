@@ -425,7 +425,7 @@ impl PlaybackPriorityPolicy {
                 let mut hot = dynamic_hot_window(&ctx, bitrate_ratio).max(MIN_SEEK_HOT_PIECES);
                 let mut immediate = SEEK_IMMEDIATE_PIECES;
                 if ctx.consecutive_waits >= 3 {
-                    hot = (hot * 2).min(MAX_HOT_PIECES);
+                    hot = hot.saturating_mul(2).min(MAX_HOT_PIECES);
                     immediate = (immediate * 2).min(hot);
                     reason.push_str("-blocked-expand");
                 }
@@ -743,6 +743,17 @@ mod tests {
         let decision = PlaybackPriorityPolicy::decide(ctx);
 
         assert!(decision.hot_window_pieces > 48);
+    }
+
+    #[test]
+    fn blocked_seek_caps_extreme_bitrate_window_without_overflow() {
+        let mut ctx = base_context(PlaybackIntent::DirectSeek);
+        ctx.piece_length = 1;
+        ctx.bitrate_bytes_per_sec = Some(u64::MAX);
+        ctx.consecutive_waits = 3;
+        let decision = PlaybackPriorityPolicy::decide(ctx);
+
+        assert_eq!(decision.hot_window_pieces, MAX_HOT_PIECES);
     }
 
     #[test]

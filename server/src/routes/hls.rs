@@ -27,7 +27,7 @@ pub(crate) enum HlsPlaylistType {
 
 impl HlsPlaylistType {
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        let name = name.strip_suffix(".m3u8")?;
+        let name = strip_extension_ci(name, "m3u8")?;
         if let Some(audio) = name.strip_prefix("audio-") {
             audio.parse::<usize>().ok().map(Self::Audio)
         } else {
@@ -51,7 +51,7 @@ pub(crate) enum HlsSegmentTarget {
 
 impl HlsSegmentTarget {
     pub(crate) fn parse(segment: &str) -> Result<Self, AppError> {
-        let name = segment.strip_suffix(".ts").ok_or_else(|| {
+        let name = strip_extension_ci(segment, "ts").ok_or_else(|| {
             AppError::bad_request(format!("Invalid segment extension: {segment}"))
         })?;
 
@@ -882,11 +882,10 @@ pub(crate) async fn hls_v2_resource(
         return compat::unsupported("hlsv2 fMP4 media segments");
     }
 
-    if !has_extension_ci(&resource, "m3u8") {
+    let Some(track) = strip_extension_ci(&resource, "m3u8") else {
         return (StatusCode::NOT_FOUND, "HLS resource not found").into_response();
-    }
+    };
 
-    let track = resource.trim_end_matches(".m3u8");
     if track == "master" || track == "hls" {
         get_master_playlist(
             State(state),
@@ -1079,19 +1078,61 @@ fn has_extension_ci(path: &str, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
+fn strip_extension_ci<'a>(path: &'a str, ext: &str) -> Option<&'a str> {
+    let (name, extension) = path.rsplit_once('.')?;
+    extension.eq_ignore_ascii_case(ext).then_some(name)
+}
+
 fn legacy_stream_playlist(resource: &str) -> bool {
     has_extension_ci(resource, "m3u8")
         && (resource.starts_with("stream-") || resource.starts_with("stream-q-"))
 }
 
 fn hls_v2_segment_alias(resource: &str) -> Option<String> {
-    if !has_extension_ci(resource, "ts") {
-        return None;
+    let segment = strip_extension_ci(resource, "ts")?;
+    let segment = segment.strip_prefix("segment").unwrap_or(segment);
+    let index = segment.parse::<usize>().ok()?;
+    Some(format!("{index}.ts"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uppercase_playlist_extension_preserves_audio_track() {
+        assert_eq!(
+            HlsPlaylistType::parse("audio-12.M3U8"),
+            Some(HlsPlaylistType::Audio(12))
+        );
     }
-    let segment = resource.strip_prefix("segment").unwrap_or(resource);
-    if segment.trim_end_matches(".ts").parse::<usize>().is_ok() {
-        Some(segment.to_string())
-    } else {
-        None
+
+    #[test]
+    fn uppercase_segment_extension_preserves_audio_indices() {
+        assert_eq!(
+            HlsSegmentTarget::parse("audio-3-17.TS").expect("valid audio segment"),
+            HlsSegmentTarget::Audio {
+                track_idx: 3,
+                seg_idx: 17,
+            }
+        );
+        assert_eq!(
+            HlsSegmentTarget::parse("0.TS").expect("valid video segment"),
+            HlsSegmentTarget::Video(0)
+        );
+    }
+
+    #[test]
+    fn uppercase_v2_aliases_are_canonicalized_for_segment_lookup() {
+        assert_eq!(
+            hls_v2_segment_alias("segment0.TS"),
+            Some("0.ts".to_string())
+        );
+    }
+
+    #[test]
+    fn uppercase_master_playlist_extension_strips_for_routing() {
+        assert_eq!(strip_extension_ci("hls.M3U8", "m3u8"), Some("hls"));
+        assert_eq!(strip_extension_ci("master.M3U8", "m3u8"), Some("master"));
     }
 }
