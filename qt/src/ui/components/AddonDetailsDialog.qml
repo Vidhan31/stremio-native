@@ -11,6 +11,8 @@ T.Popup {
     modal: true
     anchors.centerIn: T.Overlay.overlay
     width: Math.min(540, parent ? parent.width - Theme.spaceXl * 2 : 540)
+    height: Math.min(contentItem.implicitHeight + padding * 2, parent ? parent.height - Theme.spaceXl * 2 : contentItem.implicitHeight
+                                                                        + padding * 2)
     padding: Theme.spaceXl
     closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutside
 
@@ -127,152 +129,165 @@ T.Popup {
         }
 
         // Addon details preview
-        ColumnLayout {
+        Flickable {
+            visible: AddonsController.detailsHasAddon
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            implicitHeight: Math.min(detailsContent.implicitHeight, 300)
+            contentHeight: detailsContent.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            ColumnLayout {
+                id: detailsContent
+
+                width: parent.width
+                spacing: Theme.spaceMd
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceLg
+
+                    Rectangle {
+                        Layout.preferredWidth: 64
+                        Layout.preferredHeight: 64
+                        radius: Theme.radiusMd
+                        color: Theme.controlBackground
+                        border.color: Theme.border
+                        border.width: 1
+                        clip: true
+
+                        Image {
+                            id: detailsLogoImage
+
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            source: AddonsController.detailsLogoSource
+                            fillMode: Image.PreserveAspectFit
+                            asynchronous: true
+                        }
+
+                        AppIcon {
+                            anchors.centerIn: parent
+                            iconName: "addons"
+                            iconSize: 28
+                            tintColor: Theme.textMuted
+                            visible: detailsLogoImage.status !== Image.Ready
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceXxs
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: Theme.spaceSm
+
+                            Text {
+                                text: AddonsController.detailsName
+                                color: Theme.textPrimary
+                                font.family: Theme.fontFamily
+                                font.pixelSize: Theme.fontH2
+                                font.weight: Font.Bold
+                                elide: Text.ElideRight
+                                Layout.maximumWidth: 300
+                            }
+
+                            Rectangle {
+                                visible: AddonsController.detailsVersion.length > 0
+                                implicitWidth: detailsVersionText.implicitWidth + Theme.spaceSm * 2
+                                implicitHeight: 22
+                                radius: Theme.radiusSm
+                                color: Theme.controlBackground
+                                border.color: Theme.border
+                                border.width: 1
+
+                                Text {
+                                    id: detailsVersionText
+
+                                    anchors.centerIn: parent
+                                    text: AddonsController.detailsVersion
+                                    color: Theme.textSecondary
+                                    font.family: Theme.fontFamily
+                                    font.pixelSize: Theme.fontMicro
+                                    font.weight: Font.Medium
+                                }
+                            }
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: AddonsController.detailsTypesLabel
+                            color: Theme.textSecondary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontCaption
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: AddonsController.detailsDescription.length > 0
+                    text: AddonsController.detailsDescription
+                    textFormat: Text.PlainText
+                    color: Theme.textMuted
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontBody
+                    wrapMode: Text.WordWrap
+                }
+
+                Rectangle {
+                    visible: AddonsController.detailsConfigurationRequired
+                    Layout.fillWidth: true
+                    implicitHeight: configNoticeText.implicitHeight + Theme.spaceSm * 2
+                    radius: Theme.radiusSm
+                    color: Theme.surface
+                    border.color: Theme.warning
+                    border.width: 1
+
+                    Text {
+                        id: configNoticeText
+
+                        anchors.fill: parent
+                        anchors.margins: Theme.spaceSm
+                        text: qsTr("This addon requires configuration before use.")
+                        color: Theme.warning
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+        }
+
+        RowLayout {
             visible: AddonsController.detailsHasAddon
             Layout.fillWidth: true
             spacing: Theme.spaceMd
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.spaceLg
-
-                Rectangle {
-                    Layout.preferredWidth: 64
-                    Layout.preferredHeight: 64
-                    radius: Theme.radiusMd
-                    color: Theme.controlBackground
-                    border.color: Theme.border
-                    border.width: 1
-                    clip: true
-
-                    Image {
-                        id: detailsLogoImage
-
-                        anchors.fill: parent
-                        anchors.margins: 6
-                        source: AddonsController.detailsLogoSource
-                        fillMode: Image.PreserveAspectFit
-                        asynchronous: true
-                    }
-
-                    AppIcon {
-                        anchors.centerIn: parent
-                        iconName: "addons"
-                        iconSize: 28
-                        tintColor: Theme.textMuted
-                        visible: detailsLogoImage.status !== Image.Ready
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: Theme.spaceXxs
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.spaceSm
-
-                        Text {
-                            text: AddonsController.detailsName
-                            color: Theme.textPrimary
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.fontH2
-                            font.weight: Font.Bold
-                            elide: Text.ElideRight
-                            Layout.maximumWidth: 300
-                        }
-
-                        Rectangle {
-                            visible: AddonsController.detailsVersion.length > 0
-                            implicitWidth: detailsVersionText.implicitWidth + Theme.spaceSm * 2
-                            implicitHeight: 22
-                            radius: Theme.radiusSm
-                            color: Theme.controlBackground
-                            border.color: Theme.border
-                            border.width: 1
-
-                            Text {
-                                id: detailsVersionText
-
-                                anchors.centerIn: parent
-                                text: AddonsController.detailsVersion
-                                color: Theme.textSecondary
-                                font.family: Theme.fontFamily
-                                font.pixelSize: Theme.fontMicro
-                                font.weight: Font.Medium
-                            }
-                        }
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: AddonsController.detailsTypesLabel
-                        color: Theme.textSecondary
-                        font.family: Theme.fontFamily
-                        font.pixelSize: Theme.fontCaption
-                        elide: Text.ElideRight
-                    }
-                }
+            AppButton {
+                visible: AddonsController.detailsConfigurable
+                variant: "secondary"
+                iconName: "settings"
+                text: qsTr("Configure")
+                onClicked: AddonsController.configureAddon(AddonsController.detailsConfigurationUrl)
             }
 
-            Text {
+            Item {
                 Layout.fillWidth: true
-                visible: AddonsController.detailsDescription.length > 0
-                text: AddonsController.detailsDescription
-                color: Theme.textMuted
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontBody
-                wrapMode: Text.WordWrap
             }
 
-            Rectangle {
-                visible: AddonsController.detailsConfigurationRequired
-                Layout.fillWidth: true
-                implicitHeight: configNoticeText.implicitHeight + Theme.spaceSm * 2
-                radius: Theme.radiusSm
-                color: Theme.surface
-                border.color: Theme.warning
-                border.width: 1
-
-                Text {
-                    id: configNoticeText
-
-                    anchors.fill: parent
-                    anchors.margins: Theme.spaceSm
-                    text: qsTr("This addon requires configuration before use.")
-                    color: Theme.warning
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontCaption
-                    wrapMode: Text.WordWrap
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.spaceMd
-
-                AppButton {
-                    visible: AddonsController.detailsConfigurable
-                    variant: "secondary"
-                    iconName: "settings"
-                    text: qsTr("Configure")
-                    onClicked: AddonsController.configureAddon(AddonsController.detailsConfigurationUrl)
-                }
-
-                Item {
-                    Layout.fillWidth: true
-                }
-
-                AppButton {
-                    variant: AddonsController.detailsIsInstalled ? "danger" : "primary"
-                    enabled: !AddonsController.detailsIsInstalled || !AddonsController.detailsProtectedAddon
-                    text: AddonsController.detailsIsInstalled ? qsTr("Uninstall") : qsTr("Install")
-                    onClicked: {
-                        if (AddonsController.detailsIsInstalled) {
-                            AddonsController.uninstallAddon(AddonsController.detailsTransportUrl);
-                        } else {
-                            AddonsController.installAddon(AddonsController.detailsTransportUrl);
-                        }
+            AppButton {
+                variant: AddonsController.detailsIsInstalled ? "danger" : "primary"
+                enabled: !AddonsController.detailsIsInstalled || !AddonsController.detailsProtectedAddon
+                text: AddonsController.detailsIsInstalled ? qsTr("Uninstall") : qsTr("Install")
+                onClicked: {
+                    if (AddonsController.detailsIsInstalled) {
+                        AddonsController.uninstallAddon(AddonsController.detailsTransportUrl);
+                    } else {
+                        AddonsController.installAddon(AddonsController.detailsTransportUrl);
                     }
                 }
             }

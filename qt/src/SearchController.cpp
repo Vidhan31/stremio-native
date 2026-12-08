@@ -55,18 +55,7 @@ BoardSectionModel* SearchController::resultsModel() const {
 }
 
 void SearchController::editQuery(const QString& query) {
-    if (m_query != query) {
-        m_query = query;
-        emit queryChanged();
-    }
-    if (m_bridge.isNull()) {
-        return;
-    }
-    const QByteArray utf8 = query.toUtf8();
-    m_bridge->withActiveSession([&utf8](const auto& session) { session.search_query_edited(toRustStr(utf8)); });
-}
-
-void SearchController::submitSearch(const QString& query) {
+    ++m_queryGeneration;
     if (m_query != query) {
         m_query = query;
         emit queryChanged();
@@ -77,10 +66,30 @@ void SearchController::submitSearch(const QString& query) {
         return;
     }
     const QByteArray utf8 = query.toUtf8();
-    m_bridge->withActiveSession([&utf8](const auto& session) { session.search_submit(toRustStr(utf8)); });
+    const auto generation = m_queryGeneration;
+    m_bridge->withActiveSession(
+        [&utf8, generation](const auto& session) { session.search_query_edited(toRustStr(utf8), generation); });
+}
+
+void SearchController::submitSearch(const QString& query) {
+    ++m_queryGeneration;
+    if (m_query != query) {
+        m_query = query;
+        emit queryChanged();
+    }
+    m_suggestionsModel->clear();
+    emit suggestionsChanged();
+    if (m_bridge.isNull()) {
+        return;
+    }
+    const QByteArray utf8 = query.toUtf8();
+    const auto generation = m_queryGeneration;
+    m_bridge->withActiveSession(
+        [&utf8, generation](const auto& session) { session.search_submit(toRustStr(utf8), generation); });
 }
 
 void SearchController::openItem(const QString& mediaId, const QString& mediaType, const QString& videoId) {
+    ++m_queryGeneration;
     m_suggestionsModel->clear();
     emit suggestionsChanged();
     if (m_bridge.isNull()) {
@@ -89,8 +98,9 @@ void SearchController::openItem(const QString& mediaId, const QString& mediaType
     const QByteArray idUtf8 = mediaId.toUtf8();
     const QByteArray typeUtf8 = mediaType.toUtf8();
     const QByteArray vidUtf8 = videoId.toUtf8();
-    m_bridge->withActiveSession([&idUtf8, &typeUtf8, &vidUtf8](const auto& session) {
-        session.search_open_item(toRustStr(idUtf8), toRustStr(typeUtf8), toRustStr(vidUtf8));
+    const auto generation = m_queryGeneration;
+    m_bridge->withActiveSession([&idUtf8, &typeUtf8, &vidUtf8, generation](const auto& session) {
+        session.search_open_item(toRustStr(idUtf8), toRustStr(typeUtf8), toRustStr(vidUtf8), generation);
     });
 }
 
@@ -109,6 +119,19 @@ void SearchController::clearSuggestions() {
 }
 
 void SearchController::handleLocalSynced(const QVector<SearchSuggestionEntry>& suggestions) {
+    if (suggestions.isEmpty()) {
+        return;
+    }
+    const auto& query = suggestions.constFirst().query;
+    const auto generation = suggestions.constFirst().generation;
+    if (query != m_query || generation != m_queryGeneration) {
+        return;
+    }
+    for (const auto& suggestion : suggestions) {
+        if (suggestion.query != query || suggestion.generation != generation) {
+            return;
+        }
+    }
     m_suggestionsModel->setSuggestions(suggestions);
     emit suggestionsChanged();
 }
@@ -130,6 +153,7 @@ void SearchController::handleResultsSynced(const SearchResultsSyncState& state) 
 }
 
 void SearchController::handleProfileSwitchedCleanup() {
+    ++m_queryGeneration;
     m_query.clear();
     m_submittedQuery.clear();
     m_catalogCount = 0;

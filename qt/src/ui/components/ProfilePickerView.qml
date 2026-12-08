@@ -14,6 +14,7 @@ Rectangle {
     property string pendingProfileName: ""
     property string pendingProfileRole: "Standard"
     property bool pendingProfileHasPin: false
+    property double activeManagerOperationId: 0
     readonly property list<string> roleOptions: ["Standard", "Kids", "Owner"]
 
     visible: ProfilePickerController.open
@@ -32,6 +33,7 @@ Rectangle {
 
     function resetToPick(): void {
         profilePickerViewRoot.mode = "pick";
+        profilePickerViewRoot.activeManagerOperationId = 0;
         pinInput.clearInput();
         createNameInput.clearInput();
         createPinInput.clearInput();
@@ -41,6 +43,38 @@ Rectangle {
         editOwnerPinInput.clearInput();
         editClearPinCheck.checked = false;
         ProfilePickerController.clearError();
+    }
+
+    function enterMode(nextMode: string): void {
+        profilePickerViewRoot.activeManagerOperationId = 0;
+        profilePickerViewRoot.mode = nextMode;
+    }
+
+    function submitCreateProfile(): void {
+        ProfilePickerController.createProfile(createNameInput.text, createRoleCombo.currentText, createPinInput.text,
+                                              createOwnerPinInput.text);
+        const operationId = ProfilePickerController.lastSubmittedOperationId;
+        if (operationId !== 0) {
+            profilePickerViewRoot.activeManagerOperationId = operationId;
+        }
+    }
+
+    function submitUpdateProfile(): void {
+        ProfilePickerController.updateProfile(profilePickerViewRoot.pendingProfileId, editNameInput.text,
+                                              editRoleCombo.currentText, editNewPinInput.text, editClearPinCheck.checked,
+                                              editOwnerPinInput.text);
+        const operationId = ProfilePickerController.lastSubmittedOperationId;
+        if (operationId !== 0) {
+            profilePickerViewRoot.activeManagerOperationId = operationId;
+        }
+    }
+
+    function submitDeleteProfile(): void {
+        ProfilePickerController.deleteProfile(profilePickerViewRoot.pendingProfileId, editOwnerPinInput.text);
+        const operationId = ProfilePickerController.lastSubmittedOperationId;
+        if (operationId !== 0) {
+            profilePickerViewRoot.activeManagerOperationId = operationId;
+        }
     }
 
     Connections {
@@ -55,7 +89,10 @@ Rectangle {
 
         function onManagerMessageChanged(): void {
             if (ProfilePickerController.managerIsSuccess && (profilePickerViewRoot.mode === "create"
-                                                             || profilePickerViewRoot.mode === "edit")) {
+                                                             || profilePickerViewRoot.mode === "edit")
+                    && profilePickerViewRoot.activeManagerOperationId !== 0
+                    && ProfilePickerController.managerMessageOperationId
+                    === profilePickerViewRoot.activeManagerOperationId) {
                 profilePickerViewRoot.resetToPick();
             }
         }
@@ -208,7 +245,7 @@ Rectangle {
                             if (profileTile.hasPin) {
                                 profilePickerViewRoot.pendingProfileId = profileTile.profileId;
                                 profilePickerViewRoot.pendingProfileName = profileTile.name;
-                                profilePickerViewRoot.mode = "pin";
+                                profilePickerViewRoot.enterMode("pin");
                                 pinInput.clearInput();
                                 pinInput.forceInputFocus();
                             } else {
@@ -277,7 +314,7 @@ Rectangle {
                                     editNewPinInput.clearInput();
                                     editOwnerPinInput.clearInput();
                                     editClearPinCheck.checked = false;
-                                    profilePickerViewRoot.mode = "edit";
+                                    profilePickerViewRoot.enterMode("edit");
                                     editNameInput.forceInputFocus();
                                 }
                             }
@@ -298,7 +335,7 @@ Rectangle {
                         createPinInput.clearInput();
                         createOwnerPinInput.clearInput();
                         createRoleCombo.currentIndex = 0;
-                        profilePickerViewRoot.mode = "create";
+                        profilePickerViewRoot.enterMode("create");
                         createNameInput.forceInputFocus();
                     }
                 }
@@ -393,8 +430,7 @@ Rectangle {
                     label: qsTr("Owner PIN (required to authorize)")
                     placeholderText: qsTr("Enter Owner PIN")
                     isPassword: true
-                    onSubmitted: ProfilePickerController.createProfile(createNameInput.text, createRoleCombo.currentText,
-                                                                       createPinInput.text, createOwnerPinInput.text)
+                    onSubmitted: profilePickerViewRoot.submitCreateProfile()
                 }
 
                 RowLayout {
@@ -415,9 +451,7 @@ Rectangle {
                         Layout.fillWidth: true
                         variant: "primary"
                         text: qsTr("Create Profile")
-                        onClicked: ProfilePickerController.createProfile(createNameInput.text,
-                                                                         createRoleCombo.currentText,
-                                                                         createPinInput.text, createOwnerPinInput.text)
+                        onClicked: profilePickerViewRoot.submitCreateProfile()
                     }
                 }
             }
@@ -481,10 +515,7 @@ Rectangle {
                     label: qsTr("Owner PIN (required to save or delete)")
                     placeholderText: qsTr("Enter Owner PIN")
                     isPassword: true
-                    onSubmitted: ProfilePickerController.updateProfile(profilePickerViewRoot.pendingProfileId,
-                                                                       editNameInput.text, editRoleCombo.currentText,
-                                                                       editNewPinInput.text, editClearPinCheck.checked,
-                                                                       editOwnerPinInput.text)
+                    onSubmitted: profilePickerViewRoot.submitUpdateProfile()
                 }
 
                 RowLayout {
@@ -506,18 +537,14 @@ Rectangle {
                         Layout.fillWidth: true
                         variant: "danger"
                         text: qsTr("Delete")
-                        onClicked: ProfilePickerController.deleteProfile(profilePickerViewRoot.pendingProfileId,
-                                                                         editOwnerPinInput.text)
+                        onClicked: profilePickerViewRoot.submitDeleteProfile()
                     }
 
                     AppButton {
                         Layout.fillWidth: true
                         variant: "primary"
                         text: qsTr("Save")
-                        onClicked: ProfilePickerController.updateProfile(profilePickerViewRoot.pendingProfileId,
-                                                                         editNameInput.text, editRoleCombo.currentText,
-                                                                         editNewPinInput.text, editClearPinCheck.checked,
-                                                                         editOwnerPinInput.text)
+                        onClicked: profilePickerViewRoot.submitUpdateProfile()
                     }
                 }
             }

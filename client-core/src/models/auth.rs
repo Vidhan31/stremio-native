@@ -154,13 +154,19 @@ impl AuthController {
                 .emit(UiEvent::AuthError("Please enter your password".to_owned()));
             return;
         }
-        self.ui_state.set_guest_mode(false);
         let request = AuthRequest::Login {
             email: email.to_owned(),
             password: password.to_owned(),
             facebook: false,
         };
-        self.ui_state.begin_auth(request.clone());
+        if !self.ui_state.begin_auth(request.clone()) {
+            self.ui.emit(UiEvent::AuthError(
+                "A sign-in is already in progress or still finishing. Please wait before trying again."
+                    .to_owned(),
+            ));
+            return;
+        }
+        self.ui_state.set_guest_mode(false);
         self.ui.emit(UiEvent::AuthLoading(true));
         let rt = Arc::clone(&self.runtime);
         tokio::spawn(async move {
@@ -208,7 +214,6 @@ impl AuthController {
             ));
             return;
         }
-        self.ui_state.set_guest_mode(false);
         let request = AuthRequest::Register {
             email: email.to_owned(),
             password: password.to_owned(),
@@ -219,7 +224,14 @@ impl AuthController {
                 from: Some("desktop".to_owned()),
             },
         };
-        self.ui_state.begin_auth(request.clone());
+        if !self.ui_state.begin_auth(request.clone()) {
+            self.ui.emit(UiEvent::AuthError(
+                "A sign-in is already in progress or still finishing. Please wait before trying again."
+                    .to_owned(),
+            ));
+            return;
+        }
+        self.ui_state.set_guest_mode(false);
         self.ui.emit(UiEvent::AuthLoading(true));
         let rt = Arc::clone(&self.runtime);
         tokio::spawn(async move {
@@ -236,8 +248,7 @@ impl AuthController {
         let login_url = format!("{STREMIO_URL}/login-fb/{state}");
 
         self.ui_state.set_guest_mode(false);
-        self.ui_state.cancel_pending_auth();
-        self.ui_state.set_auth_cancelled(false);
+        self.ui_state.cancel_auth_attempt();
         self.ui.emit(UiEvent::AuthLoading(true));
 
         if let Err(error) = open::that(&login_url) {
@@ -279,7 +290,13 @@ impl AuthController {
                     password: response.user.login_token,
                     facebook: true,
                 };
-                ui_state.begin_auth(request.clone());
+                if !ui_state.begin_auth(request.clone()) {
+                    ui.emit(UiEvent::AuthError(
+                        "A sign-in is already in progress or still finishing. Please wait before trying again."
+                            .to_owned(),
+                    ));
+                    return;
+                }
                 runtime.dispatch(RuntimeAction {
                     field: None,
                     action: Action::Ctx(ActionCtx::Authenticate(request)),
@@ -301,8 +318,7 @@ impl AuthController {
         let login_url = format!("{STREMIO_URL}/login-apple/{state}");
 
         self.ui_state.set_guest_mode(false);
-        self.ui_state.cancel_pending_auth();
-        self.ui_state.set_auth_cancelled(false);
+        self.ui_state.cancel_auth_attempt();
         self.ui.emit(UiEvent::AuthLoading(true));
 
         if let Err(error) = open::that(&login_url) {
@@ -345,7 +361,13 @@ impl AuthController {
                     email: response.user.email,
                     name: response.user.name,
                 };
-                ui_state.begin_auth(request.clone());
+                if !ui_state.begin_auth(request.clone()) {
+                    ui.emit(UiEvent::AuthError(
+                        "A sign-in is already in progress or still finishing. Please wait before trying again."
+                            .to_owned(),
+                    ));
+                    return;
+                }
                 runtime.dispatch(RuntimeAction {
                     field: None,
                     action: Action::Ctx(ActionCtx::Authenticate(request)),
@@ -363,8 +385,7 @@ impl AuthController {
 
     pub fn cancel_auth(&self) {
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
-        self.ui_state.cancel_pending_auth();
-        self.ui_state.set_auth_cancelled(true);
+        self.ui_state.cancel_auth_attempt();
         self.ui.emit(UiEvent::AuthLoading(false));
         self.ui.emit(UiEvent::Loading(false));
     }
@@ -394,9 +415,8 @@ impl AuthController {
         let rt = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
-        self.ui_state.cancel_pending_auth();
+        self.ui_state.cancel_auth_attempt();
         self.ui_state.set_guest_mode(false);
-        self.ui_state.set_auth_cancelled(false);
         tokio::spawn(async move {
             rt.dispatch(RuntimeAction {
                 field: None,
@@ -408,8 +428,7 @@ impl AuthController {
 
     pub fn guest_login(&self) {
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
-        self.ui_state.cancel_pending_auth();
-        self.ui_state.set_auth_cancelled(true);
+        self.ui_state.cancel_auth_attempt();
         self.ui_state.set_guest_mode(true);
         self.ui.emit(UiEvent::GuestLogin);
     }
@@ -547,14 +566,12 @@ mod tests {
     }
 
     #[test]
-    fn cancel_and_guest_update_cancellation_and_guest_flags() {
+    fn cancel_and_guest_update_guest_state() {
         let (controller, events, ui_state) = make_controller();
         controller.cancel_auth();
-        assert!(ui_state.auth_cancelled());
 
         controller.guest_login();
         assert!(ui_state.guest_mode());
-        assert!(ui_state.auth_cancelled());
 
         let recorded = events
             .lock()
@@ -576,8 +593,14 @@ mod tests {
             password: "secret".to_owned(),
             facebook: false,
         };
-        assert!(ui_state.take_matching_auth(&matching));
-        assert!(!ui_state.take_matching_auth(&matching));
+        assert_eq!(
+            ui_state.take_auth_completion(&matching),
+            crate::ui_state::AuthCompletion::Active
+        );
+        assert_eq!(
+            ui_state.take_auth_completion(&matching),
+            crate::ui_state::AuthCompletion::Stale
+        );
     }
 
     #[tokio::test]
@@ -593,7 +616,10 @@ mod tests {
             password: "secret".to_owned(),
             facebook: false,
         };
-        assert!(!ui_state.take_matching_auth(&matching));
+        assert_eq!(
+            ui_state.take_auth_completion(&matching),
+            crate::ui_state::AuthCompletion::Cancelled
+        );
     }
 
     #[test]

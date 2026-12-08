@@ -340,14 +340,8 @@ void AddonsController::configureAddon(const QString& configurationUrl) {
     });
 }
 
-void AddonsController::shareAddon(const QString& transportUrl) {
-    if (m_bridge.isNull() || transportUrl.trimmed().isEmpty()) {
-        return;
-    }
-    const QByteArray urlUtf8 = transportUrl.trimmed().toUtf8();
-    m_bridge->withActiveSession([&urlUtf8](const auto& session) {
-        session.addons_share(rust::Str(urlUtf8.constData(), static_cast<size_t>(urlUtf8.size())));
-    });
+bool AddonsController::shareAddon(const QString& transportUrl) {
+    return !m_bridge.isNull() && m_bridge->copyTextToClipboard(transportUrl.trimmed());
 }
 
 void AddonsController::shareSocial(const QString& platform, const QString& transportUrl) {

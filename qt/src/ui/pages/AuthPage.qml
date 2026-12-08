@@ -46,6 +46,9 @@ Rectangle {
         function onSubmissionCompleted(): void {
             authPageRoot.localValidationError = "";
             authPageRoot.clearFormSecrets();
+            authPageRoot.tosAccepted = false;
+            authPageRoot.privacyAccepted = false;
+            authPageRoot.marketingAccepted = false;
         }
     }
 

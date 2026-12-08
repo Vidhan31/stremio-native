@@ -68,6 +68,7 @@ struct BoardSectionEntry {
 };
 
 struct BoardSyncState {
+    bool firstSyncComplete = false;
     bool showServerWarning = false;
     QVector<MediaCardEntry> continueWatching;
     QVector<BoardSectionEntry> sections;
@@ -175,6 +176,7 @@ struct DetailsSyncState {
     QVector<int> seasons;
     int activeSeason = -1;
     int activeEpisodeIdx = -1;
+    QString activeEpisodeId;
     bool hasEpisodes = false;
     QVector<EpisodeEntry> episodes;
     std::uint64_t filterRevision = 0;
@@ -216,6 +218,8 @@ struct SearchSuggestionEntry {
     QString title;
     QString releaseInfo;
     QString posterUrl;
+    QString query;
+    std::uint64_t generation = 0;
 };
 
 struct SearchResultsSyncState {

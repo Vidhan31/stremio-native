@@ -172,7 +172,7 @@ Item {
                 id: addonsListView
 
                 anchors.fill: parent
-                visible: addonsListView.count > 0
+                visible: addonsListView.count > 0 || AddonsController.hasNextPage
                 model: AddonsController.itemsModel
                 spacing: Theme.spaceMd
                 clip: true
@@ -356,6 +356,7 @@ Item {
                                 Layout.fillWidth: true
                                 visible: addonCard.description.length > 0
                                 text: addonCard.description
+                                textFormat: Text.PlainText
                                 color: Theme.textMuted
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontBody
@@ -482,7 +483,7 @@ Item {
         id: addonShareDialog
 
         useCustomHandlers: true
-        onCopyRequested: AddonsController.shareAddon(addonShareDialog.shareUrl)
+        onCopyRequested: addonShareDialog.copySucceeded = AddonsController.shareAddon(addonShareDialog.shareUrl)
         onSocialShareRequested: platform => AddonsController.shareSocial(platform, addonShareDialog.shareUrl)
     }
 }

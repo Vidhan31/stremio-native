@@ -45,9 +45,11 @@ class DetailsController final : public QObject {
     Q_PROPERTY(bool isWatched READ isWatched NOTIFY flagsChanged FINAL)
     Q_PROPERTY(bool notificationsEnabled READ notificationsEnabled NOTIFY flagsChanged FINAL)
     Q_PROPERTY(bool isSeries READ isSeries NOTIFY detailsChanged FINAL)
+    Q_PROPERTY(bool routeReset READ routeReset NOTIFY detailsChanged FINAL)
     Q_PROPERTY(QList<int> seasons READ seasons NOTIFY detailsChanged FINAL)
     Q_PROPERTY(int activeSeason READ activeSeason NOTIFY seasonChanged FINAL)
     Q_PROPERTY(int activeEpisodeIdx READ activeEpisodeIdx NOTIFY detailsChanged FINAL)
+    Q_PROPERTY(QString activeEpisodeId READ activeEpisodeId NOTIFY detailsChanged FINAL)
     Q_PROPERTY(int streamLoadingCount READ streamLoadingCount NOTIFY streamsChanged FINAL)
     Q_PROPERTY(QStringList providers READ providers NOTIFY streamsChanged FINAL)
     Q_PROPERTY(QString activeProvider READ activeProvider NOTIFY streamsChanged FINAL)
@@ -89,9 +91,11 @@ public:
     bool isWatched() const;
     bool notificationsEnabled() const;
     bool isSeries() const;
+    bool routeReset() const;
     QList<int> seasons() const;
     int activeSeason() const;
     int activeEpisodeIdx() const;
+    QString activeEpisodeId() const;
     int streamLoadingCount() const;
     QStringList providers() const;
     QString activeProvider() const;
@@ -113,12 +117,12 @@ public:
     Q_INVOKABLE void setNotificationsEnabled(bool enabled);
     Q_INVOKABLE void selectSeason(int season);
     Q_INVOKABLE void stepSeason(int direction);
-    Q_INVOKABLE void selectEpisode(int episodeIdx, const QString& videoId);
+    Q_INVOKABLE void selectEpisode(const QString& videoId);
     Q_INVOKABLE void selectManualEpisode(int season, int episode);
     Q_INVOKABLE void setEpisodeSearch(const QString& query);
     Q_INVOKABLE void toggleEpisodeWatched(const QString& videoId);
     Q_INVOKABLE void toggleSeasonWatched(int season);
-    Q_INVOKABLE void copyShareLink();
+    Q_INVOKABLE bool copyShareLink();
     Q_INVOKABLE void shareSocial(const QString& platform);
     Q_INVOKABLE void playTrailer();
     Q_INVOKABLE void playStream(const QString& streamId);

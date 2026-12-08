@@ -7,6 +7,8 @@
 #include <QByteArray>
 #include <QRegularExpression>
 
+#include <utility>
+
 namespace stremio::qt {
 
 ProfilePickerController::ProfilePickerController(BridgeClient* bridge, QObject* parent)
@@ -44,6 +46,14 @@ bool ProfilePickerController::managerIsSuccess() const {
 
 bool ProfilePickerController::managerIsWarning() const {
     return m_managerIsWarning;
+}
+
+quint64 ProfilePickerController::managerMessageOperationId() const {
+    return m_managerMessageOperationId;
+}
+
+quint64 ProfilePickerController::lastSubmittedOperationId() const {
+    return m_lastSubmittedOperationId;
 }
 
 QString ProfilePickerController::selectedProfileId() const {
@@ -94,7 +104,8 @@ void ProfilePickerController::selectProfile(const QString& profileId, const QStr
 
 void ProfilePickerController::createProfile(const QString& name, const QString& role, const QString& profilePin,
                                             const QString& ownerPin) {
-    if (m_bridge.isNull()) {
+    const quint64 operationId = beginManagerOperation();
+    if (operationId == 0) {
         return;
     }
     clearManagerMessage();
@@ -102,14 +113,18 @@ void ProfilePickerController::createProfile(const QString& name, const QString& 
     const QByteArray roleUtf8 = role.toUtf8();
     const QByteArray pinUtf8 = profilePin.toUtf8();
     const QByteArray ownerPinUtf8 = ownerPin.toUtf8();
-    m_bridge->withActiveSession([&](const auto& session) {
-        session.create_profile(toRustStr(nameUtf8), toRustStr(roleUtf8), toRustStr(pinUtf8), toRustStr(ownerPinUtf8));
-    });
+    if (!m_bridge->withActiveSession([&](const auto& session) {
+            session.create_profile(toRustStr(nameUtf8), toRustStr(roleUtf8), toRustStr(pinUtf8),
+                                   toRustStr(ownerPinUtf8));
+        })) {
+        clearPendingManagerOperation();
+    }
 }
 
 void ProfilePickerController::updateProfile(const QString& profileId, const QString& name, const QString& role,
                                             const QString& newPin, bool clearPin, const QString& ownerPin) {
-    if (m_bridge.isNull()) {
+    const quint64 operationId = beginManagerOperation();
+    if (operationId == 0) {
         return;
     }
     clearManagerMessage();
@@ -117,6 +132,8 @@ void ProfilePickerController::updateProfile(const QString& profileId, const QStr
     if (!clearPin && !newPin.isEmpty() && !validPin.match(newPin).hasMatch()) {
         m_managerMessage = tr("PIN must contain between 4 and 12 digits");
         m_managerIsSuccess = false;
+        m_managerMessageOperationId = 0;
+        clearPendingManagerOperation();
         emit managerMessageChanged();
         return;
     }
@@ -125,21 +142,26 @@ void ProfilePickerController::updateProfile(const QString& profileId, const QStr
     const QByteArray roleUtf8 = role.toUtf8();
     const QByteArray pinUtf8 = newPin.toUtf8();
     const QByteArray ownerPinUtf8 = ownerPin.toUtf8();
-    m_bridge->withActiveSession([&](const auto& session) {
-        session.update_profile(toRustStr(idUtf8), toRustStr(nameUtf8), toRustStr(roleUtf8), toRustStr(pinUtf8),
-                               clearPin, toRustStr(ownerPinUtf8));
-    });
+    if (!m_bridge->withActiveSession([&](const auto& session) {
+            session.update_profile(toRustStr(idUtf8), toRustStr(nameUtf8), toRustStr(roleUtf8), toRustStr(pinUtf8),
+                                   clearPin, toRustStr(ownerPinUtf8));
+        })) {
+        clearPendingManagerOperation();
+    }
 }
 
 void ProfilePickerController::deleteProfile(const QString& profileId, const QString& ownerPin) {
-    if (m_bridge.isNull()) {
+    const quint64 operationId = beginManagerOperation();
+    if (operationId == 0) {
         return;
     }
     clearManagerMessage();
     const QByteArray idUtf8 = profileId.toUtf8();
     const QByteArray ownerPinUtf8 = ownerPin.toUtf8();
-    m_bridge->withActiveSession(
-        [&](const auto& session) { session.delete_profile(toRustStr(idUtf8), toRustStr(ownerPinUtf8)); });
+    if (!m_bridge->withActiveSession(
+            [&](const auto& session) { session.delete_profile(toRustStr(idUtf8), toRustStr(ownerPinUtf8)); })) {
+        clearPendingManagerOperation();
+    }
 }
 
 void ProfilePickerController::clearError() {
@@ -150,12 +172,35 @@ void ProfilePickerController::clearError() {
 }
 
 void ProfilePickerController::clearManagerMessage() {
-    if (!m_managerMessage.isEmpty() || m_managerIsSuccess || m_managerIsWarning) {
+    if (!m_managerMessage.isEmpty() || m_managerIsSuccess || m_managerIsWarning || m_managerMessageOperationId != 0) {
         m_managerMessage.clear();
         m_managerIsSuccess = false;
         m_managerIsWarning = false;
+        m_managerMessageOperationId = 0;
         emit managerMessageChanged();
     }
+}
+
+quint64 ProfilePickerController::beginManagerOperation() {
+    if (m_bridge.isNull() || m_pendingManagerOperationId != 0) {
+        m_lastSubmittedOperationId = 0;
+        emit managerOperationChanged();
+        return 0;
+    }
+    ++m_nextManagerOperationId;
+    if (m_nextManagerOperationId == 0) {
+        ++m_nextManagerOperationId;
+    }
+    m_pendingManagerOperationId = m_nextManagerOperationId;
+    m_lastSubmittedOperationId = m_pendingManagerOperationId;
+    emit managerOperationChanged();
+    return m_pendingManagerOperationId;
+}
+
+void ProfilePickerController::clearPendingManagerOperation() {
+    m_pendingManagerOperationId = 0;
+    m_lastSubmittedOperationId = 0;
+    emit managerOperationChanged();
 }
 
 void ProfilePickerController::handleProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId) {
@@ -186,12 +231,15 @@ void ProfilePickerController::handleManagerMessage(const QString& message) {
     const bool isWarning = message.startsWith(QLatin1String("Profile deleted, but"));
     const bool isSuccess = message == QLatin1String("Profile created") || message == QLatin1String("Profile updated") ||
                            message.startsWith(QLatin1String("Profile deleted"));
-    if (m_managerMessage == message && m_managerIsSuccess == isSuccess && m_managerIsWarning == isWarning) {
+    const quint64 operationId = message.isEmpty() ? 0 : std::exchange(m_pendingManagerOperationId, 0);
+    if (m_managerMessage == message && m_managerIsSuccess == isSuccess && m_managerIsWarning == isWarning &&
+        m_managerMessageOperationId == operationId) {
         return;
     }
     m_managerMessage = message;
     m_managerIsSuccess = isSuccess;
     m_managerIsWarning = isWarning;
+    m_managerMessageOperationId = operationId;
     emit managerMessageChanged();
 }
 

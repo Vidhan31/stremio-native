@@ -143,6 +143,10 @@ bool DetailsController::isSeries() const {
     return m_details.isSeries;
 }
 
+bool DetailsController::routeReset() const {
+    return m_details.routeReset;
+}
+
 QList<int> DetailsController::seasons() const {
     return QList<int>(m_details.seasons.cbegin(), m_details.seasons.cend());
 }
@@ -153,6 +157,10 @@ int DetailsController::activeSeason() const {
 
 int DetailsController::activeEpisodeIdx() const {
     return m_details.activeEpisodeIdx;
+}
+
+QString DetailsController::activeEpisodeId() const {
+    return m_details.activeEpisodeId;
 }
 
 int DetailsController::streamLoadingCount() const {
@@ -251,13 +259,12 @@ void DetailsController::stepSeason(int direction) {
     }
 }
 
-void DetailsController::selectEpisode(int episodeIdx, const QString& videoId) {
+void DetailsController::selectEpisode(const QString& videoId) {
     if (m_bridge.isNull()) {
         return;
     }
     const QByteArray utf8 = videoId.toUtf8();
-    m_bridge->withActiveSession(
-        [episodeIdx, &utf8](const auto& session) { session.details_episode_changed(episodeIdx, toRustStr(utf8)); });
+    m_bridge->withActiveSession([&utf8](const auto& session) { session.details_episode_changed(toRustStr(utf8)); });
 }
 
 void DetailsController::selectManualEpisode(int season, int episode) {
@@ -291,12 +298,8 @@ void DetailsController::toggleSeasonWatched(int season) {
     }
 }
 
-void DetailsController::copyShareLink() {
-    if (m_bridge.isNull() || m_details.shareUrl.isEmpty()) {
-        return;
-    }
-    const QByteArray utf8 = m_details.shareUrl.toUtf8();
-    m_bridge->withActiveSession([&utf8](const auto& session) { session.details_share_copy(toRustStr(utf8)); });
+bool DetailsController::copyShareLink() {
+    return !m_bridge.isNull() && m_bridge->copyTextToClipboard(m_details.shareUrl);
 }
 
 void DetailsController::shareSocial(const QString& platform) {

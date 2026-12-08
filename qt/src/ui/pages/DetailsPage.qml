@@ -8,7 +8,6 @@ import Stremio
 Item {
     id: detailsPageRoot
 
-    property string lastMediaId: ""
     property bool showEpisodesTab: DetailsController.isSeries
     property int manualSeason: 1
     property int manualEpisode: 1
@@ -18,11 +17,9 @@ Item {
         target: DetailsController
 
         function onDetailsChanged(): void {
-            if (DetailsController.mediaId.length > 0 && DetailsController.mediaId !== detailsPageRoot.lastMediaId) {
-                detailsPageRoot.lastMediaId = DetailsController.mediaId;
+            if (DetailsController.routeReset && DetailsController.mediaId.length > 0) {
                 detailsPageRoot.showEpisodesTab = DetailsController.isSeries;
-            } else if (!DetailsController.isSeries) {
-                detailsPageRoot.showEpisodesTab = false;
+                episodeSearchField.clearInput();
             }
             if (DetailsController.activeSeason >= 0) {
                 detailsPageRoot.manualSeason = DetailsController.activeSeason;
@@ -253,6 +250,7 @@ Item {
                         Layout.fillWidth: true
                         visible: DetailsController.description.length > 0
                         text: DetailsController.description
+                        textFormat: Text.PlainText
                         color: Theme.textPrimary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontBody
@@ -566,6 +564,8 @@ Item {
                     }
 
                     AppTextField {
+                        id: episodeSearchField
+
                         Layout.fillWidth: true
                         placeholderText: qsTr("Filter episodes...")
                         leadingIcon: "search"
@@ -601,20 +601,20 @@ Item {
                             implicitHeight: 68
                             focusPolicy: Qt.StrongFocus
                             onClicked: {
-                                DetailsController.selectEpisode(epItem.index, epItem.episodeId);
+                                DetailsController.selectEpisode(epItem.episodeId);
                                 detailsPageRoot.showEpisodesTab = false;
                             }
 
                             background: Rectangle {
                                 radius: Theme.radiusMd
-                                color: (DetailsController.activeEpisodeIdx === epItem.index) ? Theme.accentSoft : (
-                                                                                                   epItem.hovered
-                                                                                                   ? Theme.surfaceHover :
-                                                                                                     Theme.surface)
-                                border.color: epItem.activeFocus ? Theme.focusRing : (
-                                                                       DetailsController.activeEpisodeIdx
-                                                                       === epItem.index ? Theme.accent :
-                                                                                          Theme.borderSubtle)
+                                color: (DetailsController.activeEpisodeId === epItem.episodeId) ? Theme.accentSoft : (
+                                                                                                      epItem.hovered
+                                                                                                      ? Theme.surfaceHover :
+                                                                                                        Theme.surface)
+                                border.color: epItem.activeFocus ? Theme.focusRing : (DetailsController.activeEpisodeId
+                                                                                      === epItem.episodeId
+                                                                                      ? Theme.accent :
+                                                                                        Theme.borderSubtle)
                                 border.width: epItem.activeFocus ? 2 : 1
                             }
 
@@ -851,6 +851,7 @@ Item {
                                     Layout.fillWidth: true
                                     visible: streamDelegate.description.length > 0
                                     text: streamDelegate.description
+                                    textFormat: Text.PlainText
                                     color: Theme.textPrimary
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontCaption

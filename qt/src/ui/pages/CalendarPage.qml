@@ -402,7 +402,7 @@ Item {
             color: Theme.backgroundElevated
             border.color: Theme.border
             border.width: 1
-            visible: CalendarController.selectedDay > 0
+            visible: CalendarController.selectedDay > 0 && !CalendarController.loading
 
             ColumnLayout {
                 anchors.fill: parent

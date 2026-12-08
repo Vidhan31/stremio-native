@@ -297,9 +297,9 @@ impl ProfileController {
                         show_filtered,
                     });
                     models::calendar::clear_sync_state();
+                    models::board::clear_sync_state();
                     ui_state.set_guest_mode(false);
-                    ui_state.cancel_pending_auth();
-                    ui_state.set_auth_cancelled(false);
+                    ui_state.cancel_auth_attempt();
                     ui.emit(UiEvent::ProfileSwitchedCleanup);
                     let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
                     ui.emit(UiEvent::NavigationChanged(transition.after));

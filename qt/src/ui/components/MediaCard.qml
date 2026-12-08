@@ -37,6 +37,9 @@ T.Button {
     readonly property int posterH: landscape ? Theme.cardLandscapeHeight : (square ? Theme.cardSquareHeight :
                                                                                      Theme.cardPosterHeight)
 
+    readonly property bool focusWithin: activeFocus || dismissButton.activeFocus || markWatchedButton.activeFocus
+                                        || removeFromLibraryButton.activeFocus || quickPlayButton.activeFocus
+
     implicitWidth: cardW
     implicitHeight: posterH + Theme.spaceXs + 34
     width: cardW
@@ -148,7 +151,9 @@ T.Button {
 
             // Continue Watching remove button
             AppIconButton {
-                visible: mediaCardRoot.dismissible && (mediaCardRoot.hovered || mediaCardRoot.activeFocus)
+                id: dismissButton
+
+                visible: mediaCardRoot.dismissible && (mediaCardRoot.hovered || mediaCardRoot.focusWithin)
                 anchors.top: parent.top
                 anchors.left: parent.left
                 anchors.margins: Theme.spaceSm
@@ -163,13 +168,15 @@ T.Button {
             // Library card hover actions (mark watched/unwatched, remove from library)
             Row {
                 visible: mediaCardRoot.libraryActionsEnabled && !mediaCardRoot.dismissible && (mediaCardRoot.hovered
-                                                                                               || mediaCardRoot.activeFocus)
+                                                                                               || mediaCardRoot.focusWithin)
                 anchors.top: parent.top
                 anchors.left: parent.left
                 anchors.margins: Theme.spaceSm
                 spacing: Theme.spaceXs
 
                 AppIconButton {
+                    id: markWatchedButton
+
                     iconName: mediaCardRoot.showCheckmark ? "eye-off" : "eye"
                     iconSize: 13
                     buttonSize: 26
@@ -179,6 +186,8 @@ T.Button {
                 }
 
                 AppIconButton {
+                    id: removeFromLibraryButton
+
                     iconName: "remove-from-library"
                     iconSize: 13
                     buttonSize: 26
@@ -191,7 +200,9 @@ T.Button {
 
             // Quick play button on hover
             AppIconButton {
-                visible: mediaCardRoot.canPlay && (mediaCardRoot.hovered || mediaCardRoot.activeFocus)
+                id: quickPlayButton
+
+                visible: mediaCardRoot.canPlay && (mediaCardRoot.hovered || mediaCardRoot.focusWithin)
                 anchors.centerIn: parent
                 iconName: "play"
                 iconSize: 20

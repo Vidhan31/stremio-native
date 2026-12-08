@@ -87,6 +87,7 @@ pub(crate) fn to_board_section(section: &BoardSectionView) -> ffi::BoardSectionD
 
 pub(crate) fn to_board_sync(view: &BoardSyncView) -> ffi::BoardSyncData {
     ffi::BoardSyncData {
+        first_sync_complete: view.first_sync_complete,
         show_server_warning: view.show_server_warning,
         continue_watching: view.continue_watching.iter().map(to_media_card).collect(),
         sections: view.sections.iter().map(to_board_section).collect(),
@@ -215,6 +216,7 @@ pub(crate) fn to_details_sync(view: &DetailsSyncView) -> ffi::DetailsSyncData {
         seasons: view.seasons.clone(),
         active_season: view.active_season,
         active_episode_idx: view.active_episode_idx,
+        active_episode_id: view.active_episode_id.clone(),
         has_episodes: view.episodes.is_some(),
         episodes: view
             .episodes
@@ -250,6 +252,8 @@ pub(crate) fn to_search_suggestion(s: &SearchSuggestionView) -> ffi::SearchSugge
         title: s.title.clone(),
         release_info: s.release_info.clone(),
         poster_url: s.poster_url.clone(),
+        query: s.query.clone(),
+        generation: s.generation,
     }
 }
 
@@ -844,6 +848,7 @@ mod tests {
     fn maps_board_and_discover_projections() {
         let card = sample_card();
         let board = to_board_sync(&BoardSyncView {
+            first_sync_complete: true,
             show_server_warning: false,
             continue_watching: vec![card.clone()],
             sections: vec![BoardSectionView {
@@ -927,6 +932,7 @@ mod tests {
             active_season: 1,
             episode_names: vec!["Ep 1".to_owned()],
             active_episode_idx: 0,
+            active_episode_id: "tt01:1:1".to_owned(),
             episodes: Some(vec![EpisodeItemView {
                 id: "tt01:1:1".to_owned(),
                 title: "Ep 1".to_owned(),
@@ -969,6 +975,8 @@ mod tests {
             release_info: "2026".to_owned(),
             poster_url: String::new(),
             poster: None,
+            query: "odyssey".to_owned(),
+            generation: 1,
         });
         assert_eq!(suggestion.release_info, "2026");
 

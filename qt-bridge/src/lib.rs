@@ -140,6 +140,7 @@ mod bridge_impl {
         /// Full Board state snapshot.
         #[derive(Debug, Clone, PartialEq)]
         struct BoardSyncData {
+            first_sync_complete: bool,
             show_server_warning: bool,
             continue_watching: Vec<MediaCardData>,
             sections: Vec<BoardSectionData>,
@@ -268,6 +269,7 @@ mod bridge_impl {
             seasons: Vec<i32>,
             active_season: i32,
             active_episode_idx: i32,
+            active_episode_id: String,
             has_episodes: bool,
             episodes: Vec<EpisodeItemData>,
             filter_revision: u64,
@@ -317,6 +319,8 @@ mod bridge_impl {
             title: String,
             release_info: String,
             poster_url: String,
+            query: String,
+            generation: u64,
         }
 
         /// Search results page snapshot.
@@ -596,7 +600,7 @@ mod bridge_impl {
             fn details_notifications_changed(&self, enabled: bool) -> Result<()>;
             fn details_season_changed(&self, season: i32) -> Result<()>;
             fn details_season_step(&self, direction: i32) -> Result<()>;
-            fn details_episode_changed(&self, episode_idx: i32, video_id: &str) -> Result<()>;
+            fn details_episode_changed(&self, video_id: &str) -> Result<()>;
             fn details_manual_episode_selected(&self, season: i32, episode: i32) -> Result<()>;
             fn details_episode_search_changed(&self, query: &str) -> Result<()>;
             fn details_toggle_episode_watched(&self, video_id: &str) -> Result<()>;
@@ -611,9 +615,15 @@ mod bridge_impl {
             fn stream_download(&self, selection_id: &str) -> Result<()>;
 
             // Search
-            fn search_query_edited(&self, query: &str) -> Result<()>;
-            fn search_submit(&self, query: &str) -> Result<()>;
-            fn search_open_item(&self, id: &str, media_type: &str, video_id: &str) -> Result<()>;
+            fn search_query_edited(&self, query: &str, generation: u64) -> Result<()>;
+            fn search_submit(&self, query: &str, generation: u64) -> Result<()>;
+            fn search_open_item(
+                &self,
+                id: &str,
+                media_type: &str,
+                video_id: &str,
+                generation: u64,
+            ) -> Result<()>;
             fn search_catalog_visible(&self, index: i32) -> Result<()>;
 
             // Addons & Community Addons
@@ -1146,10 +1156,8 @@ mod bridge_impl {
             self.with_controllers(|c| c.details.season_step(direction))
         }
 
-        fn details_episode_changed(&self, episode_idx: i32, video_id: &str) -> Result<(), String> {
-            self.with_controllers(|c| {
-                c.details.episode_changed(episode_idx, video_id.to_owned());
-            })
+        fn details_episode_changed(&self, video_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.details.episode_changed(video_id.to_owned()))
         }
 
         fn details_manual_episode_selected(&self, season: i32, episode: i32) -> Result<(), String> {
@@ -1200,12 +1208,12 @@ mod bridge_impl {
             self.with_controllers(|c| c.streams.download_stream(selection_id))
         }
 
-        fn search_query_edited(&self, query: &str) -> Result<(), String> {
-            self.with_controllers(|c| c.search.query_edited(query))
+        fn search_query_edited(&self, query: &str, generation: u64) -> Result<(), String> {
+            self.with_controllers(|c| c.search.query_edited(query, generation))
         }
 
-        fn search_submit(&self, query: &str) -> Result<(), String> {
-            self.with_controllers(|c| c.search.submit_search(query))
+        fn search_submit(&self, query: &str, generation: u64) -> Result<(), String> {
+            self.with_controllers(|c| c.search.submit_search(query, generation))
         }
 
         fn search_open_item(
@@ -1213,10 +1221,15 @@ mod bridge_impl {
             id: &str,
             media_type: &str,
             video_id: &str,
+            generation: u64,
         ) -> Result<(), String> {
             self.with_controllers(|c| {
-                c.search
-                    .open_item(id.to_owned(), media_type.to_owned(), video_id.to_owned());
+                c.search.open_item(
+                    id.to_owned(),
+                    media_type.to_owned(),
+                    video_id.to_owned(),
+                    generation,
+                );
             })
         }
 

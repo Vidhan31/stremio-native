@@ -77,6 +77,7 @@ pub struct BoardSectionView {
 /// UI-agnostic Board page projection snapshot.
 #[derive(Clone, Debug)]
 pub struct BoardSyncView {
+    pub first_sync_complete: bool,
     pub show_server_warning: bool,
     pub continue_watching: Vec<MediaCardView>,
     pub sections: Vec<BoardSectionView>,
@@ -176,6 +177,8 @@ pub struct SearchSuggestionView {
     pub release_info: String,
     pub poster_url: String,
     pub poster: Option<RgbaImage>,
+    pub query: String,
+    pub generation: u64,
 }
 
 /// UI-agnostic Search results projection snapshot.
@@ -282,6 +285,7 @@ pub struct DetailsSyncView {
     pub active_season: i32,
     pub episode_names: Vec<String>,
     pub active_episode_idx: i32,
+    pub active_episode_id: String,
     pub episodes: Option<Vec<EpisodeItemView>>,
     pub filter_revision: u64,
     pub route_revision: u64,

@@ -106,7 +106,7 @@ public:
     Q_INVOKABLE void moveAddonDown(int index);
     Q_INVOKABLE void reorderAddon(int from, int to);
     Q_INVOKABLE void configureAddon(const QString& configurationUrl);
-    Q_INVOKABLE void shareAddon(const QString& transportUrl);
+    Q_INVOKABLE bool shareAddon(const QString& transportUrl);
     Q_INVOKABLE void shareSocial(const QString& platform, const QString& transportUrl);
     Q_INVOKABLE void openAddAddonModal();
     Q_INVOKABLE void previewManifestUrl(const QString& manifestUrl);

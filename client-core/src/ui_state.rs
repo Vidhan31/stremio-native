@@ -18,8 +18,9 @@ pub struct AppUiState {
     pending_continue_watching_entry: AtomicBool,
     addon_details_open: AtomicBool,
     guest_mode: AtomicBool,
-    auth_cancelled: AtomicBool,
     pending_auth: Mutex<Option<AuthRequest>>,
+    cancelled_auth: Mutex<Option<AuthRequest>>,
+    local_search: Mutex<LocalSearchQueryState>,
     addons_search_query: Mutex<String>,
     event_modal_addon_manifest_url: Mutex<String>,
 }
@@ -39,8 +40,9 @@ impl AppUiState {
             pending_continue_watching_entry: AtomicBool::new(false),
             addon_details_open: AtomicBool::new(false),
             guest_mode: AtomicBool::new(false),
-            auth_cancelled: AtomicBool::new(false),
             pending_auth: Mutex::new(None),
+            cancelled_auth: Mutex::new(None),
+            local_search: Mutex::new(LocalSearchQueryState::default()),
             addons_search_query: Mutex::new(String::new()),
             event_modal_addon_manifest_url: Mutex::new(String::new()),
         }
@@ -109,54 +111,81 @@ impl AppUiState {
         self.guest_mode.load(Ordering::Acquire)
     }
 
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "this stores the binary cancellation state from authentication transitions"
-    )]
-    pub fn set_auth_cancelled(&self, cancelled: bool) {
-        self.auth_cancelled.store(cancelled, Ordering::Release);
-    }
-
-    #[must_use]
-    pub fn auth_cancelled(&self) -> bool {
-        self.auth_cancelled.load(Ordering::Acquire)
-    }
-
-    #[must_use]
-    pub fn take_auth_cancelled(&self) -> bool {
-        self.auth_cancelled.swap(false, Ordering::AcqRel)
-    }
-
     /// Records the authentication request whose completion the UI is waiting for.
-    pub fn begin_auth(&self, request: AuthRequest) {
-        self.set_auth_cancelled(false);
-        *self
+    /// A cancelled request must settle before another attempt can start because
+    /// core completion events identify requests by value, not by attempt.
+    pub fn begin_auth(&self, request: AuthRequest) -> bool {
+        let cancelled = self
+            .cancelled_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled.is_some() {
+            return false;
+        }
+        let mut pending = self
             .pending_auth
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.is_some() {
+            return false;
+        }
+        *pending = Some(request);
+        true
     }
 
-    /// Drops any pending authentication request so late completions are ignored.
-    pub fn cancel_pending_auth(&self) {
-        *self
+    /// Marks the active attempt cancelled and blocks retries until its result settles.
+    pub fn cancel_auth_attempt(&self) {
+        let mut cancelled = self
+            .cancelled_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = self
             .pending_auth
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(request) = pending.take() {
+            *cancelled = Some(request);
+        }
     }
 
-    /// Accepts a completion only when it belongs to the pending authentication request.
+    /// Classifies a completion, retaining cancelled attempts until cleanup finishes.
     #[must_use]
-    pub fn take_matching_auth(&self, request: &AuthRequest) -> bool {
+    pub fn take_auth_completion(&self, request: &AuthRequest) -> AuthCompletion {
+        let cancelled = self
+            .cancelled_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled.as_ref() == Some(request) {
+            return AuthCompletion::Cancelled;
+        }
         let mut pending = self
             .pending_auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if pending.as_ref() == Some(request) {
             *pending = None;
-            true
+            AuthCompletion::Active
         } else {
-            false
+            AuthCompletion::Stale
         }
+    }
+
+    pub fn finish_cancelled_auth(&self, request: &AuthRequest) {
+        let mut cancelled = self
+            .cancelled_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancelled.as_ref() == Some(request) {
+            *cancelled = None;
+        }
+    }
+
+    #[must_use]
+    pub fn has_cancelled_auth(&self) -> bool {
+        self.cancelled_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     pub fn set_addons_search_query(&self, query: String) {
@@ -187,5 +216,71 @@ impl AppUiState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn set_local_search_query(&self, query: String, generation: u64) {
+        let mut state = self
+            .local_search
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.query = query;
+        state.generation = generation;
+    }
+
+    #[must_use]
+    pub fn is_local_search_current(&self, query: &str, generation: u64) -> bool {
+        let state = self
+            .local_search
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.query == query && state.generation == generation
+    }
+}
+
+#[derive(Debug, Default)]
+struct LocalSearchQueryState {
+    query: String,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthCompletion {
+    Active,
+    Cancelled,
+    Stale,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn login_request() -> AuthRequest {
+        AuthRequest::Login {
+            email: "person@example.com".to_owned(),
+            password: "example-password".to_owned(),
+            facebook: false,
+        }
+    }
+
+    #[test]
+    fn cancelled_login_must_settle_before_an_identical_retry() {
+        let ui_state = AppUiState::new();
+        let request = login_request();
+
+        assert!(ui_state.begin_auth(request.clone()));
+        assert!(!ui_state.begin_auth(request.clone()));
+        ui_state.cancel_auth_attempt();
+        assert!(!ui_state.begin_auth(request.clone()));
+        assert_eq!(
+            ui_state.take_auth_completion(&request),
+            AuthCompletion::Cancelled
+        );
+        assert!(!ui_state.begin_auth(request.clone()));
+        ui_state.finish_cancelled_auth(&request);
+        assert!(ui_state.begin_auth(request.clone()));
+        assert_eq!(
+            ui_state.take_auth_completion(&request),
+            AuthCompletion::Active
+        );
     }
 }

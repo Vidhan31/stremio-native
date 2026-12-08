@@ -74,6 +74,7 @@ public:
     bool requestImageAsync(std::uint64_t requestId, const QString& url);
     bool withSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
     bool withActiveSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
+    bool copyTextToClipboard(const QString& text) const;
 
     void replayProfilesState() const;
     void replayAuthState() const;

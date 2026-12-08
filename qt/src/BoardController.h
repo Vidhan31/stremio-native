@@ -24,6 +24,7 @@ class BoardController final : public QObject {
     Q_PROPERTY(bool showServerWarning READ showServerWarning NOTIFY boardChanged FINAL)
     Q_PROPERTY(bool hasContinueWatching READ hasContinueWatching NOTIFY boardChanged FINAL)
     Q_PROPERTY(bool hasSections READ hasSections NOTIFY boardChanged FINAL)
+    Q_PROPERTY(bool firstSyncComplete READ firstSyncComplete NOTIFY boardChanged FINAL)
     Q_PROPERTY(stremio::qt::MediaCardListModel* continueWatchingModel READ continueWatchingModel CONSTANT FINAL)
     Q_PROPERTY(stremio::qt::BoardSectionModel* sectionsModel READ sectionsModel CONSTANT FINAL)
 
@@ -34,6 +35,7 @@ public:
     bool showServerWarning() const;
     bool hasContinueWatching() const;
     bool hasSections() const;
+    bool firstSyncComplete() const;
     MediaCardListModel* continueWatchingModel() const;
     BoardSectionModel* sectionsModel() const;
 
@@ -58,6 +60,7 @@ private:
     MediaCardListModel* m_continueWatchingModel = nullptr;
     BoardSectionModel* m_sectionsModel = nullptr;
     bool m_showServerWarning = false;
+    bool m_firstSyncComplete = false;
 };
 
 } // namespace stremio::qt

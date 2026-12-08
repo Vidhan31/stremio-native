@@ -10,8 +10,14 @@ Rectangle {
     id: playerPlaceholderPageRoot
 
     color: Theme.playerBackdrop
+    focus: true
 
     Keys.onEscapePressed: NavigationState.back()
+    onVisibleChanged: {
+        if (visible) {
+            forceActiveFocus();
+        }
+    }
 
     ColumnLayout {
         anchors.fill: parent

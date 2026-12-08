@@ -21,6 +21,7 @@ T.CheckBox {
     implicitHeight: Math.max(implicitIndicatorHeight, implicitContentHeight)
     implicitWidth: implicitIndicatorWidth + spacing + implicitContentWidth
     spacing: Theme.spaceSm
+    leftPadding: implicitIndicatorWidth + spacing
 
     indicator: Rectangle {
         implicitWidth: 18
@@ -45,7 +46,6 @@ T.CheckBox {
     contentItem: RowLayout {
         id: contentRow
 
-        x: appCheckBoxRoot.implicitIndicatorWidth + appCheckBoxRoot.spacing
         spacing: Theme.spaceXxs
 
         Text {

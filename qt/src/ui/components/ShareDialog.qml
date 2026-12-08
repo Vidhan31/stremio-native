@@ -12,11 +12,13 @@ T.Popup {
     property string titleText: qsTr("Share")
     property string shareUrl: DetailsController.shareUrl
     property bool useCustomHandlers: false
+    property bool copySucceeded: false
 
     signal copyRequested
     signal socialShareRequested(string platform)
 
     modal: true
+    focus: true
     anchors.centerIn: T.Overlay.overlay
     width: 420
     padding: Theme.spaceXl
@@ -202,13 +204,17 @@ T.Popup {
                     text: shareDialogRoot.copied ? qsTr("Copied") : qsTr("Copy")
                     implicitHeight: 36
                     onClicked: {
+                        shareDialogRoot.copied = false;
+                        shareDialogRoot.copySucceeded = false;
                         if (shareDialogRoot.useCustomHandlers) {
                             shareDialogRoot.copyRequested();
                         } else {
-                            DetailsController.copyShareLink();
+                            shareDialogRoot.copySucceeded = DetailsController.copyShareLink();
                         }
-                        shareDialogRoot.copied = true;
-                        copiedResetTimer.restart();
+                        if (shareDialogRoot.copySucceeded) {
+                            shareDialogRoot.copied = true;
+                            copiedResetTimer.restart();
+                        }
                     }
                 }
             }

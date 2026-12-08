@@ -27,6 +27,14 @@ use crate::{
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 
+pub fn clear_sync_state() {
+    if let Some(state) = LAST_SYNC_STATE.get() {
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 #[derive(Clone)]
 pub struct BoardController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
@@ -228,7 +236,9 @@ pub fn build_sync(
             )
     });
 
+    let first_sync_complete = board.selected.is_some();
     let mut fingerprint = Fingerprint::new();
+    fingerprint.bool(first_sync_complete);
     fingerprint.bool(show_server_warning);
     for item in &continue_watching.items {
         let library_item = &item.library_item;
@@ -347,6 +357,7 @@ pub fn build_sync(
     }
 
     Some(BoardSyncView {
+        first_sync_complete,
         show_server_warning,
         continue_watching: continue_watching_items,
         sections,

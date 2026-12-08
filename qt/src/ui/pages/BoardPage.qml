@@ -24,7 +24,10 @@ Item {
             primaryActionLabel: qsTr("Download")
             secondaryActionLabel: qsTr("Settings")
             onPrimaryActionTriggered: BoardController.dismissServerWarning()
-            onSecondaryActionTriggered: BoardController.dismissServerWarningOnOpenSettings()
+            onSecondaryActionTriggered: {
+                NavigationState.selectTab(NavigationState.SettingsTab);
+                BoardController.dismissServerWarningOnOpenSettings();
+            }
             onDismissed: BoardController.dismissServerWarningOnReload()
         }
 
@@ -97,7 +100,8 @@ Item {
 
                 Text {
                     Layout.alignment: Qt.AlignHCenter
-                    text: qsTr("Loading your catalogs...")
+                    text: BoardController.firstSyncComplete ? qsTr("No catalogs found") : qsTr(
+                                                                  "Loading your catalogs...")
                     color: Theme.textSecondary
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontBody

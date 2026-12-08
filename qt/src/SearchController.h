@@ -9,6 +9,8 @@
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
+#include <cstdint>
+
 class QJSEngine;
 class QQmlEngine;
 
@@ -66,6 +68,7 @@ private:
     QString m_submittedQuery;
     int m_catalogCount = 0;
     bool m_loading = false;
+    std::uint64_t m_queryGeneration = 0;
 };
 
 } // namespace stremio::qt

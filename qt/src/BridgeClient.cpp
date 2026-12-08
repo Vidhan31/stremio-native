@@ -5,7 +5,9 @@
 #include "qt_bridge_cxx/lib.h"
 
 #include <QByteArray>
+#include <QClipboard>
 #include <QCoreApplication>
+#include <QGuiApplication>
 #include <QMetaObject>
 #include <QMutex>
 #include <QMutexLocker>
@@ -718,6 +720,15 @@ bool BridgeClient::withActiveSession(const std::function<void(const stremio::bri
     return withSession(action);
 }
 
+bool BridgeClient::copyTextToClipboard(const QString& text) const {
+    auto* clipboard = QGuiApplication::clipboard();
+    if (clipboard == nullptr || text.isEmpty()) {
+        return false;
+    }
+    clipboard->setText(text, QClipboard::Clipboard);
+    return clipboard->text(QClipboard::Clipboard) == text;
+}
+
 void BridgeClient::replayProfilesState() const {
     if (m_impl->lastProfiles.has_value()) {
         emit const_cast<BridgeClient*>(this)->localProfilesUpdated(*m_impl->lastProfiles,
@@ -1233,6 +1244,7 @@ void on_navigation_changed(std::size_t receiver, const NavigationStateData& stat
 void on_board_synced(std::size_t receiver, const BoardSyncData& data) {
     stremio::qt::CallbackAccess::onBoardSynced(
         receiver, stremio::qt::BoardSyncState {
+                      .firstSyncComplete = data.first_sync_complete,
                       .showServerWarning = data.show_server_warning,
                       .continueWatching = stremio::qt::convertMediaCards(data.continue_watching),
                       .sections = stremio::qt::convertBoardSections(data.sections),
@@ -1409,6 +1421,7 @@ void on_details_synced(std::size_t receiver, const DetailsSyncData& data) {
                                                      .seasons = std::move(seasons),
                                                      .activeSeason = data.active_season,
                                                      .activeEpisodeIdx = data.active_episode_idx,
+                                                     .activeEpisodeId = stremio::qt::toQString(data.active_episode_id),
                                                      .hasEpisodes = data.has_episodes,
                                                      .episodes = std::move(episodes),
                                                      .filterRevision = data.filter_revision,
@@ -1493,6 +1506,8 @@ void on_search_local_synced(std::size_t receiver, rust::Slice<const SearchSugges
             .title = stremio::qt::toQString(s.title),
             .releaseInfo = stremio::qt::toQString(s.release_info),
             .posterUrl = stremio::qt::toQString(s.poster_url),
+            .query = stremio::qt::toQString(s.query),
+            .generation = s.generation,
         });
     }
     stremio::qt::CallbackAccess::onSearchLocalSynced(receiver, converted);

@@ -25,6 +25,8 @@ class ProfilePickerController final : public QObject {
     Q_PROPERTY(QString managerMessage READ managerMessage NOTIFY managerMessageChanged FINAL)
     Q_PROPERTY(bool managerIsSuccess READ managerIsSuccess NOTIFY managerMessageChanged FINAL)
     Q_PROPERTY(bool managerIsWarning READ managerIsWarning NOTIFY managerMessageChanged FINAL)
+    Q_PROPERTY(quint64 managerMessageOperationId READ managerMessageOperationId NOTIFY managerMessageChanged FINAL)
+    Q_PROPERTY(quint64 lastSubmittedOperationId READ lastSubmittedOperationId NOTIFY managerOperationChanged FINAL)
     Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY profilesChanged FINAL)
     Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY profilesChanged FINAL)
     Q_PROPERTY(stremio::qt::ProfileListModel* profiles READ profiles CONSTANT FINAL)
@@ -38,6 +40,8 @@ public:
     QString managerMessage() const;
     bool managerIsSuccess() const;
     bool managerIsWarning() const;
+    quint64 managerMessageOperationId() const;
+    quint64 lastSubmittedOperationId() const;
     QString selectedProfileId() const;
     QString selectedProfileName() const;
     ProfileListModel* profiles() const;
@@ -57,8 +61,11 @@ signals:
     void stateChanged();
     void profilesChanged();
     void managerMessageChanged();
+    void managerOperationChanged();
 
 private:
+    quint64 beginManagerOperation();
+    void clearPendingManagerOperation();
     void handleProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId);
     void handlePickerState(bool open, const QString& error);
     void handleManagerMessage(const QString& message);
@@ -72,6 +79,10 @@ private:
     QString m_managerMessage;
     bool m_managerIsSuccess = false;
     bool m_managerIsWarning = false;
+    quint64 m_nextManagerOperationId = 0;
+    quint64 m_pendingManagerOperationId = 0;
+    quint64 m_managerMessageOperationId = 0;
+    quint64 m_lastSubmittedOperationId = 0;
 };
 
 } // namespace stremio::qt

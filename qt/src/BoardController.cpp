@@ -36,6 +36,10 @@ bool BoardController::hasSections() const {
     return m_sectionsModel->count() > 0;
 }
 
+bool BoardController::firstSyncComplete() const {
+    return m_firstSyncComplete;
+}
+
 MediaCardListModel* BoardController::continueWatchingModel() const {
     return m_continueWatchingModel;
 }
@@ -116,6 +120,7 @@ void BoardController::dismissServerWarningOnOpenSettings() {
 }
 
 void BoardController::handleBoardSynced(const BoardSyncState& state) {
+    m_firstSyncComplete = state.firstSyncComplete;
     m_showServerWarning = state.showServerWarning;
     m_continueWatchingModel->setCards(state.continueWatching);
 
@@ -131,6 +136,7 @@ void BoardController::handleBoardSynced(const BoardSyncState& state) {
 }
 
 void BoardController::handleProfileSwitchedCleanup() {
+    m_firstSyncComplete = false;
     m_showServerWarning = false;
     m_continueWatchingModel->clear();
     m_sectionsModel->clear();

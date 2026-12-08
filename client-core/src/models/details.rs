@@ -302,9 +302,22 @@ impl DetailsController {
         }
     }
 
-    /// Selects an episode index and reloads streams for `video_id`.
-    pub fn episode_changed(&self, episode_idx: i32, video_id: String) {
-        if let Ok(idx) = usize::try_from(episode_idx) {
+    /// Selects an episode by ID and reloads its streams.
+    pub fn episode_changed(&self, video_id: String) {
+        let active_season = *get_active_season()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let episode_idx = self.runtime.model().ok().and_then(|model| {
+            let selected_id = model
+                .meta_details
+                .selected
+                .as_ref()
+                .map(|selected| selected.meta_path.id.as_str())?;
+            let meta_item = find_ready_meta_item(&model.meta_details.meta_items, selected_id)?;
+            let videos = series_videos(meta_item, active_season);
+            episode_index_by_id(videos.iter().map(|video| video.id.as_str()), &video_id)
+        });
+        if let Some(idx) = episode_idx {
             *get_active_episode_idx()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = idx;
@@ -720,6 +733,15 @@ pub(crate) fn series_videos(meta: &MetaItem, season: i32) -> Vec<&Video> {
     videos
 }
 
+fn episode_index_by_id<'a>(
+    episode_ids: impl IntoIterator<Item = &'a str>,
+    selected_id: &str,
+) -> Option<usize> {
+    episode_ids
+        .into_iter()
+        .position(|episode_id| episode_id == selected_id)
+}
+
 fn category_matches(category: &str, candidates: &[&str]) -> bool {
     candidates
         .iter()
@@ -1039,6 +1061,7 @@ pub fn build_sync(
             active_season: 1,
             episode_names: Vec::new(),
             active_episode_idx: 0,
+            active_episode_id: String::new(),
             episodes: None,
             filter_revision,
             route_revision,
@@ -1140,6 +1163,7 @@ pub fn build_sync(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut episode_names = Vec::new();
     let mut active_episode_idx = 0_i32;
+    let mut active_episode_id = String::new();
 
     if is_series {
         seasons = ordered_series_seasons(meta_item);
@@ -1171,6 +1195,10 @@ pub fn build_sync(
             }
             i32::try_from(*ep).unwrap_or(i32::MAX)
         };
+        active_episode_id = usize::try_from(active_episode_idx)
+            .ok()
+            .and_then(|index| videos_for_active_season.get(index))
+            .map_or_else(String::new, |video| video.id.clone());
 
         let search_query = get_search_query()
             .lock()
@@ -1282,6 +1310,7 @@ pub fn build_sync(
         active_season,
         episode_names,
         active_episode_idx,
+        active_episode_id,
         episodes: episodes_changed.then_some(episode_views),
         filter_revision,
         route_revision,
@@ -1336,6 +1365,20 @@ mod tests {
         assert_eq!(adjacent_series_season(&seasons, 3, 1), 0);
         assert_eq!(adjacent_series_season(&seasons, 0, 1), 0);
         assert_eq!(adjacent_series_season(&seasons, 1, -1), 1);
+    }
+
+    #[test]
+    fn filtered_episode_selection_resolves_to_its_full_season_index() {
+        let all_season_episode_ids = ["episode-1", "episode-2", "episode-3"];
+        let filtered_episode_ids = ["episode-3"];
+
+        assert_eq!(
+            episode_index_by_id(
+                all_season_episode_ids.iter().copied(),
+                filtered_episode_ids[0]
+            ),
+            Some(2)
+        );
     }
 
     #[test]

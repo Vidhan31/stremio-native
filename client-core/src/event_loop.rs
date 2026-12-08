@@ -20,7 +20,7 @@ use crate::{
     navigation::{NavigationController, Tab},
     playback::{PlaybackSelections, StreamSelectionView, TrailerPreview},
     ui::{CastDeviceView, EventModalView, StreamLinkView, StreamingStatsView, UiEvent, UiHandle},
-    ui_state::AppUiState,
+    ui_state::{AppUiState, AuthCompletion},
 };
 
 #[expect(
@@ -492,7 +492,6 @@ pub fn start_event_loop(
                         || fields.contains(&AppModelField::Search)
                         || profile_catalogs_changed)
                         && active_tab == 6;
-                    let local_search_sync_needed = fields.contains(&AppModelField::LocalSearch);
                     let player_sync_needed = fields.contains(&AppModelField::Player);
                     let streaming_stats_sync_needed =
                         first_render || fields.contains(&AppModelField::StreamingServer);
@@ -545,8 +544,6 @@ pub fn start_event_loop(
                     let search_cloned = search_sync_needed.then(|| model.search.clone());
                     let search_addons_cloned =
                         search_sync_needed.then(|| model.ctx.profile.addons.clone());
-                    let local_search_cloned =
-                        local_search_sync_needed.then(|| model.local_search.clone());
 
                     let streaming_stats = streaming_stats_sync_needed
                         .then(|| model.streaming_server.statistics.clone())
@@ -753,14 +750,6 @@ pub fn start_event_loop(
                         }
                     }
 
-                    if local_search_sync_needed
-                        && let Some(local_search) = &local_search_cloned
-                        && let Some(suggestions) =
-                            models::search::build_local_search_sync(local_search)
-                    {
-                        ui.emit(UiEvent::SearchLocalSynced(suggestions));
-                    }
-
                     if addon_details_sync_needed
                         && ui_state.addon_details_open()
                         && let Some(addon_details) = &addon_details_cloned
@@ -938,7 +927,7 @@ fn auth_update_for_projection(
     if projection
         .as_ref()
         .is_some_and(|(email, _)| !email.is_empty())
-        && (ui_state.auth_cancelled() || ui_state.guest_mode())
+        && (ui_state.has_cancelled_auth() || ui_state.guest_mode())
     {
         return None;
     }
@@ -961,24 +950,25 @@ fn handle_core_event(
 ) {
     match &event {
         Event::UserAuthenticated { auth_request } => {
-            let cancelled = ui_state.take_auth_cancelled();
-            let accepted = ui_state.take_matching_auth(auth_request);
-            if cancelled || !accepted {
-                tracing::info!("ignoring stale authentication completion");
-                if cancelled {
-                    ui_state.set_guest_mode(true);
+            match ui_state.take_auth_completion(auth_request) {
+                AuthCompletion::Cancelled => {
+                    tracing::info!("ignoring cancelled authentication completion");
                     runtime.dispatch(RuntimeAction {
                         field: None,
                         action: Action::Ctx(ActionCtx::Logout),
                     });
+                    ui_state.finish_cancelled_auth(auth_request);
                 }
-                ui.emit(UiEvent::AuthLoading(false));
-            } else {
-                for action in [ActionCtx::SyncLibraryWithAPI, ActionCtx::PullNotifications] {
-                    runtime.dispatch(RuntimeAction {
-                        field: Some(crate::app_model::AppModelField::Ctx),
-                        action: Action::Ctx(action),
-                    });
+                AuthCompletion::Stale => {
+                    tracing::info!("ignoring stale authentication completion");
+                }
+                AuthCompletion::Active => {
+                    for action in [ActionCtx::SyncLibraryWithAPI, ActionCtx::PullNotifications] {
+                        runtime.dispatch(RuntimeAction {
+                            field: Some(crate::app_model::AppModelField::Ctx),
+                            action: Action::Ctx(action),
+                        });
+                    }
                 }
             }
         }
@@ -988,19 +978,20 @@ fn handle_core_event(
         }
         Event::Error { error, source } => match source.as_ref() {
             Event::UserAuthenticated { auth_request } => {
-                let cancelled = ui_state.take_auth_cancelled();
-                let accepted = ui_state.take_matching_auth(auth_request);
-                if cancelled || !accepted {
-                    tracing::debug!("ignoring stale authentication error");
-                    if cancelled {
-                        ui_state.set_guest_mode(true);
+                match ui_state.take_auth_completion(auth_request) {
+                    AuthCompletion::Cancelled => {
+                        tracing::debug!("ignoring cancelled authentication error");
+                        ui_state.finish_cancelled_auth(auth_request);
                     }
-                    ui.emit(UiEvent::AuthLoading(false));
-                    return;
+                    AuthCompletion::Stale => {
+                        tracing::debug!("ignoring stale authentication error");
+                    }
+                    AuthCompletion::Active => {
+                        let message = format_ctx_error(error);
+                        tracing::warn!(%message, "authentication error received");
+                        ui.emit(UiEvent::AuthError(message));
+                    }
                 }
-                let message = format_ctx_error(error);
-                tracing::warn!(%message, "authentication error received");
-                ui.emit(UiEvent::AuthError(message));
             }
             Event::SessionDeleted { .. } => {
                 tracing::warn!(
@@ -1195,22 +1186,24 @@ mod tests {
     }
 
     #[test]
-    fn suppresses_stale_auth_error_after_cancellation() {
+    fn cancelled_auth_error_releases_only_after_suppressing_its_result() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
         let ui_state = AppUiState::new();
-        ui_state.set_auth_cancelled(true);
+        let auth_request = AuthRequest::Login {
+            email: "viewer@example.com".to_owned(),
+            password: String::new(),
+            facebook: false,
+        };
+        assert!(ui_state.begin_auth(auth_request.clone()));
+        ui_state.cancel_auth_attempt();
         let runtime = test_runtime();
 
         handle_core_event(
             &Event::Error {
                 error: CtxError::Env(EnvError::Fetch("timed out".to_owned())),
                 source: Box::new(Event::UserAuthenticated {
-                    auth_request: AuthRequest::Login {
-                        email: "viewer@example.com".to_owned(),
-                        password: String::new(),
-                        facebook: false,
-                    },
+                    auth_request: auth_request.clone(),
                 }),
             },
             &runtime,
@@ -1221,15 +1214,14 @@ mod tests {
         let recorded = events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(recorded.len(), 1);
-        assert!(matches!(recorded[0], UiEvent::AuthLoading(false)));
+        assert!(recorded.is_empty());
+        assert!(ui_state.begin_auth(auth_request));
     }
 
     #[test]
-    fn cancelled_auth_state_does_not_replace_guest_projection() {
+    fn guest_mode_is_not_overwritten_by_auth_projection() {
         let ui_state = AppUiState::new();
         ui_state.set_guest_mode(true);
-        ui_state.set_auth_cancelled(true);
         let mut last_auth_projection = Some((String::new(), None));
 
         let auth_update = super::auth_update_for_projection(
