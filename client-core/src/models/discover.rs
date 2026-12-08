@@ -357,12 +357,24 @@ impl DiscoverController {
     }
 
     pub fn toggle_library_preview(&self) {
+        self.toggle_library_preview_for("");
+    }
+
+    /// Toggles the preview the UI actually rendered. `rendered_id` is the
+    /// ID shown in the preview pane at click time; when it is empty the
+    /// navigation snapshot supplies the displayed preview, as before.
+    pub fn toggle_library_preview_for(&self, rendered_id: &str) {
         // Capture the displayed preview and route revision at click time:
         // the spawned task must not act on a different title if the
         // selection moves before it runs.
         let snapshot = self.navigation.snapshot();
-        let Some(displayed_id) = snapshot.discover_preview_id else {
-            return;
+        let displayed_id = if rendered_id.is_empty() {
+            let Some(displayed_id) = snapshot.discover_preview_id else {
+                return;
+            };
+            displayed_id
+        } else {
+            rendered_id.to_owned()
         };
         let route_revision = snapshot.revision;
         let rt = Arc::clone(&self.runtime);
@@ -379,11 +391,21 @@ impl DiscoverController {
                 && selected.meta_path.id == displayed_id
             {
                 let selected_id = selected.meta_path.id.clone();
-                let meta_preview = crate::models::details::find_ready_meta_item(
-                    &model.meta_details.meta_items,
-                    &selected_id,
-                )
-                .map(|meta_item| meta_item.preview.clone());
+                // Only a ready item that resolved for the displayed
+                // selection (by preview ID or request path) may drive the
+                // toggle; an any-item fallback could still hold the
+                // previously displayed title and would toggle that instead.
+                let meta_preview = model.meta_details.meta_items.iter().find_map(|resource| {
+                    match &resource.content {
+                        Some(Loadable::Ready(item))
+                            if item.preview.id == selected_id
+                                || resource.request.path.id == selected_id =>
+                        {
+                            Some(item.preview.clone())
+                        }
+                        _ => None,
+                    }
+                });
                 // Match full Details: membership and removal use the resolved
                 // preview's library ID, falling back to the selected ID when
                 // no preview metadata is ready yet.

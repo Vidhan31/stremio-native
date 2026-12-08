@@ -77,7 +77,7 @@ public:
     Q_INVOKABLE void selectItem(const QString& mediaId, const QString& mediaType, const QString& videoId);
     Q_INVOKABLE void activateItem(const QString& mediaId, const QString& mediaType, const QString& videoId);
     Q_INVOKABLE void playPreview();
-    Q_INVOKABLE void toggleLibraryPreview();
+    Q_INVOKABLE void toggleLibraryPreview(const QString& mediaId);
 
 signals:
     void discoverChanged();

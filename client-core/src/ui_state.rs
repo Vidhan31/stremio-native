@@ -118,6 +118,10 @@ struct AuthState {
 struct PostUserPullSync {
     generation: u64,
     uid: UID,
+    /// Local profile that was active before the switch, so a failed switch
+    /// can restore its storage scope before any refresh is dispatched
+    /// against the still-installed outgoing account.
+    previous_profile_id: Option<String>,
 }
 
 /// Which user pull currently owns the single in-flight slot. Core reports
@@ -158,6 +162,14 @@ pub struct UserPullCompletion {
     pub queued_switch_token: Option<AuthKey>,
     /// The completed pull was a tokenless refresh.
     pub completed_refresh: bool,
+    /// Local profile active before the resolved switch. Set only when the
+    /// completion consumed the pending switch ticket, so a failure handler
+    /// can restore that profile's scope before dispatching a refresh.
+    pub previous_profile_id: Option<String>,
+    /// Generation of the resolved switch ticket, paired with
+    /// `previous_profile_id` so a delayed restore cannot clobber a newer
+    /// switch that has already advanced the generation.
+    pub resolved_switch_generation: Option<u64>,
 }
 
 /// Takes the queued switch pull (if any) and claims it as the next
@@ -296,6 +308,32 @@ impl AppUiState {
         true
     }
 
+    /// Replaces any outgoing in-flight claim and queued pull with a single
+    /// claimed pull for the pending profile sync. Used once the target
+    /// account is installed, when core discards the outgoing pull's result
+    /// without a completion: leaving its claim (or a queued standalone pull
+    /// claimed by invalidation) in place would strand the profile pull
+    /// behind a completion that never arrives. Returns `true` when the
+    /// caller may dispatch now; an already-dispatched armed pull for this
+    /// sync is left alone and returns `false`.
+    pub fn replace_inflight_addon_pull_with_profile(&self) -> bool {
+        let mut state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.pending || state.pull_completed {
+            return false;
+        }
+        if state.armed && state.in_flight {
+            return false;
+        }
+        state.armed = true;
+        state.in_flight = true;
+        state.pull_completed = false;
+        state.queued_pull = None;
+        true
+    }
+
     /// Claims a standalone add-on pull, serialized behind any in-flight
     /// pull like [`Self::arm_profile_addons_pull`]. Returns `true` when the
     /// caller may dispatch now.
@@ -431,12 +469,20 @@ impl AppUiState {
     }
 
     /// Defers library/notification sync until the pulled account is installed.
-    pub fn begin_post_user_pull_sync(&self, generation: u64, uid: UID) {
+    pub fn begin_post_user_pull_sync(
+        &self,
+        generation: u64,
+        uid: UID,
+        previous_profile_id: Option<String>,
+    ) {
         *self
             .post_user_pull_sync
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(PostUserPullSync { generation, uid });
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PostUserPullSync {
+            generation,
+            uid,
+            previous_profile_id,
+        });
     }
 
     #[must_use]
@@ -538,20 +584,25 @@ impl AppUiState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let kind = state.in_flight.take();
         let queued_switch_token = take_queued_switch_pull(&mut state);
-        let (resolved_switch_uid, completed_refresh) = match kind {
-            Some(UserPullKind::Refresh) => (None, true),
+        let (resolved_switch_uid, completed_refresh, previous_profile_id, resolved_gen) = match kind
+        {
+            Some(UserPullKind::Refresh) => (None, true, None, None),
             Some(UserPullKind::Switch { generation }) => {
-                (self.take_switch_ticket(generation), false)
+                let (uid, previous) = self.take_switch_ticket(generation);
+                let resolved_gen = uid.is_some().then_some(generation);
+                (uid, false, previous, resolved_gen)
             }
             None => {
                 let resolved = self.take_post_user_pull_sync(uid);
-                (resolved.then(|| uid.clone()), false)
+                (resolved.then(|| uid.clone()), false, None, None)
             }
         };
         UserPullCompletion {
             resolved_switch_uid,
             queued_switch_token,
             completed_refresh,
+            previous_profile_id,
+            resolved_switch_generation: resolved_gen,
         }
     }
 
@@ -566,19 +617,24 @@ impl AppUiState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let kind = state.in_flight.take();
         let queued_switch_token = take_queued_switch_pull(&mut state);
-        let (resolved_switch_uid, completed_refresh) = match kind {
-            Some(UserPullKind::Refresh) => (None, true),
+        let (resolved_switch_uid, completed_refresh, previous_profile_id, resolved_gen) = match kind
+        {
+            Some(UserPullKind::Refresh) => (None, true, None, None),
             Some(UserPullKind::Switch { generation }) => {
-                (self.take_switch_ticket(generation), false)
+                let (uid, previous) = self.take_switch_ticket(generation);
+                let resolved_gen = uid.is_some().then_some(generation);
+                (uid, false, previous, resolved_gen)
             }
             // An unclaimed failure cannot be correlated with the ticket at
             // all, so it must not consume it.
-            None => (None, false),
+            None => (None, false, None, None),
         };
         UserPullCompletion {
             resolved_switch_uid,
             queued_switch_token,
             completed_refresh,
+            previous_profile_id,
+            resolved_switch_generation: resolved_gen,
         }
     }
 
@@ -601,18 +657,21 @@ impl AppUiState {
     }
 
     /// Takes the switch ticket only when it belongs to `generation` and
-    /// that generation is still current.
-    fn take_switch_ticket(&self, generation: u64) -> Option<UID> {
+    /// that generation is still current. Returns the ticket's account UID
+    /// together with the profile active before the switch.
+    fn take_switch_ticket(&self, generation: u64) -> (Option<UID>, Option<String>) {
         if generation != self.profile_generation() {
-            return None;
+            return (None, None);
         }
         let mut pending = self
             .post_user_pull_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match pending.as_ref() {
-            Some(ticket) if ticket.generation == generation => pending.take().map(|t| t.uid),
-            _ => None,
+            Some(ticket) if ticket.generation == generation => pending
+                .take()
+                .map_or((None, None), |t| (Some(t.uid), t.previous_profile_id)),
+            _ => (None, None),
         }
     }
 
@@ -973,21 +1032,21 @@ mod tests {
         let generation = ui_state.advance_profile_generation();
         let target_uid = Some(UserId("target-user".to_owned()));
         let other_uid = Some(UserId("other-user".to_owned()));
-        ui_state.begin_post_user_pull_sync(generation, target_uid.clone());
+        ui_state.begin_post_user_pull_sync(generation, target_uid.clone(), None);
         // An unrelated pull for another account cannot consume the ticket.
         assert!(!ui_state.take_post_user_pull_sync(&other_uid));
         assert!(ui_state.post_user_pull_sync_pending());
         assert!(ui_state.take_post_user_pull_sync(&target_uid));
         assert!(!ui_state.take_post_user_pull_sync(&target_uid));
 
-        ui_state.begin_post_user_pull_sync(generation, target_uid.clone());
+        ui_state.begin_post_user_pull_sync(generation, target_uid.clone(), None);
         ui_state.advance_profile_generation();
         assert!(!ui_state.take_post_user_pull_sync(&target_uid));
 
         // Failure consumption is exactly-once for the current generation and
         // reports the ticket's account for ownership checks.
         let generation = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(generation, target_uid.clone());
+        ui_state.begin_post_user_pull_sync(generation, target_uid.clone(), None);
         assert_eq!(
             ui_state.take_post_user_pull_sync_on_failure(),
             Some(target_uid)
@@ -1007,7 +1066,11 @@ mod tests {
         // A tokenless refresh is already in flight when the switch to the
         // target profile is requested.
         assert!(ui_state.try_claim_refresh_user_pull());
-        ui_state.begin_post_user_pull_sync(generation, target_uid.clone());
+        ui_state.begin_post_user_pull_sync(
+            generation,
+            target_uid.clone(),
+            Some("previous-profile".to_owned()),
+        );
         assert!(!ui_state.try_claim_switch_user_pull(switch_token.clone(), generation));
 
         // The refresh fails against the still-installed outgoing account:
@@ -1024,6 +1087,11 @@ mod tests {
         assert_eq!(succeeded.resolved_switch_uid, Some(target_uid));
         assert!(!succeeded.completed_refresh);
         assert_eq!(succeeded.queued_switch_token, None);
+        assert_eq!(
+            succeeded.previous_profile_id,
+            Some("previous-profile".to_owned())
+        );
+        assert_eq!(succeeded.resolved_switch_generation, Some(generation));
         assert!(!ui_state.post_user_pull_sync_pending());
     }
 
@@ -1038,22 +1106,35 @@ mod tests {
         let second_uid = Some(UserId("second-user".to_owned()));
 
         assert!(ui_state.try_claim_switch_user_pull(first_token, first_generation));
-        ui_state.begin_post_user_pull_sync(first_generation, None);
+        ui_state.begin_post_user_pull_sync(first_generation, None, None);
 
         // A second switch supersedes the first while its pull is in flight.
         let second_generation = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(second_generation, second_uid.clone());
+        ui_state.begin_post_user_pull_sync(
+            second_generation,
+            second_uid.clone(),
+            Some("previous-profile".to_owned()),
+        );
         assert!(!ui_state.try_claim_switch_user_pull(second_token.clone(), second_generation));
 
         // The first pull's failure resolves nothing and dispatches the
         // second switch, whose pull then resolves its own ticket.
         let failed = ui_state.consume_user_pull_failure();
         assert_eq!(failed.resolved_switch_uid, None);
+        assert_eq!(failed.previous_profile_id, None);
         assert_eq!(failed.queued_switch_token, Some(second_token));
         assert!(ui_state.post_user_pull_sync_pending());
 
         let succeeded = ui_state.consume_user_pull_success(&second_uid);
         assert_eq!(succeeded.resolved_switch_uid, Some(second_uid));
+        assert_eq!(
+            succeeded.previous_profile_id,
+            Some("previous-profile".to_owned())
+        );
+        assert_eq!(
+            succeeded.resolved_switch_generation,
+            Some(second_generation)
+        );
         assert!(!ui_state.post_user_pull_sync_pending());
     }
 
@@ -1163,6 +1244,34 @@ mod tests {
         let failed = ui_state.consume_addon_pull_completion(false);
         assert!(failed.board_sync_needed);
         assert!(!ui_state.profile_addons_sync_pending());
+    }
+
+    #[test]
+    fn replace_inflight_addon_pull_supersedes_outgoing_and_queued_standalone() {
+        let ui_state = AppUiState::new();
+
+        // No pending sync: nothing to claim.
+        assert!(!ui_state.replace_inflight_addon_pull_with_profile());
+
+        // An outgoing standalone pull is in flight; a new profile sync
+        // begins behind it, so its pull queues.
+        assert!(ui_state.try_claim_standalone_addon_pull());
+        ui_state.begin_profile_addons_sync();
+        assert!(!ui_state.arm_profile_addons_pull());
+        assert!(ui_state.profile_addons_sync_pending());
+
+        // Replacing discards the outgoing claim and the queued pull, and
+        // claims one profile pull the caller may dispatch immediately.
+        assert!(ui_state.replace_inflight_addon_pull_with_profile());
+        // A second replace must not dispatch a duplicate of the armed pull.
+        assert!(!ui_state.replace_inflight_addon_pull_with_profile());
+
+        // The replaced pull's completion settles the sync as pull-completed
+        // with nothing else queued behind it.
+        let outcome = ui_state.consume_addon_pull_completion(true);
+        assert!(outcome.board_sync_needed);
+        assert_eq!(outcome.queued_pull, None);
+        assert!(ui_state.profile_addons_pull_completed());
     }
 
     #[test]

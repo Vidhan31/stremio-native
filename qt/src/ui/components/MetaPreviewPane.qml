@@ -322,7 +322,7 @@ Rectangle {
                         iconColor: DetailsController.isInLibrary ? Theme.accent : Theme.textPrimary
                         tooltipText: DetailsController.isInLibrary ? qsTr("Remove from Library") : qsTr(
                                                                          "Add to Library")
-                        onClicked: DiscoverController.toggleLibraryPreview()
+                        onClicked: DiscoverController.toggleLibraryPreview(DetailsController.mediaId)
                     }
 
                     AppIconButton {

@@ -572,7 +572,7 @@ mod bridge_impl {
                 video_id: &str,
             ) -> Result<()>;
             fn discover_play_preview(&self) -> Result<()>;
-            fn discover_toggle_library_preview(&self) -> Result<()>;
+            fn discover_toggle_library_preview(&self, library_id: &str) -> Result<()>;
 
             // Library
             fn library_load_next_page(&self) -> Result<()>;
@@ -1089,8 +1089,8 @@ mod bridge_impl {
             self.with_controllers(|c| c.discover.play_preview())
         }
 
-        fn discover_toggle_library_preview(&self) -> Result<(), String> {
-            self.with_controllers(|c| c.discover.toggle_library_preview())
+        fn discover_toggle_library_preview(&self, library_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.discover.toggle_library_preview_for(library_id))
         }
 
         fn library_load_next_page(&self) -> Result<(), String> {

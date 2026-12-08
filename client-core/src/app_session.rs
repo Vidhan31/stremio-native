@@ -270,7 +270,7 @@ impl ProfileController {
                         error: String::new(),
                     });
                 }
-                Ok((_previous_id, token, switch_uid, true)) => {
+                Ok((previous_id, token, switch_uid, true)) => {
                     playback_selections.clear();
                     metadata_enrichment::clear();
                     community_addons.reset_for_profile_switch();
@@ -322,7 +322,11 @@ impl ProfileController {
                         // add-on pull until then (see the UserPulledFromAPI
                         // handling in the event loop), so neither reads the
                         // outgoing account's key under the new local scope.
-                        ui_state.begin_post_user_pull_sync(generation, switch_uid);
+                        ui_state.begin_post_user_pull_sync(
+                            generation,
+                            switch_uid,
+                            Some(previous_id.as_str().to_owned()),
+                        );
                     }
                     match token {
                         Some(token) => {
@@ -1639,6 +1643,14 @@ impl WindowController {
         // actually starts (see `dispatch_sync_now_actions`).
         if self.ui_state.post_user_pull_sync_pending() {
             self.ui_state.request_pending_sync();
+            // The switch may have resolved between the check above and
+            // retaining the request, in which case the event loop's
+            // deferred-refresh handling already ran and will not see this
+            // flag. Re-check: if the ticket is gone, take the retained flag
+            // and dispatch now; otherwise leave it for the event loop.
+            if !self.ui_state.post_user_pull_sync_pending() && self.ui_state.take_pending_sync() {
+                dispatch_sync_now_actions(&self.runtime, &self.ui_state);
+            }
             return;
         }
         dispatch_sync_now_actions(&self.runtime, &self.ui_state);

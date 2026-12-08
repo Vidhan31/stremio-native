@@ -200,11 +200,13 @@ void DiscoverController::playPreview() {
     m_bridge->withActiveSession([](const auto& session) { session.discover_play_preview(); });
 }
 
-void DiscoverController::toggleLibraryPreview() {
+void DiscoverController::toggleLibraryPreview(const QString& mediaId) {
     if (m_bridge.isNull()) {
         return;
     }
-    m_bridge->withActiveSession([](const auto& session) { session.discover_toggle_library_preview(); });
+    const QByteArray idUtf8 = mediaId.toUtf8();
+    m_bridge->withActiveSession(
+        [&idUtf8](const auto& session) { session.discover_toggle_library_preview(toRustStr(idUtf8)); });
 }
 
 void DiscoverController::handleDiscoverSynced(const DiscoverSyncState& state) {

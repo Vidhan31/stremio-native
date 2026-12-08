@@ -414,8 +414,9 @@ fn first_sync_complete(
 }
 
 /// Whether the board's catalog rows are the plan for `profile`'s current
-/// add-ons. Spotlight rows core may hide while loading are tolerated when
-/// missing; every other planned row must be present, and no stale row may
+/// add-ons. Only rows core itself may omit are tolerated when missing:
+/// spotlight rows, and only while spotlight is enabled with catalog rows
+/// hidden. Every other planned row must be present, and no stale row may
 /// remain. A genuinely empty plan matches an empty board.
 fn board_plan_matches(
     board: &CatalogsWithExtra,
@@ -442,7 +443,17 @@ fn board_plan_matches(
     if actual.iter().any(|request| !expected.contains(request)) {
         return false;
     }
-    let spotlight = board_spotlight_requests(profile, content_settings);
+    // Core only computes spotlight requests (and only then hides those
+    // rows from the board) when spotlight is enabled; with catalog rows
+    // shown it omits nothing. Outside that combination no planned row is
+    // optional, so the default spotlight candidate must not be treated as
+    // omittable when spotlight is disabled.
+    let spotlight_settings = &profile.settings.board_spotlight;
+    let spotlight = if spotlight_settings.enabled && !spotlight_settings.show_catalog_rows {
+        board_spotlight_requests(profile, content_settings)
+    } else {
+        Vec::new()
+    };
     expected
         .iter()
         .filter(|request| !actual.contains(request))

@@ -450,24 +450,30 @@ pub fn start_event_loop(
                         details_membership.is_watched(),
                         details_membership.notifications_enabled(),
                     );
-                    let details_projection_changed = if meta_details_changed {
-                        details_route
-                            .as_ref()
-                            .is_some_and(|(_media_id, presentation)| {
-                                let fingerprint = models::details::projection_fingerprint(
-                                    &model.meta_details,
-                                    &details_membership,
-                                    *presentation,
-                                );
-                                let changed =
-                                    last_details_projection_fingerprint != Some(fingerprint);
-                                last_details_projection_fingerprint = Some(fingerprint);
-                                changed
-                            })
-                    } else {
-                        false
-                    };
-                    let details_sync_needed = meta_details_changed && details_projection_changed;
+                    let details_projection_changed =
+                        if meta_details_changed || details_context_changed {
+                            details_route
+                                .as_ref()
+                                .is_some_and(|(_media_id, presentation)| {
+                                    let fingerprint = models::details::projection_fingerprint(
+                                        &model.meta_details,
+                                        &details_membership,
+                                        *presentation,
+                                    );
+                                    let changed =
+                                        last_details_projection_fingerprint != Some(fingerprint);
+                                    last_details_projection_fingerprint = Some(fingerprint);
+                                    changed
+                                })
+                        } else {
+                            false
+                        };
+                    // The fingerprint carries resolved library/resume fields
+                    // from Ctx, so a Ctx-only change (e.g. resume progress)
+                    // must reproject too; the fingerprint still dedupes
+                    // unrelated context updates.
+                    let details_sync_needed = (meta_details_changed || details_context_changed)
+                        && details_projection_changed;
                     let details_stream_sync_needed =
                         meta_details_changed && details_route_id.is_some();
                     let details_library_sync_needed =
@@ -979,6 +985,44 @@ fn handle_cancelled_auth_completion(
     // `take_auth_completion` instead.
 }
 
+/// Restores the profile active before a failed switch. The storage scope
+/// is restored synchronously, before any deferred refresh is dispatched
+/// against the still-installed outgoing account; the persisted active
+/// profile and cached secrets follow on a spawned task guarded by the
+/// switch generation so a newer switch cannot be clobbered.
+fn restore_previous_profile_scope(
+    ui_state: &Arc<AppUiState>,
+    previous_profile_id: String,
+    generation: u64,
+) {
+    core_env::set_active_profile_scope(previous_profile_id.clone());
+    let ui_state = Arc::clone(ui_state);
+    tokio::spawn(async move {
+        if ui_state.profile_generation() != generation {
+            return;
+        }
+        if let Ok(previous) = crate::profiles::ProfileId::parse(previous_profile_id.clone())
+            && let Err(error) = crate::profiles::set_active_profile(&previous).await
+        {
+            tracing::warn!(%error, "could not restore previous active profile");
+        }
+        if ui_state.profile_generation() != generation {
+            return;
+        }
+        match crate::secure_settings::prepare_profile(&previous_profile_id, None).await {
+            Ok(prepared) => {
+                if ui_state.profile_generation() == generation {
+                    crate::secure_settings::commit_prepared_profile(prepared);
+                    core_env::set_active_profile_scope(previous_profile_id);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not restore previous profile secrets");
+            }
+        }
+    });
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the core event dispatcher handles every authentication, pull, and error transition in one ordered match"
@@ -987,7 +1031,7 @@ fn handle_core_event(
     event: &Event,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui: &UiHandle,
-    ui_state: &AppUiState,
+    ui_state: &Arc<AppUiState>,
 ) {
     match event {
         Event::AddonsPulledFromAPI { .. } => {
@@ -1016,13 +1060,12 @@ fn handle_core_event(
                     });
                 }
                 // The outgoing account's in-flight pull will be discarded
-                // by core now that this account is installed; release its
-                // claim so this sync's pull is not queued behind a
-                // completion that will never be emitted.
-                let _ = ui_state.invalidate_inflight_addon_pull();
-                // Only now is the target account installed, so the add-on
-                // pull reads that account's key instead of the outgoing one.
-                if ui_state.arm_profile_addons_pull() {
+                // by core now that this account is installed, without a
+                // completion. Replace its claim and any queued standalone
+                // pull with one claimed pull for this profile, then dispatch
+                // it: only now is the target account installed, so the pull
+                // reads that account's key instead of the outgoing one.
+                if ui_state.replace_inflight_addon_pull_with_profile() {
                     runtime.dispatch(RuntimeAction {
                         field: Some(crate::app_model::AppModelField::Ctx),
                         action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -1149,6 +1192,17 @@ fn handle_core_event(
                 // still-installed outgoing account and says nothing about
                 // the switch pull still to come.
                 let outcome = ui_state.consume_user_pull_failure();
+                // The switch failed, so the target account was never
+                // installed while the local scope already points at the
+                // target profile. Restore the previous profile and scope
+                // before anything below (board projection, retained
+                // refresh) reads or writes scoped storage.
+                if let (Some(previous_id), Some(generation)) = (
+                    outcome.previous_profile_id.clone(),
+                    outcome.resolved_switch_generation,
+                ) {
+                    restore_previous_profile_scope(ui_state, previous_id, generation);
+                }
                 // The pulled account was not installed, so no deferred sync may follow.
                 // Settle the add-on loading state here: no add-on pull will be
                 // dispatched for an account that was never installed.
@@ -1166,7 +1220,7 @@ fn handle_core_event(
                         models::board::emit_cleared_sync(runtime, ui, ui_state);
                     }
                     // A manual refresh retained while the switch was
-                    // pending runs now, against the current profile.
+                    // pending runs now, against the restored profile.
                     if ui_state.take_pending_sync() {
                         crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
                     }
@@ -1371,7 +1425,7 @@ mod tests {
         crate::models::board::clear_sync_state();
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
-        let ui_state = AppUiState::new();
+        let ui_state = Arc::new(AppUiState::new());
         let runtime = test_runtime_with_selected_board();
         ui_state.begin_profile_addons_sync();
 
@@ -1418,7 +1472,7 @@ mod tests {
         crate::models::board::clear_sync_state();
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
-        let ui_state = AppUiState::new();
+        let ui_state = Arc::new(AppUiState::new());
         let runtime = test_runtime_with_selected_board();
         ui_state.begin_profile_addons_sync();
         ui_state.arm_profile_addons_pull();
@@ -1449,7 +1503,7 @@ mod tests {
     fn routes_auth_errors_to_auth_error_and_ignores_offline_logout() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
-        let ui_state = AppUiState::new();
+        let ui_state = Arc::new(AppUiState::new());
         let runtime = test_runtime();
         let auth_request = AuthRequest::Login {
             email: "viewer@example.com".to_owned(),
@@ -1504,7 +1558,7 @@ mod tests {
     fn cancelled_auth_error_releases_only_after_suppressing_its_result() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
-        let ui_state = AppUiState::new();
+        let ui_state = Arc::new(AppUiState::new());
         let auth_request = AuthRequest::Login {
             email: "viewer@example.com".to_owned(),
             password: String::new(),
@@ -1539,7 +1593,7 @@ mod tests {
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
-        let ui_state = AppUiState::new();
+        let ui_state = Arc::new(AppUiState::new());
         let retired_request = AuthRequest::Login {
             email: "old@example.com".to_owned(),
             password: String::new(),
@@ -1593,7 +1647,7 @@ mod tests {
     fn logout_confirmation_releases_cancelled_auth_barrier() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
-        let ui_state = AppUiState::new();
+        let ui_state = Arc::new(AppUiState::new());
         let runtime = test_runtime();
         let auth_request = AuthRequest::Login {
             email: "viewer@example.com".to_owned(),
@@ -1624,11 +1678,11 @@ mod tests {
         crate::models::board::clear_sync_state();
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
-        let ui_state = AppUiState::new();
+        let ui_state = Arc::new(AppUiState::new());
         let runtime = test_runtime_with_selected_board();
         let generation = ui_state.advance_profile_generation();
         ui_state.begin_profile_addons_sync();
-        ui_state.begin_post_user_pull_sync(generation, None);
+        ui_state.begin_post_user_pull_sync(generation, None, None);
         assert!(
             ui_state.try_claim_switch_user_pull(AuthKey("switch-token".to_owned()), generation)
         );
@@ -1726,7 +1780,7 @@ mod tests {
     fn emits_logged_out_on_account_deleted() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
-        let ui_state = AppUiState::new();
+        let ui_state = Arc::new(AppUiState::new());
         let runtime = test_runtime();
 
         handle_core_event(
