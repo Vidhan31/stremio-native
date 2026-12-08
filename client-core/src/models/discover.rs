@@ -309,7 +309,7 @@ impl DiscoverController {
                 let membership = crate::models::details::resolved_library_membership(&model, &id);
                 crate::models::details::sync(
                     &model.meta_details,
-                    membership,
+                    &membership,
                     &self.navigation,
                     &self.ui,
                     crate::models::details::current_filter_revision(),
@@ -357,10 +357,27 @@ impl DiscoverController {
     }
 
     pub fn toggle_library_preview(&self) {
+        // Capture the displayed preview and route revision at click time:
+        // the spawned task must not act on a different title if the
+        // selection moves before it runs.
+        let snapshot = self.navigation.snapshot();
+        let Some(displayed_id) = snapshot.discover_preview_id else {
+            return;
+        };
+        let route_revision = snapshot.revision;
         let rt = Arc::clone(&self.runtime);
+        let navigation = self.navigation.clone();
         tokio::spawn(async move {
+            let current = navigation.snapshot();
+            if current.revision != route_revision
+                || current.discover_preview_id.as_deref() != Some(displayed_id.as_str())
+            {
+                return;
+            }
             let model = rt.model().expect("model read failed");
-            if let Some(selected) = &model.meta_details.selected {
+            if let Some(selected) = &model.meta_details.selected
+                && selected.meta_path.id == displayed_id
+            {
                 let selected_id = selected.meta_path.id.clone();
                 let meta_preview = crate::models::details::find_ready_meta_item(
                     &model.meta_details.meta_items,

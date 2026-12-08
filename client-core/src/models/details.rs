@@ -34,11 +34,14 @@ use crate::{
 /// Library state resolved by the meta item's actual (preview) ID, which may
 /// differ from the selected ID. Carries the flags projected into details so
 /// the complete snapshot agrees with the library-flags patch event.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LibraryMembership {
     in_library: bool,
     watched: bool,
     notifications_enabled: bool,
+    /// Resume video of the saved record under the resolved preview ID.
+    resume_video_id: Option<String>,
+    resume_progress: f64,
 }
 
 impl LibraryMembership {
@@ -46,6 +49,8 @@ impl LibraryMembership {
         in_library: false,
         watched: false,
         notifications_enabled: true,
+        resume_video_id: None,
+        resume_progress: 0.0,
     };
 
     #[must_use]
@@ -54,19 +59,29 @@ impl LibraryMembership {
             in_library: !item.removed,
             watched: item.watched(),
             notifications_enabled: !item.state.no_notif,
+            resume_video_id: item.state.video_id.clone(),
+            resume_progress: item.progress(),
         })
     }
 
-    pub(crate) const fn is_member(self) -> bool {
+    pub(crate) const fn is_member(&self) -> bool {
         self.in_library
     }
 
-    pub(crate) const fn is_watched(self) -> bool {
+    pub(crate) const fn is_watched(&self) -> bool {
         self.watched
     }
 
-    pub(crate) const fn notifications_enabled(self) -> bool {
+    pub(crate) const fn notifications_enabled(&self) -> bool {
         self.notifications_enabled
+    }
+
+    pub(crate) fn resume_video_id(&self) -> Option<&str> {
+        self.resume_video_id.as_deref()
+    }
+
+    pub(crate) const fn resume_progress(&self) -> f64 {
+        self.resume_progress
     }
 }
 
@@ -261,14 +276,36 @@ impl DetailsController {
         // under the resolved preview ID, which may differ from the selected
         // ID (`meta_details.library_item` is derived from the selected ID).
         // Titles without a saved record stay unwatched, as before.
-        let is_watched = self
-            .runtime
-            .model()
-            .is_ok_and(|model| resolved_is_watched(&model));
-        self.runtime.dispatch(RuntimeAction {
-            field: None,
-            action: Action::MetaDetails(ActionMetaDetails::MarkAsWatched(!is_watched)),
+        let resolution = self.runtime.model().ok().and_then(|model| {
+            let selected = model.meta_details.selected.as_ref()?;
+            let library_id =
+                resolved_library_item_id(&model.meta_details.meta_items, &selected.meta_path.id);
+            let saved = model.ctx.library.items.get(&library_id).cloned();
+            let ids_differ = library_id != selected.meta_path.id;
+            let is_watched = resolved_is_watched(&model);
+            Some((library_id, saved, ids_differ, is_watched))
         });
+        let Some((library_id, saved, ids_differ, is_watched)) = resolution else {
+            return;
+        };
+        if ids_differ && saved.is_some() {
+            // Seed the mutation from the saved record under the resolved
+            // ID: dispatching `MarkAsWatched` would instead merge core's
+            // default temporary `meta_details.library_item` (derived from
+            // the selected ID) over it and lose the saved state.
+            self.runtime.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::LibraryItemMarkAsWatched {
+                    id: library_id,
+                    is_watched: !is_watched,
+                }),
+            });
+        } else {
+            self.runtime.dispatch(RuntimeAction {
+                field: None,
+                action: Action::MetaDetails(ActionMetaDetails::MarkAsWatched(!is_watched)),
+            });
+        }
     }
 
     /// Opens a metadata link (genre, cast, director) via deep-link routing.
@@ -315,6 +352,17 @@ impl DetailsController {
     )]
     pub fn notifications_changed(&self, enabled: bool) {
         let item_id = self.runtime.model().ok().and_then(|model| {
+            // Use the saved record under the resolved preview ID whenever
+            // it differs from the selected ID, matching the projection;
+            // fall back to `meta_details.library_item` otherwise.
+            let selected = model.meta_details.selected.as_ref()?;
+            let library_id =
+                resolved_library_item_id(&model.meta_details.meta_items, &selected.meta_path.id);
+            if library_id != selected.meta_path.id
+                && model.ctx.library.items.contains_key(&library_id)
+            {
+                return Some(library_id);
+            }
             model
                 .meta_details
                 .library_item
@@ -551,7 +599,7 @@ impl DetailsController {
     }
 
     /// Reprojects the active `MetaDetails` slice into a [`DetailsSyncView`].
-    pub fn sync(&self, meta_details: &MetaDetails, membership: LibraryMembership) {
+    pub fn sync(&self, meta_details: &MetaDetails, membership: &LibraryMembership) {
         let filter_revision = current_filter_revision();
         let route_revision = self.navigation.snapshot().revision;
         sync(
@@ -575,7 +623,7 @@ impl DetailsController {
             .map_or(LibraryMembership::NOT_IN_LIBRARY, |selected| {
                 resolved_library_membership(&model, &selected.meta_path.id)
             });
-        self.sync(&model.meta_details, membership);
+        self.sync(&model.meta_details, &membership);
     }
 }
 
@@ -609,7 +657,7 @@ pub fn open_details_route(
         let membership = resolved_library_membership(&model, id);
         sync(
             &model.meta_details,
-            membership,
+            &membership,
             navigation,
             ui,
             filter_revision,
@@ -809,13 +857,9 @@ fn projected_links(meta: &MetaItem, categories: &[&str]) -> Vec<String> {
 /// results are deliberately excluded: they update the stream selector, but do
 /// not require cloning and rebuilding all metadata, chips, seasons, and
 /// episodes for every individual addon response.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the fingerprint intentionally covers every detail field that affects the single UI projection"
-)]
 pub(crate) fn projection_fingerprint(
     meta_details: &MetaDetails,
-    membership: LibraryMembership,
+    membership: &LibraryMembership,
     presentation: DetailsPresentation,
 ) -> SyncFingerprint {
     let mut fingerprint = Fingerprint::new();
@@ -836,19 +880,10 @@ pub(crate) fn projection_fingerprint(
 
     fingerprint.bool(membership.is_watched());
     fingerprint.bool(membership.notifications_enabled());
-    fingerprint.optional_str(
-        meta_details
-            .library_item
-            .as_ref()
-            .and_then(|item| item.state.video_id.as_deref()),
-    );
-    fingerprint.u64(
-        meta_details
-            .library_item
-            .as_ref()
-            .map(|item| item.progress().to_bits())
-            .unwrap_or_default(),
-    );
+    // Resume state comes from the saved record under the resolved preview
+    // ID (`membership`), not `meta_details.library_item` (selected ID).
+    fingerprint.optional_str(membership.resume_video_id());
+    fingerprint.u64(membership.resume_progress().to_bits());
     fingerprint.usize(meta_details.meta_items.len());
     for resource in &meta_details.meta_items {
         fingerprint.str(resource.request.base.as_str());
@@ -929,7 +964,7 @@ pub(crate) fn projection_fingerprint(
 #[tracing::instrument(skip_all)]
 pub fn sync(
     meta_details: &MetaDetails,
-    membership: LibraryMembership,
+    membership: &LibraryMembership,
     navigation: &NavigationController,
     ui: &UiHandle,
     filter_revision: u64,
@@ -984,7 +1019,7 @@ pub fn sync(
 )]
 pub fn build_sync(
     meta_details: &MetaDetails,
-    membership: LibraryMembership,
+    membership: &LibraryMembership,
     navigation: &NavigationController,
     ui: &UiHandle,
     filter_revision: u64,
@@ -1162,10 +1197,8 @@ pub fn build_sync(
 
     let route_reset = id_changed || route_opened;
     if route_reset {
-        let resumed_season = meta_details
-            .library_item
-            .as_ref()
-            .and_then(|item| item.state.video_id.as_deref())
+        let resumed_season = membership
+            .resume_video_id()
             .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
             .and_then(|video| video.series_info.as_ref())
             .and_then(|info| i32::try_from(info.season).ok());
@@ -1262,12 +1295,11 @@ pub fn build_sync(
                 .is_some_and(|watched| watched.get_video(&video.id));
             let is_scheduled = meta_item.preview.behavior_hints.has_scheduled_videos;
             let is_upcoming = is_scheduled && video.released.is_some_and(|released| released > now);
-            let progress = meta_details
-                .library_item
-                .as_ref()
-                .filter(|item| item.state.video_id.as_deref() == Some(video.id.as_str()))
-                .map(|item| crate::models::progress_to_f32(item.progress()))
-                .unwrap_or_default();
+            let progress = if membership.resume_video_id() == Some(video.id.as_str()) {
+                crate::models::progress_to_f32(membership.resume_progress())
+            } else {
+                Default::default()
+            };
 
             let thumb_url = video
                 .thumbnail
@@ -1521,7 +1553,7 @@ mod tests {
 
         sync(
             &meta_details,
-            LibraryMembership::NOT_IN_LIBRARY,
+            &LibraryMembership::NOT_IN_LIBRARY,
             &navigation,
             &ui,
             current_filter_revision(),
@@ -1647,7 +1679,7 @@ mod tests {
 
         let view = build_sync(
             &meta_details,
-            membership,
+            &membership,
             &navigation,
             &ui,
             current_filter_revision(),

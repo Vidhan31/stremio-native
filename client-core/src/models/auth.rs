@@ -414,18 +414,18 @@ impl AuthController {
     pub fn logout(&self) {
         let rt = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
-        let ui_state = Arc::clone(&self.ui_state);
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
-        let cancelled_auth = self.ui_state.cancel_auth_attempt();
+        // The cancelled attempt's barrier stays held until the event loop
+        // processes core's logout confirmation, so an identical retry
+        // cannot be dispatched (and have its result discarded by core)
+        // before the logout that invalidated the cancelled attempt.
+        let _ = self.ui_state.cancel_auth_attempt();
         self.ui_state.set_guest_mode(false);
         tokio::spawn(async move {
             rt.dispatch(RuntimeAction {
                 field: None,
                 action: Action::Ctx(ActionCtx::Logout),
             });
-            if let Some(request) = cancelled_auth.as_ref() {
-                ui_state.finish_cancelled_auth(request);
-            }
             ui.emit(UiEvent::LoggedOut);
         });
     }
@@ -689,6 +689,12 @@ mod tests {
             password: "secret".to_owned(),
             facebook: false,
         };
+        // Dispatching the logout alone does not release the barrier; the
+        // event loop retires the cancelled attempt on core's logout
+        // confirmation (simulated here), after which a retry may begin.
+        assert!(ui_state.has_cancelled_auth());
+        assert!(!ui_state.begin_auth(matching.clone()));
+        ui_state.retire_cancelled_auth();
         assert!(!ui_state.has_cancelled_auth());
         assert!(ui_state.begin_auth(matching));
     }

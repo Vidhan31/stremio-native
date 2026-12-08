@@ -61,6 +61,7 @@ struct AddonReorderPersistTask {
     profile: stremio_core::types::profile::Profile,
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     ui: UiHandle,
+    ui_state: Arc<AppUiState>,
 }
 
 fn reorder_writer() -> &'static tokio::sync::mpsc::UnboundedSender<AddonReorderPersistTask> {
@@ -81,6 +82,7 @@ async fn persist_addon_reorder(task: AddonReorderPersistTask) {
         profile,
         runtime,
         ui,
+        ui_state,
     } = task;
     let order = profile
         .addons
@@ -125,10 +127,14 @@ async fn persist_addon_reorder(task: AddonReorderPersistTask) {
     };
     match fetch_api::<DesktopEnv, _, _, SuccessResponse>(&request).await {
         Ok(APIResult::Ok(_)) => {
-            runtime.dispatch(RuntimeAction {
-                field: None,
-                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
-            });
+            // Serialized behind any in-flight pull; when busy the pull is
+            // queued and dispatched by the event loop on its completion.
+            if ui_state.try_claim_standalone_addon_pull() {
+                runtime.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+                });
+            }
         }
         Ok(APIResult::Err(error)) => {
             tracing::error!(?error, "addon order was rejected by the API");
@@ -530,6 +536,7 @@ impl AddonsController {
             profile,
             runtime: Arc::clone(&self.runtime),
             ui: self.ui.clone(),
+            ui_state: Arc::clone(&self.ui_state),
         });
     }
 

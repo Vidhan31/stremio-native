@@ -10,6 +10,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use stremio_core::types::{api::AuthRequest, profile::UID};
@@ -25,18 +26,72 @@ pub struct AppUiState {
     profile_generation: AtomicU64,
     auth: Mutex<AuthState>,
     post_user_pull_sync: Mutex<Option<PostUserPullSync>>,
+    pending_sync: AtomicBool,
+    last_sync_started: Mutex<Option<Instant>>,
     local_search: Mutex<LocalSearchQueryState>,
     addons_search_query: Mutex<String>,
     event_modal_addon_manifest_url: Mutex<String>,
 }
 
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a distinct phase of the serialized add-on pull lifecycle"
+)]
 struct ProfileAddonsSyncState {
     pending: bool,
     /// True only once the pull belonging to this sync has been dispatched.
     /// Completions arriving while unarmed belong to an earlier pull and
     /// must not settle this sync.
     armed: bool,
+    /// The armed pull's completion was consumed, but the board plan may not
+    /// reflect the refreshed add-ons yet. Settlement waits for the plan.
+    pull_completed: bool,
+    /// An add-on pull (profile or standalone) is dispatched and its
+    /// completion has not been consumed yet. Pulls are serialized behind
+    /// this flag so a completion can only belong to the dispatched pull.
+    in_flight: bool,
+    /// A pull requested while another was in flight, dispatched by the
+    /// event loop once the in-flight completion is consumed.
+    queued_pull: Option<QueuedAddonPull>,
+}
+
+/// An add-on pull deferred until the in-flight pull's completion is consumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueuedAddonPull {
+    /// Pull owned by the pending profile sync; dispatching it arms the sync.
+    Profile,
+    /// Standalone refresh pull (manual sync or add-on reorder).
+    Standalone,
+}
+
+/// Outcome of consuming one add-on pull completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AddonPullCompletion {
+    /// The completion settled profile add-on loading enough to reproject
+    /// the board (immediately on failure, or awaiting the refreshed plan
+    /// on success).
+    pub board_sync_needed: bool,
+    /// A pull deferred behind this one, now claimed; the caller dispatches it.
+    pub queued_pull: Option<QueuedAddonPull>,
+}
+
+/// Takes the queued pull (if any) and claims it as the next in-flight pull.
+fn take_queued_pull(state: &mut ProfileAddonsSyncState) -> Option<QueuedAddonPull> {
+    let queued = state.queued_pull.take()?;
+    let effective = match queued {
+        QueuedAddonPull::Profile if state.pending => {
+            state.armed = true;
+            state.pull_completed = false;
+            queued
+        }
+        // No pending sync owns a profile pull any more; dispatching it as a
+        // standalone refresh still fetches the current add-ons.
+        QueuedAddonPull::Profile => QueuedAddonPull::Standalone,
+        queued @ QueuedAddonPull::Standalone => queued,
+    };
+    state.in_flight = true;
+    Some(effective)
 }
 
 #[derive(Debug)]
@@ -80,6 +135,8 @@ impl AppUiState {
             profile_generation: AtomicU64::new(0),
             auth: Mutex::new(AuthState::default()),
             post_user_pull_sync: Mutex::new(None),
+            pending_sync: AtomicBool::new(false),
+            last_sync_started: Mutex::new(None),
             local_search: Mutex::new(LocalSearchQueryState::default()),
             addons_search_query: Mutex::new(String::new()),
             event_modal_addon_manifest_url: Mutex::new(String::new()),
@@ -156,29 +213,121 @@ impl AppUiState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pending = true;
         state.armed = false;
+        state.pull_completed = false;
+        // A pull queued under the outgoing profile is superseded by this
+        // sync's own pull. An in-flight pull is preserved: its completion
+        // (or its silent discard on account change) is consumed first.
+        state.queued_pull = None;
     }
 
-    /// Marks the pull dispatched for the pending sync as the one whose
-    /// completion (or failure) may settle it.
-    pub fn arm_profile_addons_pull(&self) {
+    /// Claims the pending sync's pull. Returns `true` when the caller may
+    /// dispatch it now; when another pull is still in flight the pull is
+    /// queued instead and the caller must not dispatch yet, so completions
+    /// stay correlated with the pull that owns them.
+    pub fn arm_profile_addons_pull(&self) -> bool {
         let mut state = self
             .profile_addons_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.pending {
-            state.armed = true;
+        if !state.pending || state.pull_completed {
+            return false;
+        }
+        if state.in_flight {
+            state.queued_pull = Some(QueuedAddonPull::Profile);
+            return false;
+        }
+        state.armed = true;
+        state.in_flight = true;
+        true
+    }
+
+    /// Claims a standalone add-on pull, serialized behind any in-flight
+    /// pull like [`Self::arm_profile_addons_pull`]. Returns `true` when the
+    /// caller may dispatch now.
+    pub fn try_claim_standalone_addon_pull(&self) -> bool {
+        let mut state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.in_flight {
+            if state.queued_pull.is_none() {
+                state.queued_pull = Some(QueuedAddonPull::Standalone);
+            }
+            return false;
+        }
+        state.in_flight = true;
+        true
+    }
+
+    /// Consumes the completion of the one in-flight pull. A successful
+    /// armed pull only marks the sync pull-completed (the board plan must
+    /// still be applied before settlement); a failed armed pull settles
+    /// immediately because no refreshed plan will arrive. A completion
+    /// while unarmed belongs to an earlier or standalone pull and settles
+    /// nothing.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "success distinguishes a settled pull from a failed one in the same consumption path"
+    )]
+    #[must_use]
+    pub fn consume_addon_pull_completion(&self, success: bool) -> AddonPullCompletion {
+        let mut state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_flight = false;
+        let mut board_sync_needed = false;
+        if state.armed {
+            state.armed = false;
+            if success {
+                if state.pending && !state.pull_completed {
+                    state.pull_completed = true;
+                    board_sync_needed = true;
+                }
+            } else if state.pending {
+                state.pending = false;
+                state.pull_completed = false;
+                board_sync_needed = true;
+            }
+        }
+        let queued_pull = take_queued_pull(&mut state);
+        AddonPullCompletion {
+            board_sync_needed,
+            queued_pull,
         }
     }
 
+    /// Drops the in-flight claim after an account change, whose result
+    /// core discards silently instead of emitting a completion. Dispatches
+    /// a queued pull immediately (claiming it) so it is not stranded. An
+    /// armed pull is left alone: it was dispatched for the current sync
+    /// after the account change was initiated (e.g. the guest pull queued
+    /// behind a switch's logout), and its completion is still coming.
+    #[must_use]
+    pub fn invalidate_inflight_addon_pull(&self) -> Option<QueuedAddonPull> {
+        let mut state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.armed {
+            return None;
+        }
+        state.in_flight = false;
+        take_queued_pull(&mut state)
+    }
+
+    /// Settles the pending sync once its pull completed and the board plan
+    /// reflects the refreshed add-ons, or directly for a failed pull.
     #[must_use]
     pub fn finish_profile_addons_sync(&self) -> bool {
         let mut state = self
             .profile_addons_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.pending && state.armed {
+        if state.pending && (state.armed || state.pull_completed) {
             state.pending = false;
             state.armed = false;
+            state.pull_completed = false;
             true
         } else {
             false
@@ -196,6 +345,8 @@ impl AppUiState {
         let was_pending = state.pending;
         state.pending = false;
         state.armed = false;
+        state.pull_completed = false;
+        state.queued_pull = None;
         was_pending
     }
 
@@ -205,6 +356,14 @@ impl AppUiState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending
+    }
+
+    #[must_use]
+    pub fn profile_addons_pull_completed(&self) -> bool {
+        self.profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pull_completed
     }
 
     pub fn advance_profile_generation(&self) -> u64 {
@@ -264,13 +423,45 @@ impl AppUiState {
     /// the pull's target, so it cannot be correlated by UID; serialization of
     /// refresh pulls while a ticket is pending is what keeps unrelated
     /// failures from consuming it.
-    pub fn take_post_user_pull_sync_on_failure(&self) -> bool {
+    pub fn take_post_user_pull_sync_on_failure(&self) -> Option<UID> {
         let pending = self
             .post_user_pull_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        pending.is_some_and(|ticket| ticket.generation == self.profile_generation())
+        pending
+            .filter(|ticket| ticket.generation == self.profile_generation())
+            .map(|ticket| ticket.uid)
+    }
+
+    /// Retains a manual refresh requested while a profile-switch pull is
+    /// pending, as a single request to run once the switch resolves.
+    pub fn request_pending_sync(&self) {
+        self.pending_sync.store(true, Ordering::Release);
+    }
+
+    /// Consumes a retained manual refresh, if any.
+    pub fn take_pending_sync(&self) -> bool {
+        self.pending_sync.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether the focus-sync debounce has elapsed since the last refresh
+    /// actually started.
+    #[must_use]
+    pub fn focus_sync_elapsed(&self, debounce: Duration) -> bool {
+        let last = self
+            .last_sync_started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        last.is_none_or(|prev| prev.elapsed() >= debounce)
+    }
+
+    /// Records that a refresh actually started now.
+    pub fn mark_sync_started(&self) {
+        *self
+            .last_sync_started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
     }
 
     /// Records the authentication request whose completion the UI is waiting for.
@@ -372,6 +563,22 @@ impl AppUiState {
                 .id;
             state.retired.push_back(attempt_id);
             state.cancelled = None;
+        }
+    }
+
+    /// Retires the cancelled attempt on core's logout confirmation.
+    ///
+    /// The barrier is held until `UserLoggedOut` arrives, so a retry can
+    /// never be dispatched into core before the logout that invalidated
+    /// the cancelled attempt has been processed (and the retry's own
+    /// result discarded as a side effect).
+    pub fn retire_cancelled_auth(&self) {
+        let mut state = self
+            .auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cancelled) = state.cancelled.take() {
+            state.retired.push_back(cancelled.id);
         }
     }
 
@@ -595,11 +802,15 @@ mod tests {
         ui_state.advance_profile_generation();
         assert!(!ui_state.take_post_user_pull_sync(&target_uid));
 
-        // Failure consumption is exactly-once for the current generation.
+        // Failure consumption is exactly-once for the current generation and
+        // reports the ticket's account for ownership checks.
         let generation = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(generation, target_uid);
-        assert!(ui_state.take_post_user_pull_sync_on_failure());
-        assert!(!ui_state.take_post_user_pull_sync_on_failure());
+        ui_state.begin_post_user_pull_sync(generation, target_uid.clone());
+        assert_eq!(
+            ui_state.take_post_user_pull_sync_on_failure(),
+            Some(target_uid)
+        );
+        assert_eq!(ui_state.take_post_user_pull_sync_on_failure(), None);
     }
 
     #[test]
@@ -611,9 +822,74 @@ mod tests {
         assert!(!ui_state.finish_profile_addons_sync());
         assert!(ui_state.profile_addons_sync_pending());
 
-        ui_state.arm_profile_addons_pull();
+        assert!(ui_state.arm_profile_addons_pull());
         assert!(ui_state.finish_profile_addons_sync());
         assert!(!ui_state.profile_addons_sync_pending());
         assert!(!ui_state.finish_profile_addons_sync());
+    }
+
+    #[test]
+    fn addon_pulls_are_serialized_and_completions_stay_correlated() {
+        let ui_state = AppUiState::new();
+
+        // First sync claims the in-flight pull.
+        ui_state.begin_profile_addons_sync();
+        assert!(ui_state.arm_profile_addons_pull());
+        // A new sync beginning behind it cannot dispatch its own pull yet.
+        ui_state.begin_profile_addons_sync();
+        assert!(!ui_state.arm_profile_addons_pull());
+        // The stale completion is consumed without settling the new sync,
+        // and hands the queued profile pull to the caller.
+        let stale = ui_state.consume_addon_pull_completion(true);
+        assert!(!stale.board_sync_needed);
+        assert_eq!(stale.queued_pull, Some(QueuedAddonPull::Profile));
+        assert!(ui_state.profile_addons_sync_pending());
+        assert!(!ui_state.profile_addons_pull_completed());
+        // The queued pull's success only marks pull-completed; settlement
+        // still waits for the board plan (finish after the plan matches).
+        let owned = ui_state.consume_addon_pull_completion(true);
+        assert!(owned.board_sync_needed);
+        assert_eq!(owned.queued_pull, None);
+        assert!(ui_state.profile_addons_pull_completed());
+        assert!(ui_state.finish_profile_addons_sync());
+        assert!(!ui_state.profile_addons_sync_pending());
+
+        // A standalone pull cannot overlap either; it queues behind.
+        assert!(ui_state.try_claim_standalone_addon_pull());
+        ui_state.begin_profile_addons_sync();
+        assert!(!ui_state.arm_profile_addons_pull());
+        let standalone = ui_state.consume_addon_pull_completion(true);
+        assert_eq!(standalone.queued_pull, Some(QueuedAddonPull::Profile));
+        let failed = ui_state.consume_addon_pull_completion(false);
+        assert!(failed.board_sync_needed);
+        assert!(!ui_state.profile_addons_sync_pending());
+    }
+
+    #[test]
+    fn cancelled_auth_barrier_holds_until_logout_retirement() {
+        let ui_state = AppUiState::new();
+        let request = login_request();
+
+        assert!(ui_state.begin_auth(request.clone()));
+        let _ = ui_state.cancel_auth_attempt();
+        // No retry may begin until the logout confirmation retires it.
+        assert!(!ui_state.begin_auth(request.clone()));
+        ui_state.retire_cancelled_auth();
+        assert!(ui_state.begin_auth(request));
+    }
+
+    #[test]
+    fn pending_sync_is_single_and_exactly_once() {
+        let ui_state = AppUiState::new();
+
+        ui_state.request_pending_sync();
+        ui_state.request_pending_sync();
+        assert!(ui_state.take_pending_sync());
+        assert!(!ui_state.take_pending_sync());
+
+        assert!(ui_state.focus_sync_elapsed(Duration::from_secs(5)));
+        ui_state.mark_sync_started();
+        assert!(!ui_state.focus_sync_elapsed(Duration::from_secs(5)));
+        assert!(ui_state.focus_sync_elapsed(Duration::from_secs(0)));
     }
 }

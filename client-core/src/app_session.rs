@@ -333,22 +333,20 @@ impl ProfileController {
                             None => Action::Ctx(ActionCtx::Logout),
                         },
                     });
-                    if !has_token && let Some(request) = cancelled_auth.as_ref() {
-                        // Logout may prevent the cancelled attempt's completion
-                        // from ever arriving; release the barrier (retiring the
-                        // attempt so any late completion is still rejected).
-                        ui_state.finish_cancelled_auth(request);
-                    }
                     drop(cancelled_auth);
                     if !has_token {
                         // Logout was dispatched first, so core installs the
                         // default profile before processing this pull; its
-                        // completion settles the add-on loading state.
-                        ui_state.arm_profile_addons_pull();
-                        runtime.dispatch(RuntimeAction {
-                            field: Some(AppModelField::Ctx),
-                            action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
-                        });
+                        // completion settles the add-on loading state. The
+                        // cancelled auth barrier stays held until core's
+                        // logout confirmation retires it in the event loop,
+                        // so no retry can overlap the logout.
+                        if ui_state.arm_profile_addons_pull() {
+                            runtime.dispatch(RuntimeAction {
+                                field: Some(AppModelField::Ctx),
+                                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+                            });
+                        }
                     }
                     trigger_initial_load(&runtime);
                     ui_state.set_addon_details_open(false);
@@ -1605,62 +1603,31 @@ const FOCUS_SYNC_DEBOUNCE: Duration = Duration::from_secs(5);
 pub struct WindowController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: Arc<AppUiState>,
-    last_sync: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl WindowController {
     /// Synchronizes library, addons, profile, and notifications when the window regains focus.
     pub fn dispatch_focus_sync(&self) {
-        {
-            let mut last = self
-                .last_sync
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = std::time::Instant::now();
-            if let Some(prev) = *last
-                && now.duration_since(prev) < FOCUS_SYNC_DEBOUNCE
-            {
-                return;
-            }
-            *last = Some(now);
+        if !self.ui_state.focus_sync_elapsed(FOCUS_SYNC_DEBOUNCE) {
+            return;
         }
         self.sync_now();
     }
 
     /// Immediately synchronizes library, addons, profile, and notifications with the Stremio API.
     pub fn sync_now(&self) {
-        {
-            let mut last = self
-                .last_sync
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *last = Some(std::time::Instant::now());
-        }
         // Serialize refresh pulls behind a pending profile-switch pull: core
         // reports only an account UID on completion, which cannot separate a
         // refresh (tokenless) pull from the switch pull when local profiles
-        // share an account.
+        // share an account. Retain the request instead of dropping it; the
+        // event loop runs it against the current profile once the switch
+        // resolves. The focus-sync debounce only advances when a refresh
+        // actually starts (see `dispatch_sync_now_actions`).
         if self.ui_state.post_user_pull_sync_pending() {
+            self.ui_state.request_pending_sync();
             return;
         }
-        let has_auth = self
-            .runtime
-            .model()
-            .is_ok_and(|model| model.ctx.profile.auth.is_some());
-        for action in [
-            Some(ActionCtx::PullAddonsFromAPI),
-            has_auth.then_some(ActionCtx::PullUserFromAPI { token: None }),
-            has_auth.then_some(ActionCtx::SyncLibraryWithAPI),
-            has_auth.then_some(ActionCtx::PullNotifications),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self.runtime.dispatch(RuntimeAction {
-                field: Some(AppModelField::Ctx),
-                action: Action::Ctx(action),
-            });
-        }
+        dispatch_sync_now_actions(&self.runtime, &self.ui_state);
     }
 
     /// Returns `true` when `path` is a `.torrent` file (case-insensitive).
@@ -1697,6 +1664,35 @@ impl WindowController {
                     tracing::warn!(path = %display_path, %error, "torrent import task stopped");
                 }
             }
+        });
+    }
+}
+
+/// Dispatches one manual/focus refresh against the currently installed
+/// profile and advances the focus-sync debounce at that moment. The
+/// add-on pull is serialized behind any in-flight pull; when busy it is
+/// queued and dispatched by the event loop on its completion.
+pub(crate) fn dispatch_sync_now_actions(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: &AppUiState,
+) {
+    ui_state.mark_sync_started();
+    let has_auth = runtime
+        .model()
+        .is_ok_and(|model| model.ctx.profile.auth.is_some());
+    let claim_addon_pull = ui_state.try_claim_standalone_addon_pull();
+    for action in [
+        claim_addon_pull.then_some(ActionCtx::PullAddonsFromAPI),
+        has_auth.then_some(ActionCtx::PullUserFromAPI { token: None }),
+        has_auth.then_some(ActionCtx::SyncLibraryWithAPI),
+        has_auth.then_some(ActionCtx::PullNotifications),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::Ctx),
+            action: Action::Ctx(action),
         });
     }
 }
@@ -2088,7 +2084,6 @@ impl AppSession {
         let window_controller = WindowController {
             runtime: Arc::clone(&runtime),
             ui_state: Arc::clone(&ui_state),
-            last_sync: Arc::new(Mutex::new(None)),
         };
 
         let mut download_progress = download_manager.subscribe();
@@ -2121,11 +2116,12 @@ impl AppSession {
         // for a guest core answers the pull synchronously with its official
         // add-ons, so every path settles through the pull's completion.
         ui_state.begin_profile_addons_sync();
-        ui_state.arm_profile_addons_pull();
-        runtime.dispatch(RuntimeAction {
-            field: Some(AppModelField::Ctx),
-            action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
-        });
+        if ui_state.arm_profile_addons_pull() {
+            runtime.dispatch(RuntimeAction {
+                field: Some(AppModelField::Ctx),
+                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+            });
+        }
 
         if let Ok(initial_tab) = Tab::try_from(navigation.active_tab_index()) {
             sync_tab_from_model(initial_tab, &runtime, &navigation, &ui, &ui_state);

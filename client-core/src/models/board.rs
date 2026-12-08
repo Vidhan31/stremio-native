@@ -3,13 +3,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use core_env::DesktopEnv;
 use stremio_core::{
     models::{
-        catalogs_with_extra::CatalogsWithExtra, continue_watching_preview::ContinueWatchingPreview,
+        catalogs_with_extra::CatalogsWithExtra, common::board_plan,
+        common::board_spotlight_requests, continue_watching_preview::ContinueWatchingPreview,
     },
     runtime::{
         Runtime, RuntimeAction,
         msg::{Action, ActionCtx, ActionLoad},
     },
-    types::{addon::Descriptor, streams::StreamsItemKey},
+    types::{
+        addon::Descriptor, content_settings::ContentSettingsBucket, profile::Profile,
+        streams::StreamsItemKey,
+    },
 };
 use url::Url;
 
@@ -237,7 +241,18 @@ pub fn build_sync(
             )
     });
 
-    let first_sync_complete = first_sync_complete(board, ui_state);
+    // A consumed add-on pull may finish here only once the board plan
+    // reflects the refreshed add-ons: core emits the pull event before
+    // applying the new plan to the board, so an old (possibly empty) plan
+    // must not be exposed as complete in between.
+    let plan_matches = ui_state.profile_addons_pull_completed()
+        && runtime.model().is_ok_and(|model| {
+            board_plan_matches(board, &model.ctx.profile, &model.ctx.content_settings)
+        });
+    let first_sync_complete = first_sync_complete(board, ui_state, plan_matches);
+    if first_sync_complete && ui_state.profile_addons_pull_completed() {
+        let _ = ui_state.finish_profile_addons_sync();
+    }
     let mut fingerprint = Fingerprint::new();
     fingerprint.bool(first_sync_complete);
     fingerprint.bool(show_server_warning);
@@ -384,8 +399,85 @@ pub fn sync_from_runtime(
     }
 }
 
-fn first_sync_complete(board: &CatalogsWithExtra, ui_state: &AppUiState) -> bool {
-    board.selected.is_some() && !ui_state.profile_addons_sync_pending()
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "plan_matches is the board-plan gate for an already-completed pull"
+)]
+fn first_sync_complete(
+    board: &CatalogsWithExtra,
+    ui_state: &AppUiState,
+    plan_matches: bool,
+) -> bool {
+    board.selected.is_some()
+        && (!ui_state.profile_addons_sync_pending()
+            || (ui_state.profile_addons_pull_completed() && plan_matches))
+}
+
+/// Whether the board's catalog rows are the plan for `profile`'s current
+/// add-ons. Spotlight rows core may hide while loading are tolerated when
+/// missing; every other planned row must be present, and no stale row may
+/// remain. A genuinely empty plan matches an empty board.
+fn board_plan_matches(
+    board: &CatalogsWithExtra,
+    profile: &Profile,
+    content_settings: &ContentSettingsBucket,
+) -> bool {
+    let Some(selected) = board.selected.as_ref() else {
+        return false;
+    };
+    if selected.r#type.is_some() || !selected.extra.is_empty() {
+        // Not the board selection: there is no board plan to await.
+        return true;
+    }
+    let expected = board_plan(profile, content_settings)
+        .into_iter()
+        .map(|(_, _, request)| request)
+        .collect::<Vec<_>>();
+    let actual = board
+        .catalogs
+        .iter()
+        .filter_map(|catalog| catalog.first())
+        .map(|page| page.request.clone())
+        .collect::<Vec<_>>();
+    if actual.iter().any(|request| !expected.contains(request)) {
+        return false;
+    }
+    let spotlight = board_spotlight_requests(profile, content_settings);
+    expected
+        .iter()
+        .filter(|request| !actual.contains(request))
+        .all(|request| spotlight.contains(request))
+}
+
+/// Emits an empty, settled board without publishing the runtime model's
+/// board, whose contents belong to another profile. The current snapshot
+/// is still projected through [`build_sync`] (and discarded) so its
+/// fingerprint stays primed and a later identical projection is deduped.
+pub fn emit_cleared_sync(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: &UiHandle,
+    ui_state: &AppUiState,
+) {
+    let snapshot = runtime.model().ok().map(|model| {
+        (
+            model.continue_watching_preview.clone(),
+            model.board.clone(),
+            model.ctx.profile.addons.clone(),
+        )
+    });
+    let first_sync_complete = snapshot.as_ref().map_or_else(
+        || !ui_state.profile_addons_sync_pending(),
+        |(continue_watching, board, addons)| {
+            build_sync(continue_watching, board, addons, runtime, ui_state)
+                .map_or_else(|| board.selected.is_some(), |view| view.first_sync_complete)
+        },
+    );
+    ui.emit(UiEvent::BoardSynced(BoardSyncView {
+        first_sync_complete,
+        show_server_warning: false,
+        continue_watching: Vec::new(),
+        sections: Vec::new(),
+    }));
 }
 
 #[cfg(test)]
@@ -407,10 +499,14 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(!first_sync_complete(&board, &ui_state));
+        assert!(!first_sync_complete(&board, &ui_state, true));
 
-        ui_state.arm_profile_addons_pull();
-        assert!(ui_state.finish_profile_addons_sync());
-        assert!(first_sync_complete(&board, &ui_state));
+        // The pull completed, but the old empty plan must not complete
+        // until it reflects the refreshed add-ons.
+        assert!(ui_state.arm_profile_addons_pull());
+        let outcome = ui_state.consume_addon_pull_completion(true);
+        assert!(outcome.board_sync_needed);
+        assert!(!first_sync_complete(&board, &ui_state, false));
+        assert!(first_sync_complete(&board, &ui_state, true));
     }
 }

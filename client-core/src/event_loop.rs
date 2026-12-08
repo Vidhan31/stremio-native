@@ -456,7 +456,7 @@ pub fn start_event_loop(
                             .is_some_and(|(_media_id, presentation)| {
                                 let fingerprint = models::details::projection_fingerprint(
                                     &model.meta_details,
-                                    details_membership,
+                                    &details_membership,
                                     *presentation,
                                 );
                                 let changed =
@@ -865,7 +865,7 @@ pub fn start_event_loop(
                     {
                         models::details::sync(
                             det,
-                            details_membership,
+                            &details_membership,
                             &navigation,
                             &ui,
                             filter_revision,
@@ -991,12 +991,12 @@ fn handle_core_event(
 ) {
     match event {
         Event::AddonsPulledFromAPI { .. } => {
-            finish_profile_addons_sync(runtime, ui, ui_state);
+            handle_addon_pull_completion(runtime, ui, ui_state, true);
         }
         Event::Error { source, .. }
             if matches!(source.as_ref(), Event::AddonsPulledFromAPI { .. }) =>
         {
-            finish_profile_addons_sync(runtime, ui, ui_state);
+            handle_addon_pull_completion(runtime, ui, ui_state, false);
         }
         _ => {}
     }
@@ -1011,17 +1011,53 @@ fn handle_core_event(
                         action: Action::Ctx(action),
                     });
                 }
+                // The outgoing account's in-flight pull will be discarded
+                // by core now that this account is installed; release its
+                // claim so this sync's pull is not queued behind a
+                // completion that will never be emitted.
+                let _ = ui_state.invalidate_inflight_addon_pull();
                 // Only now is the target account installed, so the add-on
                 // pull reads that account's key instead of the outgoing one.
-                ui_state.arm_profile_addons_pull();
+                if ui_state.arm_profile_addons_pull() {
+                    runtime.dispatch(RuntimeAction {
+                        field: Some(crate::app_model::AppModelField::Ctx),
+                        action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+                    });
+                }
+                // A manual refresh retained while the switch was pending
+                // runs now, against the installed profile. Its library,
+                // notification, and add-on components were dispatched
+                // above as part of resolving the switch; the remaining
+                // component is the user pull.
+                if ui_state.take_pending_sync() {
+                    ui_state.mark_sync_started();
+                    if runtime
+                        .model()
+                        .is_ok_and(|model| model.ctx.profile.auth.is_some())
+                    {
+                        runtime.dispatch(RuntimeAction {
+                            field: Some(crate::app_model::AppModelField::Ctx),
+                            action: Action::Ctx(ActionCtx::PullUserFromAPI { token: None }),
+                        });
+                    }
+                }
+            }
+        }
+        Event::UserLoggedOut { .. } => {
+            // Core confirming the logout is what releases a cancelled
+            // auth attempt's barrier and invalidates any in-flight add-on
+            // pull under the outgoing account.
+            if ui_state.has_cancelled_auth() {
+                ui_state.retire_cancelled_auth();
+            } else {
+                ui_state.invalidate_retired_auth();
+            }
+            if ui_state.invalidate_inflight_addon_pull().is_some() {
                 runtime.dispatch(RuntimeAction {
                     field: Some(crate::app_model::AppModelField::Ctx),
                     action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
                 });
             }
-        }
-        Event::UserLoggedOut { .. } => {
-            ui_state.invalidate_retired_auth();
         }
         Event::UserAuthenticated { auth_request } => {
             match ui_state.take_auth_completion(auth_request) {
@@ -1073,10 +1109,24 @@ fn handle_core_event(
                 // The pulled account was not installed, so no deferred sync may follow.
                 // Settle the add-on loading state here: no add-on pull will be
                 // dispatched for an account that was never installed.
-                if ui_state.take_post_user_pull_sync_on_failure()
+                if let Some(expected_uid) = ui_state.take_post_user_pull_sync_on_failure()
                     && ui_state.settle_profile_addons_sync()
                 {
-                    models::board::sync_from_runtime(runtime, ui, ui_state);
+                    // The runtime model still holds the outgoing account:
+                    // only republish its board when it is verified to be
+                    // the ticket's account, otherwise emit a cleared board
+                    // instead of leaking the outgoing profile's titles.
+                    let model_uid = runtime.model().ok().map(|model| model.ctx.profile.uid());
+                    if expected_uid.is_some() && model_uid == Some(expected_uid) {
+                        models::board::sync_from_runtime(runtime, ui, ui_state);
+                    } else {
+                        models::board::emit_cleared_sync(runtime, ui, ui_state);
+                    }
+                    // A manual refresh retained while the switch was
+                    // pending runs now, against the current profile.
+                    if ui_state.take_pending_sync() {
+                        crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
+                    }
                 }
                 if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) {
                     tracing::debug!("ignored user pull while logged out");
@@ -1109,12 +1159,26 @@ fn handle_core_event(
     }
 }
 
-fn finish_profile_addons_sync(
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "success distinguishes a settled pull from a failed one in the same consumption path"
+)]
+fn handle_addon_pull_completion(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui: &UiHandle,
     ui_state: &AppUiState,
+    success: bool,
 ) {
-    if ui_state.finish_profile_addons_sync() {
+    let outcome = ui_state.consume_addon_pull_completion(success);
+    // A pull queued behind this one was claimed by the consumption;
+    // dispatch it now that the prior completion has been consumed.
+    if outcome.queued_pull.is_some() {
+        runtime.dispatch(RuntimeAction {
+            field: Some(crate::app_model::AppModelField::Ctx),
+            action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+        });
+    }
+    if outcome.board_sync_needed {
         models::board::sync_from_runtime(runtime, ui, ui_state);
     }
 }
@@ -1186,7 +1250,9 @@ mod tests {
                 stream_presets::StreamPresetsBucket, streams::StreamsBucket,
             },
         };
-        let profile = Profile::default();
+        let mut profile = Profile::default();
+        // No addons: the fixture board's genuinely empty plan matches.
+        profile.addons.clear();
         let uid = profile.uid();
         let (streaming_server, _) = StreamingServer::new::<core_env::DesktopEnv>(&profile);
         let model = AppModel {
@@ -1466,6 +1532,33 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(recorded.is_empty());
+    }
+
+    #[test]
+    fn logout_confirmation_releases_cancelled_auth_barrier() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = AppUiState::new();
+        let runtime = test_runtime();
+        let auth_request = AuthRequest::Login {
+            email: "viewer@example.com".to_owned(),
+            password: String::new(),
+            facebook: false,
+        };
+        assert!(ui_state.begin_auth(auth_request.clone()));
+        let _ = ui_state.cancel_auth_attempt();
+        // Until core confirms the logout, an identical retry is rejected.
+        assert!(!ui_state.begin_auth(auth_request.clone()));
+
+        handle_core_event(
+            &Event::UserLoggedOut { uid: None },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        assert!(!ui_state.has_cancelled_auth());
+        assert!(ui_state.begin_auth(auth_request));
     }
 
     #[test]
