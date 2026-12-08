@@ -109,6 +109,7 @@ pub struct NavigationSnapshot {
     pub routes: Vec<Route>,
     pub revision: u64,
     pub discover_preview_id: Option<String>,
+    pub can_go_forward: bool,
 }
 
 impl NavigationSnapshot {
@@ -196,6 +197,7 @@ impl NavigationController {
                 routes: vec![Route::Tab(tab)],
                 revision: 0,
                 discover_preview_id: None,
+                can_go_forward: false,
             })),
             forward_history: Arc::new(Mutex::new(Vec::new())),
         }
@@ -214,7 +216,7 @@ impl NavigationController {
     }
 
     pub fn can_go_forward(&self) -> bool {
-        !self.lock_forward_history().is_empty()
+        self.read_state().can_go_forward
     }
 
     pub fn details_presentation(&self, media_id: &str) -> Option<DetailsPresentation> {
@@ -260,6 +262,7 @@ impl NavigationController {
         if changed {
             state.revision = state.revision.wrapping_add(1);
         }
+        state.can_go_forward = !self.lock_forward_history().is_empty();
         let after = state.clone();
         drop(state);
 
@@ -491,6 +494,20 @@ mod tests {
 
         assert!(transition.changed);
         assert_eq!(transition.after.routes, expected);
+        assert!(!transition.after.can_go_forward);
+    }
+
+    #[test]
+    fn back_transition_snapshot_includes_forward_availability() {
+        let navigation = NavigationController::new(Tab::Board.index());
+        navigation.dispatch(NavigationIntent::OpenDetails {
+            media_id: "movie-a".to_owned(),
+        });
+
+        let transition = navigation.dispatch(NavigationIntent::Back);
+
+        assert!(transition.after.can_go_forward);
+        assert!(navigation.snapshot().can_go_forward);
     }
 
     #[test]

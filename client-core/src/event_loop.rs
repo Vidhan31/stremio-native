@@ -366,14 +366,11 @@ pub fn start_event_loop(
                             .and_then(|auth| auth.user.avatar.clone());
                         (email, avatar)
                     });
-                    let auth_update = auth_projection.and_then(|projection| {
-                        if last_auth_projection.as_ref() == Some(&projection) {
-                            None
-                        } else {
-                            last_auth_projection = Some(projection.clone());
-                            Some(projection)
-                        }
-                    });
+                    let auth_update = auth_update_for_projection(
+                        auth_projection,
+                        &ui_state,
+                        &mut last_auth_projection,
+                    );
                     let event_modal = profile_sync_needed.then(|| match &model.ctx.events.modal {
                         Loadable::Ready(Some(event)) => Some((
                             event.id.clone(),
@@ -933,6 +930,29 @@ fn format_ctx_error(error: &CtxError) -> String {
     }
 }
 
+fn auth_update_for_projection(
+    projection: Option<(String, Option<String>)>,
+    ui_state: &AppUiState,
+    last_auth_projection: &mut Option<(String, Option<String>)>,
+) -> Option<(String, Option<String>)> {
+    if projection
+        .as_ref()
+        .is_some_and(|(email, _)| !email.is_empty())
+        && (ui_state.auth_cancelled() || ui_state.guest_mode())
+    {
+        return None;
+    }
+
+    projection.and_then(|projection| {
+        if last_auth_projection.as_ref() == Some(&projection) {
+            None
+        } else {
+            *last_auth_projection = Some(projection.clone());
+            Some(projection)
+        }
+    })
+}
+
 fn handle_core_event(
     event: &Event,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
@@ -946,6 +966,7 @@ fn handle_core_event(
             if cancelled || !accepted {
                 tracing::info!("ignoring stale authentication completion");
                 if cancelled {
+                    ui_state.set_guest_mode(true);
                     runtime.dispatch(RuntimeAction {
                         field: None,
                         action: Action::Ctx(ActionCtx::Logout),
@@ -971,6 +992,9 @@ fn handle_core_event(
                 let accepted = ui_state.take_matching_auth(auth_request);
                 if cancelled || !accepted {
                     tracing::debug!("ignoring stale authentication error");
+                    if cancelled {
+                        ui_state.set_guest_mode(true);
+                    }
                     ui.emit(UiEvent::AuthLoading(false));
                     return;
                 }
@@ -1199,6 +1223,36 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(recorded.len(), 1);
         assert!(matches!(recorded[0], UiEvent::AuthLoading(false)));
+    }
+
+    #[test]
+    fn cancelled_auth_state_does_not_replace_guest_projection() {
+        let ui_state = AppUiState::new();
+        ui_state.set_guest_mode(true);
+        ui_state.set_auth_cancelled(true);
+        let mut last_auth_projection = Some((String::new(), None));
+
+        let auth_update = super::auth_update_for_projection(
+            Some(("viewer@example.com".to_owned(), None)),
+            &ui_state,
+            &mut last_auth_projection,
+        );
+
+        assert_eq!(auth_update, None);
+        assert!(ui_state.guest_mode());
+        assert_eq!(last_auth_projection, Some((String::new(), None)));
+
+        let authenticated_state = AppUiState::new();
+        let mut last_auth_projection = None;
+        let projection = ("viewer@example.com".to_owned(), None);
+        assert_eq!(
+            super::auth_update_for_projection(
+                Some(projection.clone()),
+                &authenticated_state,
+                &mut last_auth_projection,
+            ),
+            Some(projection)
+        );
     }
 
     #[test]

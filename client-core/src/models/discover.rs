@@ -233,7 +233,6 @@ impl DiscoverController {
     }
 
     pub fn search_changed(&self, query: &str) {
-        self.reset_for_filter_change();
         let request = self.runtime.model().ok().and_then(|model| {
             if query.is_empty() {
                 if let Some(selected) = model.discover.selected.as_ref() {
@@ -281,6 +280,10 @@ impl DiscoverController {
                 None
             }
         });
+        if !should_reset_after_search_change(query, request.as_ref()) {
+            return;
+        }
+        self.reset_for_filter_change();
         if let Some(request) = request {
             self.dispatch_catalog_selection(request);
         }
@@ -737,6 +740,13 @@ pub fn build_sync(
     )
 }
 
+fn should_reset_after_search_change(
+    query: &str,
+    replacement_request: Option<&ResourceRequest>,
+) -> bool {
+    !query.is_empty() || replacement_request.is_some()
+}
+
 fn catalog_supports_search(
     discover: &CatalogWithFilters<MetaItemPreview>,
     model: Option<&AppModel>,
@@ -786,4 +796,30 @@ fn prettify_extra_name(name: &str) -> String {
         first.make_ascii_uppercase();
     }
     label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_reset_after_search_change;
+    use stremio_core::types::addon::{ResourcePath, ResourceRequest};
+
+    #[test]
+    fn clearing_an_unsubmitted_search_keeps_the_current_preview() {
+        assert!(!should_reset_after_search_change("", None));
+        assert!(should_reset_after_search_change("dune", None));
+
+        let replacement_request = ResourceRequest {
+            base: url::Url::parse("https://example.com").expect("valid test URL"),
+            path: ResourcePath {
+                resource: "catalog".to_owned(),
+                r#type: "movie".to_owned(),
+                id: "popular".to_owned(),
+                extra: vec![],
+            },
+        };
+        assert!(should_reset_after_search_change(
+            "",
+            Some(&replacement_request)
+        ));
+    }
 }

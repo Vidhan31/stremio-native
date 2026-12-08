@@ -365,21 +365,27 @@ impl ProfileController {
         let name = name.to_owned();
         let new_pin = new_pin.to_owned();
         let owner_pin = owner_pin.to_owned();
-        let role = match role {
-            "Owner" => profiles::ProfileRole::Owner,
-            "Kids" => profiles::ProfileRole::Kids,
-            _ => profiles::ProfileRole::Standard,
-        };
+        let role = role.to_owned();
         tokio::spawn(async move {
             let result: Result<(), profiles::ProfileError> = async {
-                profiles::authorize_owner_pin(&owner_pin, &limiter).await?;
                 let profile_id = profiles::ProfileId::parse(profile_id)?;
-                profiles::update_profile(&profile_id, &name, role, None).await?;
-                if clear_pin {
-                    profiles::clear_pin(&profile_id).await?;
+                let role = match role.as_str() {
+                    "Owner" => profiles::ProfileRole::Owner,
+                    "Kids" => profiles::ProfileRole::Kids,
+                    "Standard" => profiles::ProfileRole::Standard,
+                    _ => return Err(profiles::ProfileError::InvalidRole),
+                };
+                let pin_update = if clear_pin {
+                    profiles::ProfilePinUpdate::Clear
                 } else if !new_pin.is_empty() {
-                    profiles::set_pin(&profile_id, &new_pin).await?;
-                }
+                    profiles::ProfilePinUpdate::Set(&new_pin)
+                } else {
+                    profiles::ProfilePinUpdate::Keep
+                };
+                profiles::validate_profile_edit(&name, pin_update)?;
+                profiles::authorize_owner_pin(&owner_pin, &limiter).await?;
+                profiles::update_profile_with_pin(&profile_id, &name, role, None, pin_update)
+                    .await?;
                 Ok(())
             }
             .await;

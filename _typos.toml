@@ -17,3 +17,5 @@ invokable = "invokable"
 # Canonical Stremio domain and Windows notification icon IDs.
 strem = "strem"
 NIN = "NIN"
+# ISO 639-2 code for French.
+fre = "fre"

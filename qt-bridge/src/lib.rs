@@ -23,10 +23,7 @@ mod convert;
 )]
 mod bridge_impl {
     use std::{
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::{Arc, Mutex, OnceLock},
         time::Duration,
     };
 
@@ -709,7 +706,6 @@ mod bridge_impl {
         profile_selection_tx: Option<UnboundedSender<(String, String)>>,
         ui_state: Option<Arc<AppUiState>>,
         controllers: Arc<Mutex<Option<ActiveControllers>>>,
-        _logger_guards: Option<client_core::logger::LoggerGuards>,
     }
 
     impl std::fmt::Debug for SessionHandle {
@@ -1410,12 +1406,33 @@ mod bridge_impl {
         }
     }
 
-    static LOGGER_INITIALIZED: AtomicBool = AtomicBool::new(false);
+    static LOGGER_GUARDS: OnceLock<Mutex<Option<client_core::logger::LoggerGuards>>> =
+        OnceLock::new();
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Startup sequence wiring single-instance, logger, UI sink, and session"
-    )]
+    fn retain_logger_guards(paths: &client_core::paths::AppPaths) {
+        let guards = LOGGER_GUARDS.get_or_init(|| Mutex::new(None));
+        let mut guards = guards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guards.is_some() {
+            return;
+        }
+
+        let profile = client_core::performance::ProfileConfig::from_args(std::env::args());
+        match client_core::logger::init_logger(&profile, paths) {
+            Ok(logger_guards) => *guards = Some(logger_guards),
+            Err(error) => {
+                #[expect(
+                    clippy::print_stderr,
+                    reason = "Fallback when logger initialization itself fails"
+                )]
+                {
+                    eprintln!("failed to initialize logger: {error}");
+                }
+            }
+        }
+    }
+
     pub(super) fn start_session(receiver: usize) -> Result<Box<SessionHandle>, String> {
         let runtime = build_tokio_runtime()?;
         let PrimaryInstance {
@@ -1433,7 +1450,6 @@ mod bridge_impl {
                     profile_selection_tx: None,
                     ui_state: None,
                     controllers: Arc::new(Mutex::new(None)),
-                    _logger_guards: None,
                 }));
             }
             Err(error) => {
@@ -1449,24 +1465,7 @@ mod bridge_impl {
                 return Err(format!("failed to initialize paths: {error}"));
             }
         };
-        let logger_guards = if LOGGER_INITIALIZED.swap(true, Ordering::AcqRel) {
-            None
-        } else {
-            let profile = client_core::performance::ProfileConfig::from_args(std::env::args());
-            match client_core::logger::init_logger(&profile, app_paths) {
-                Ok(guards) => Some(guards),
-                Err(error) => {
-                    #[expect(
-                        clippy::print_stderr,
-                        reason = "Fallback when logger initialization itself fails"
-                    )]
-                    {
-                        eprintln!("failed to initialize logger: {error}");
-                    }
-                    None
-                }
-            }
-        };
+        retain_logger_guards(app_paths);
 
         let navigation = NavigationController::new(0);
         let ui_state = Arc::new(AppUiState::default());
@@ -1475,11 +1474,10 @@ mod bridge_impl {
 
         let ui = UiHandle::new(QtUiSink::new(
             {
-                let navigation = navigation.clone();
                 let ui_state = Arc::clone(&ui_state);
-                let controllers = Arc::clone(&controllers);
+                let controllers = Arc::downgrade(&controllers);
                 move |event| {
-                    dispatch_ui_event(receiver, &navigation, &ui_state, &controllers, event);
+                    dispatch_ui_event(receiver, &ui_state, &controllers, event);
                 }
             },
             move || dispatch_ui_quit(receiver),
@@ -1537,10 +1535,13 @@ mod bridge_impl {
             profile_selection_tx: Some(profile_selection_tx),
             ui_state: Some(handle_ui_state),
             controllers,
-            _logger_guards: logger_guards,
         }))
     }
 
+    #[expect(
+        clippy::boxed_local,
+        reason = "The CXX interface transfers the session handle as a Box"
+    )]
     pub(super) fn shutdown_session(mut handle: Box<SessionHandle>) -> Result<(), String> {
         handle.shutdown_inner()
     }
@@ -1558,7 +1559,6 @@ mod bridge_impl {
                 profile_selection_tx: None,
                 ui_state: Some(Arc::clone(&ui_state)),
                 controllers: Arc::new(Mutex::new(None)),
-                _logger_guards: None,
             };
 
             handle.set_logical_width(1320.0);
@@ -1570,7 +1570,6 @@ mod bridge_impl {
                 profile_selection_tx: None,
                 ui_state: None,
                 controllers: Arc::new(Mutex::new(None)),
-                _logger_guards: None,
             };
             forwarded.set_logical_width(1280.0);
         }

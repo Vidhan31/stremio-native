@@ -1,7 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use client_core::{
-    navigation::{DetailsPresentation, NavigationController, NavigationSnapshot, Route},
+    navigation::{DetailsPresentation, NavigationSnapshot, Route},
     ui::{
         AddonDetailsSyncView, AddonItemView, BoardSectionView, BoardSyncView, CalendarCellView,
         CalendarMediaItemView, CalendarRowView, CalendarSyncView, DetailsSyncView,
@@ -14,22 +14,13 @@ use client_core::{
 use crate::bridge_impl::{ActiveControllers, ffi};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum ForwardHistory {
-    Available,
-    Unavailable,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum AuthPresence {
     Authenticated,
     Guest,
     SignedOut,
 }
 
-pub(crate) fn to_navigation_state(
-    snapshot: &NavigationSnapshot,
-    forward_history: ForwardHistory,
-) -> ffi::NavigationStateData {
+pub(crate) fn to_navigation_state(snapshot: &NavigationSnapshot) -> ffi::NavigationStateData {
     let search_query = snapshot
         .routes
         .iter()
@@ -55,7 +46,7 @@ pub(crate) fn to_navigation_state(
         show_player: snapshot.show_player(),
         show_addon_details: snapshot.show_addon_details(),
         can_go_back: snapshot.can_go_back(),
-        can_go_forward: forward_history == ForwardHistory::Available,
+        can_go_forward: snapshot.can_go_forward,
         search_query,
         discover_preview_id: snapshot.discover_preview_id.clone().unwrap_or_default(),
         details_media_id,
@@ -411,12 +402,7 @@ pub(crate) fn dispatch_initial_state(receiver: usize, active: &ActiveControllers
         ffi::on_auth_updated(receiver, &auth_state);
 
         let nav_snapshot = active.navigation.snapshot();
-        let forward = if active.navigation.can_go_forward() {
-            ForwardHistory::Available
-        } else {
-            ForwardHistory::Unavailable
-        };
-        let nav_state = to_navigation_state(&nav_snapshot, forward);
+        let nav_state = to_navigation_state(&nav_snapshot);
         ffi::on_navigation_changed(receiver, &nav_state);
     }
     #[cfg(test)]
@@ -427,7 +413,7 @@ pub(crate) fn dispatch_initial_state(receiver: usize, active: &ActiveControllers
 fn dispatch_auth_event(
     receiver: usize,
     ui_state: &Arc<AppUiState>,
-    controllers: &Arc<Mutex<Option<ActiveControllers>>>,
+    controllers: &Weak<Mutex<Option<ActiveControllers>>>,
     event: &UiEvent,
 ) -> bool {
     match event {
@@ -438,11 +424,13 @@ fn dispatch_auth_event(
             has_avatar_image,
         } => {
             let avatar_url = if *has_avatar_image && !email.is_empty() {
-                let auth = controllers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .map(|c| c.auth.clone());
+                let auth = controllers.upgrade().and_then(|controllers| {
+                    controllers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .map(|c| c.auth.clone())
+                });
                 auth.and_then(|a| a.current_snapshot().0.avatar_url)
                     .unwrap_or_default()
             } else {
@@ -638,9 +626,8 @@ fn dispatch_catalog_and_search_event(receiver: usize, event: &UiEvent) -> bool {
 )]
 pub(crate) fn dispatch_ui_event(
     receiver: usize,
-    navigation: &NavigationController,
     ui_state: &Arc<AppUiState>,
-    controllers: &Arc<Mutex<Option<ActiveControllers>>>,
+    controllers: &Weak<Mutex<Option<ActiveControllers>>>,
     event: &UiEvent,
 ) {
     #[cfg(not(test))]
@@ -661,12 +648,7 @@ pub(crate) fn dispatch_ui_event(
             UiEvent::ProfileSwitchedCleanup => ffi::on_profile_switched_cleanup(receiver),
             UiEvent::SelectTab(tab) => ffi::on_select_tab(receiver, tab.index()),
             UiEvent::NavigationChanged(snapshot) => {
-                let forward = if navigation.can_go_forward() {
-                    ForwardHistory::Available
-                } else {
-                    ForwardHistory::Unavailable
-                };
-                let state = to_navigation_state(snapshot, forward);
+                let state = to_navigation_state(snapshot);
                 ffi::on_navigation_changed(receiver, &state);
             }
             UiEvent::LocalProfilesUpdated {
@@ -708,7 +690,7 @@ pub(crate) fn dispatch_ui_event(
     }
 
     #[cfg(test)]
-    let _ = (receiver, navigation, ui_state, controllers, event);
+    let _ = (receiver, ui_state, controllers, event);
 }
 
 #[cfg(test)]
@@ -730,10 +712,9 @@ mod tests {
     };
 
     use super::{
-        AuthPresence, ForwardHistory, to_addon_details_sync, to_addons_sync, to_auth_state,
-        to_board_sync, to_calendar_sync, to_details_sync, to_discover_sync, to_library_sync,
-        to_navigation_state, to_player_opening, to_search_results, to_search_suggestion,
-        to_stream_link,
+        AuthPresence, to_addon_details_sync, to_addons_sync, to_auth_state, to_board_sync,
+        to_calendar_sync, to_details_sync, to_discover_sync, to_library_sync, to_navigation_state,
+        to_player_opening, to_search_results, to_search_suggestion, to_stream_link,
     };
     use crate::bridge_impl::{QtUiSink, bridge_info, ping};
 
@@ -800,7 +781,7 @@ mod tests {
 
     #[test]
     fn maps_navigation_snapshot_routes_and_flags() {
-        let snapshot = NavigationSnapshot {
+        let mut snapshot = NavigationSnapshot {
             routes: vec![
                 Route::Tab(Tab::Discover),
                 Route::Search {
@@ -812,9 +793,10 @@ mod tests {
             ],
             revision: 4,
             discover_preview_id: Some("tt999".to_owned()),
+            can_go_forward: true,
         };
 
-        let mapped = to_navigation_state(&snapshot, ForwardHistory::Available);
+        let mapped = to_navigation_state(&snapshot);
         assert_eq!(mapped.active_tab, 6);
         assert!(mapped.show_details);
         assert!(!mapped.show_player);
@@ -824,7 +806,8 @@ mod tests {
         assert_eq!(mapped.details_media_id, "tt12345");
         assert_eq!(mapped.discover_preview_id, "tt999");
 
-        let no_forward = to_navigation_state(&snapshot, ForwardHistory::Unavailable);
+        snapshot.can_go_forward = false;
+        let no_forward = to_navigation_state(&snapshot);
         assert!(!no_forward.can_go_forward);
     }
 

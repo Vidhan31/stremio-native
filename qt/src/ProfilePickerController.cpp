@@ -5,6 +5,7 @@
 #include "qt_bridge_cxx/lib.h"
 
 #include <QByteArray>
+#include <QRegularExpression>
 
 namespace stremio::qt {
 
@@ -108,6 +109,13 @@ void ProfilePickerController::updateProfile(const QString& profileId, const QStr
         return;
     }
     clearManagerMessage();
+    static const QRegularExpression validPin(QStringLiteral("\\A[0-9]{4,12}\\z"));
+    if (!clearPin && !newPin.isEmpty() && !validPin.match(newPin).hasMatch()) {
+        m_managerMessage = tr("PIN must contain between 4 and 12 digits");
+        m_managerIsSuccess = false;
+        emit managerMessageChanged();
+        return;
+    }
     const QByteArray idUtf8 = profileId.toUtf8();
     const QByteArray nameUtf8 = name.toUtf8();
     const QByteArray roleUtf8 = role.toUtf8();

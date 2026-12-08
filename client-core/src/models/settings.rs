@@ -377,7 +377,7 @@ fn legacy_language_code(value: &str) -> &str {
         "eu" | "baq" => "eus",
         "fa" | "per" => "fas",
         "fi" => "fin",
-        "fr" | "free" => "fra",
+        "fr" | "fre" | "free" | "fra" => "fra",
         "he" => "heb",
         "hi" => "hin",
         "hr" | "scr" => "hrv",
@@ -1526,6 +1526,8 @@ mod tests {
     fn language_lookup_maps_legacy_and_locale_codes() {
         assert_eq!(map_interface_language_to_locale("eng"), "en-US");
         assert_eq!(map_interface_language_to_locale("fr"), "fr-FR");
+        assert_eq!(map_interface_language_to_locale("fre"), "fr-FR");
+        assert_eq!(map_interface_language_to_locale("fra"), "fr-FR");
         assert_eq!(language_display("deu"), "Deutsch");
     }
 

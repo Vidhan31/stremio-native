@@ -60,6 +60,13 @@ impl FromStr for ProfileRole {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfilePinUpdate<'a> {
+    Keep,
+    Set(&'a str),
+    Clear,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalProfile {
     pub id: ProfileId,
@@ -369,7 +376,33 @@ pub async fn update_profile(
     role: ProfileRole,
     avatar: Option<&str>,
 ) -> Result<LocalProfile, ProfileError> {
+    update_profile_with_pin(profile_id, name, role, avatar, ProfilePinUpdate::Keep).await
+}
+
+pub fn validate_profile_edit(
+    name: &str,
+    pin_update: ProfilePinUpdate<'_>,
+) -> Result<(), ProfileError> {
+    validated_name(name)?;
+    if let ProfilePinUpdate::Set(pin) = pin_update {
+        validate_pin(pin)?;
+    }
+    Ok(())
+}
+
+pub async fn update_profile_with_pin(
+    profile_id: &ProfileId,
+    name: &str,
+    role: ProfileRole,
+    avatar: Option<&str>,
+    pin_update: ProfilePinUpdate<'_>,
+) -> Result<LocalProfile, ProfileError> {
     let name = validated_name(name)?;
+    let replacement_pin_hash = match pin_update {
+        ProfilePinUpdate::Keep => None,
+        ProfilePinUpdate::Set(pin) => Some(Some(hash_pin(pin)?)),
+        ProfilePinUpdate::Clear => Some(None),
+    };
     let now = chrono::Utc::now().timestamp();
     let mut conn = crate::db::get_conn()
         .await
@@ -377,7 +410,7 @@ pub async fn update_profile(
     let transaction = conn.transaction().await?;
     let mut rows = transaction
         .query(
-            "SELECT role, pin_hash IS NOT NULL, created_at FROM local_profiles WHERE id = ?",
+            "SELECT role, pin_hash, created_at FROM local_profiles WHERE id = ?",
             [profile_id.as_str()],
         )
         .await?;
@@ -385,7 +418,7 @@ pub async fn update_profile(
         return Err(ProfileError::NotFound);
     };
     let current_role: String = row.get(0)?;
-    let has_pin = row.get::<i64>(1)? != 0;
+    let current_pin_hash: Option<String> = row.get(1)?;
     let created_at: i64 = row.get(2)?;
     drop(rows);
 
@@ -408,13 +441,16 @@ pub async fn update_profile(
         }
     }
 
+    let updated_pin_hash = replacement_pin_hash.unwrap_or(current_pin_hash);
+    let has_pin = updated_pin_hash.is_some();
     transaction
         .execute(
-            "UPDATE local_profiles SET name = ?, role = ?, avatar = ?, updated_at = ? WHERE id = ?",
+            "UPDATE local_profiles SET name = ?, role = ?, avatar = ?, pin_hash = ?, updated_at = ? WHERE id = ?",
             (
                 name.as_str(),
                 role.as_db(),
                 avatar,
+                updated_pin_hash,
                 now,
                 profile_id.as_str(),
             ),
@@ -574,6 +610,14 @@ fn validate_pin(pin: &str) -> Result<(), ProfileError> {
     }
 }
 
+fn hash_pin(pin: &str) -> Result<String, ProfileError> {
+    validate_pin(pin)?;
+    Argon2::default()
+        .hash_password(pin.as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|_| ProfileError::InvalidPin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +643,13 @@ mod tests {
         assert_eq!(validate_pin("123"), Err(ProfileError::InvalidPin));
         assert_eq!(validate_pin("12a4"), Err(ProfileError::InvalidPin));
         assert_eq!(validate_pin("1234"), Ok(()));
+    }
+
+    #[test]
+    fn profile_edit_validation_rejects_an_invalid_replacement_pin() {
+        assert_eq!(
+            validate_profile_edit("Family", ProfilePinUpdate::Set("12a4")),
+            Err(ProfileError::InvalidPin)
+        );
     }
 }
