@@ -771,7 +771,8 @@ pub fn start_event_loop(
                     if current_active_tab == 0 && board_sync_needed {
                         if let (Some(cw), Some(brd), Some(ads)) =
                             (&continue_watching_cloned, &board_cloned, &addons_cloned)
-                            && let Some(view) = models::board::build_sync(cw, brd, ads, &runtime)
+                            && let Some(view) =
+                                models::board::build_sync(cw, brd, ads, &runtime, &ui_state)
                         {
                             ui.emit(UiEvent::BoardSynced(view));
                         }
@@ -961,6 +962,18 @@ fn handle_core_event(
     ui: &UiHandle,
     ui_state: &AppUiState,
 ) {
+    match event {
+        Event::AddonsPulledFromAPI { .. } => {
+            finish_profile_addons_sync(runtime, ui, ui_state);
+        }
+        Event::Error { source, .. }
+            if matches!(source.as_ref(), Event::AddonsPulledFromAPI { .. }) =>
+        {
+            finish_profile_addons_sync(runtime, ui, ui_state);
+        }
+        _ => {}
+    }
+
     match &event {
         Event::UserAuthenticated { auth_request } => {
             match ui_state.take_auth_completion(auth_request) {
@@ -1044,6 +1057,16 @@ fn handle_core_event(
     }
 }
 
+fn finish_profile_addons_sync(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: &UiHandle,
+    ui_state: &AppUiState,
+) {
+    if ui_state.finish_profile_addons_sync() {
+        models::board::sync_from_runtime(runtime, ui, ui_state);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -1078,6 +1101,26 @@ mod tests {
     }
 
     fn test_runtime() -> Arc<Runtime<core_env::DesktopEnv, AppModel>> {
+        test_runtime_with_board(
+            stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+        )
+    }
+
+    fn test_runtime_with_selected_board() -> Arc<Runtime<core_env::DesktopEnv, AppModel>> {
+        test_runtime_with_board(
+            stremio_core::models::catalogs_with_extra::CatalogsWithExtra {
+                selected: Some(stremio_core::models::catalogs_with_extra::Selected {
+                    r#type: None,
+                    extra: vec![],
+                }),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn test_runtime_with_board(
+        board: stremio_core::models::catalogs_with_extra::CatalogsWithExtra,
+    ) -> Arc<Runtime<core_env::DesktopEnv, AppModel>> {
         use stremio_core::{
             models::{ctx::Ctx, streaming_server::StreamingServer},
             types::{
@@ -1106,7 +1149,7 @@ mod tests {
             data_export: stremio_core::models::data_export::DataExport::default(),
             continue_watching_preview:
                 stremio_core::models::continue_watching_preview::ContinueWatchingPreview::default(),
-            board: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+            board,
             discover:
                 stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
             library:
@@ -1141,6 +1184,67 @@ mod tests {
         assert_eq!(format_ctx_error(&api_error), "Invalid password");
         assert_eq!(format_ctx_error(&env_error), "Storage is not available");
         assert_eq!(format_ctx_error(&other_error), "User is not logged in");
+    }
+
+    #[test]
+    fn empty_board_waits_for_profile_addons_to_settle() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = AppUiState::new();
+        let runtime = test_runtime_with_selected_board();
+        ui_state.begin_profile_addons_sync();
+
+        crate::models::board::sync_from_runtime(&runtime, &ui, &ui_state);
+        handle_core_event(
+            &Event::AddonsPulledFromAPI {
+                transport_urls: vec![],
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let completion_states = recorded
+            .iter()
+            .filter_map(|event| match event {
+                UiEvent::BoardSynced(view) => Some(view.first_sync_complete),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(completion_states, [false, true]);
+    }
+
+    #[test]
+    fn profile_addons_sync_finishes_after_pull_error() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = AppUiState::new();
+        let runtime = test_runtime_with_selected_board();
+        ui_state.begin_profile_addons_sync();
+
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::Env(EnvError::Fetch("offline".to_owned())),
+                source: Box::new(Event::AddonsPulledFromAPI {
+                    transport_urls: vec![],
+                }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        assert!(!ui_state.profile_addons_sync_pending());
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(recorded.iter().any(|event| matches!(
+            event,
+            UiEvent::BoardSynced(view) if view.first_sync_complete
+        )));
     }
 
     #[test]

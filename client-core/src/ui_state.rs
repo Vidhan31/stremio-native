@@ -18,6 +18,7 @@ pub struct AppUiState {
     pending_continue_watching_entry: AtomicBool,
     addon_details_open: AtomicBool,
     guest_mode: AtomicBool,
+    profile_addons_sync_pending: AtomicBool,
     profile_generation: AtomicU64,
     pending_auth: Mutex<Option<AuthRequest>>,
     cancelled_auth: Mutex<Option<AuthRequest>>,
@@ -41,6 +42,7 @@ impl AppUiState {
             pending_continue_watching_entry: AtomicBool::new(false),
             addon_details_open: AtomicBool::new(false),
             guest_mode: AtomicBool::new(false),
+            profile_addons_sync_pending: AtomicBool::new(false),
             profile_generation: AtomicU64::new(0),
             pending_auth: Mutex::new(None),
             cancelled_auth: Mutex::new(None),
@@ -111,6 +113,22 @@ impl AppUiState {
     #[must_use]
     pub fn guest_mode(&self) -> bool {
         self.guest_mode.load(Ordering::Acquire)
+    }
+
+    pub fn begin_profile_addons_sync(&self) {
+        self.profile_addons_sync_pending
+            .store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn finish_profile_addons_sync(&self) -> bool {
+        self.profile_addons_sync_pending
+            .swap(false, Ordering::AcqRel)
+    }
+
+    #[must_use]
+    pub fn profile_addons_sync_pending(&self) -> bool {
+        self.profile_addons_sync_pending.load(Ordering::Acquire)
     }
 
     pub fn advance_profile_generation(&self) -> u64 {

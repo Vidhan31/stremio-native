@@ -300,6 +300,7 @@ impl ProfileController {
                     models::board::clear_sync_state();
                     ui_state.set_guest_mode(false);
                     ui_state.advance_profile_generation();
+                    ui_state.begin_profile_addons_sync();
                     let _ = ui_state.cancel_auth_attempt();
                     ui.emit(UiEvent::ProfileSwitchedCleanup);
                     let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
@@ -2276,19 +2277,7 @@ pub fn sync_tab_from_model(
 
     match tab {
         Tab::Board => {
-            let snapshot = runtime.model().ok().map(|model| {
-                (
-                    model.continue_watching_preview.clone(),
-                    model.board.clone(),
-                    model.ctx.profile.addons.clone(),
-                )
-            });
-            if let Some((continue_watching, board, addons)) = snapshot
-                && let Some(view) =
-                    models::board::build_sync(&continue_watching, &board, &addons, runtime)
-            {
-                ui.emit(UiEvent::BoardSynced(view));
-            }
+            models::board::sync_from_runtime(runtime, ui, ui_state);
         }
         Tab::Discover | Tab::Movies | Tab::Shows | Tab::Anime | Tab::Kids => {
             models::discover::clear_sync_state();

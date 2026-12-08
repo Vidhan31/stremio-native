@@ -222,6 +222,7 @@ pub fn build_sync(
     board: &CatalogsWithExtra,
     addons: &[Descriptor],
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: &AppUiState,
 ) -> Option<BoardSyncView> {
     let show_server_warning = runtime.model().is_ok_and(|model| {
         model
@@ -236,7 +237,7 @@ pub fn build_sync(
             )
     });
 
-    let first_sync_complete = board.selected.is_some();
+    let first_sync_complete = first_sync_complete(board, ui_state);
     let mut fingerprint = Fingerprint::new();
     fingerprint.bool(first_sync_complete);
     fingerprint.bool(show_server_warning);
@@ -362,4 +363,50 @@ pub fn build_sync(
         continue_watching: continue_watching_items,
         sections,
     })
+}
+
+pub fn sync_from_runtime(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: &UiHandle,
+    ui_state: &AppUiState,
+) {
+    let snapshot = runtime.model().ok().map(|model| {
+        (
+            model.continue_watching_preview.clone(),
+            model.board.clone(),
+            model.ctx.profile.addons.clone(),
+        )
+    });
+    if let Some((continue_watching, board, addons)) = snapshot
+        && let Some(view) = build_sync(&continue_watching, &board, &addons, runtime, ui_state)
+    {
+        ui.emit(UiEvent::BoardSynced(view));
+    }
+}
+
+fn first_sync_complete(board: &CatalogsWithExtra, ui_state: &AppUiState) -> bool {
+    board.selected.is_some() && !ui_state.profile_addons_sync_pending()
+}
+
+#[cfg(test)]
+mod tests {
+    use stremio_core::models::catalogs_with_extra::{CatalogsWithExtra, Selected};
+
+    use super::first_sync_complete;
+    use crate::ui_state::AppUiState;
+
+    #[test]
+    fn empty_board_waits_for_profile_addons_to_settle() {
+        let ui_state = AppUiState::new();
+        ui_state.begin_profile_addons_sync();
+        let board = CatalogsWithExtra {
+            selected: Some(Selected {
+                r#type: None,
+                extra: vec![],
+            }),
+            ..Default::default()
+        };
+
+        assert!(!first_sync_complete(&board, &ui_state));
+    }
 }
