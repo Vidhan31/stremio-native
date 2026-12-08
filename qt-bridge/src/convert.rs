@@ -59,6 +59,7 @@ pub(crate) fn to_navigation_state(
         search_query,
         discover_preview_id: snapshot.discover_preview_id.clone().unwrap_or_default(),
         details_media_id,
+        revision: snapshot.revision,
     }
 }
 

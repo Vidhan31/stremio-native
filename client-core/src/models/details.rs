@@ -162,31 +162,27 @@ impl DetailsController {
             let Some(selected) = &model.meta_details.selected else {
                 return;
             };
-            let id = selected.meta_path.id.clone();
-            let meta_preview =
-                model
-                    .meta_details
-                    .meta_items
-                    .iter()
-                    .find_map(|resource| match &resource.content {
-                        Some(Loadable::Ready(meta_item)) if meta_item.preview.id == id => {
-                            Some(meta_item.preview.clone())
-                        }
-                        _ => None,
-                    });
+            let selected_id = selected.meta_path.id.clone();
+            let meta_preview = find_ready_meta_item(&model.meta_details.meta_items, &selected_id)
+                .map(|meta_item| meta_item.preview.clone());
+            // Use the resolved preview identity for both the membership check and the
+            // action so a request whose selected id differs from its preview id stays consistent.
+            let library_id = meta_preview
+                .as_ref()
+                .map_or_else(|| selected_id.clone(), |preview| preview.id.clone());
 
             let is_in_library = model
                 .ctx
                 .library
                 .items
-                .get(&id)
+                .get(&library_id)
                 .is_some_and(|item| !item.removed);
             drop(model);
 
             if is_in_library {
                 rt.dispatch(RuntimeAction {
                     field: None,
-                    action: Action::Ctx(ActionCtx::RemoveFromLibrary(id)),
+                    action: Action::Ctx(ActionCtx::RemoveFromLibrary(library_id)),
                 });
             } else if let Some(preview) = meta_preview {
                 rt.dispatch(RuntimeAction {
@@ -290,16 +286,8 @@ impl DetailsController {
                 .selected
                 .as_ref()
                 .map(|selected| selected.meta_path.id.as_str())?;
-            model
-                .meta_details
-                .meta_items
-                .iter()
-                .find_map(|resource| match &resource.content {
-                    Some(Loadable::Ready(meta)) if meta.preview.id == selected_id => {
-                        Some(ordered_series_seasons(meta))
-                    }
-                    _ => None,
-                })
+            let meta = find_ready_meta_item(&model.meta_details.meta_items, selected_id)?;
+            Some(ordered_series_seasons(meta))
         });
         let Some(seasons) = seasons else {
             return;

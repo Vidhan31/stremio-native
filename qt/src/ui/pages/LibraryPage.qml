@@ -29,6 +29,11 @@ Item {
                 libraryPageRoot.lastSyncedSearch = LibraryController.searchQuery;
                 librarySearchField.text = LibraryController.searchQuery;
             }
+            libraryGrid.checkPagination();
+        }
+
+        function onLibraryChanged(): void {
+            libraryGrid.checkPagination();
         }
 
         function onResetScrollRequested(): void {
@@ -172,12 +177,18 @@ Item {
 
                 T.ScrollBar.vertical: AppScrollBar {}
 
-                onContentYChanged: {
-                    if (LibraryController.hasNextPage && contentHeight > 0 && contentY + height >= contentHeight
-                            - 360) {
+                function checkPagination(): void {
+                    if (!LibraryController.hasNextPage) {
+                        return;
+                    }
+                    if (contentHeight <= height || contentY + height >= contentHeight - 360) {
                         LibraryController.loadNextPage();
                     }
                 }
+
+                onContentYChanged: checkPagination()
+                onContentHeightChanged: checkPagination()
+                onCountChanged: checkPagination()
 
                 delegate: Item {
                     id: libraryCell

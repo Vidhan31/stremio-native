@@ -37,6 +37,7 @@ struct NavigationSnapshotState {
     QString searchQuery;
     QString discoverPreviewId;
     QString detailsMediaId;
+    std::uint64_t revision = 0;
 };
 
 struct MediaCardEntry {

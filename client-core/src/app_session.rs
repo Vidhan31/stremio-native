@@ -275,6 +275,7 @@ impl ProfileController {
                     community_addons.reset_for_profile_switch();
                     crate::models::addons::clear_pending_order();
                     ui_state.set_guest_mode(false);
+                    ui_state.cancel_pending_auth();
                     ui_state.set_auth_cancelled(false);
                     ui.emit(UiEvent::ProfileSwitchedCleanup);
                     let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
@@ -2266,6 +2267,7 @@ pub fn sync_tab_from_model(
                     &discover,
                     runtime,
                     navigation,
+                    ui,
                     ui_state.logical_width(),
                 );
                 if let Some(view) = maybe_view {

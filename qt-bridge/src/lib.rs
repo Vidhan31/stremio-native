@@ -106,6 +106,7 @@ mod bridge_impl {
             search_query: String,
             discover_preview_id: String,
             details_media_id: String,
+            revision: u64,
         }
 
         /// Shared media card projection used across Board, Discover, and Search.

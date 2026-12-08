@@ -218,6 +218,11 @@ void LibraryController::handleProfileSwitchedCleanup() {
         m_searchQuery.clear();
         emit searchQueryChanged();
     }
+    if (!m_bridge.isNull()) {
+        const QByteArray emptyQuery;
+        m_bridge->withActiveSession(
+            [&emptyQuery](const auto& session) { session.library_search_changed(toRustStr(emptyQuery)); });
+    }
     m_itemsModel->clear();
     emit libraryChanged();
 }

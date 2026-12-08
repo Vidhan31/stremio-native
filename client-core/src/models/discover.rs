@@ -416,6 +416,7 @@ pub fn build_sync(
     discover: &CatalogWithFilters<MetaItemPreview>,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     navigation: &NavigationController,
+    ui: &UiHandle,
     logical_width: f32,
 ) -> (bool, Option<DiscoverSyncView>) {
     let pagination_identity = discover
@@ -706,6 +707,7 @@ pub fn build_sync(
                 Some(media_type),
                 video_id,
             );
+            ui.emit(UiEvent::NavigationChanged(transition.after));
         }
     }
 

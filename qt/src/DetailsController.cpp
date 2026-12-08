@@ -9,6 +9,18 @@
 
 namespace stremio::qt {
 
+namespace {
+
+QString acceptedRankingMode(const QString& mode) {
+    if (mode == QStringLiteral("Quality") || mode == QStringLiteral("Smallest") || mode == QStringLiteral("Seeders") ||
+        mode == QStringLiteral("Original")) {
+        return mode;
+    }
+    return QStringLiteral("Smart");
+}
+
+} // namespace
+
 DetailsController::DetailsController(BridgeClient* bridge, QObject* parent)
     : QObject(parent)
     , m_bridge(bridge)
@@ -327,12 +339,24 @@ void DetailsController::setRankingMode(const QString& mode) {
         return;
     }
     const QByteArray utf8 = mode.toUtf8();
-    m_bridge->withActiveSession([&utf8](const auto& session) { session.stream_ranking_mode_changed(toRustStr(utf8)); });
+    if (m_bridge->withActiveSession(
+            [&utf8](const auto& session) { session.stream_ranking_mode_changed(toRustStr(utf8)); })) {
+        const QString accepted = acceptedRankingMode(mode);
+        if (m_rankingMode != accepted) {
+            m_rankingMode = accepted;
+            emit rankingChanged();
+        }
+    }
 }
 
 void DetailsController::setShowFilteredStreams(bool show) {
-    if (!m_bridge.isNull()) {
-        m_bridge->withActiveSession([show](const auto& session) { session.stream_show_filtered_changed(show); });
+    if (m_bridge.isNull()) {
+        return;
+    }
+    if (m_bridge->withActiveSession([show](const auto& session) { session.stream_show_filtered_changed(show); }) &&
+        m_showFilteredStreams != show) {
+        m_showFilteredStreams = show;
+        emit rankingChanged();
     }
 }
 

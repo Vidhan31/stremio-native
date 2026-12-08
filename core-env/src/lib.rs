@@ -486,20 +486,36 @@ pub async fn set_profile_storage<T: Serialize>(
 async fn set_profile_storage_json(
     profile_id: &str,
     key: &str,
+    mut value_json: Option<serde_json::Value>,
+) -> Result<(), EnvError> {
+    if key == PROFILE_STORAGE_KEY {
+        // Serialize vault and database work for the profile credential without holding the
+        // database operation lock while the credential store is awaited.
+        let _profile_guard = profile_storage_lock().lock().await;
+        if let Some(value) = value_json.as_mut() {
+            prepare_profile_for_storage(profile_id, value).await?;
+        } else {
+            let reference = vault_reference(profile_id)?;
+            credential_store()
+                .delete(&reference)
+                .await
+                .map_err(|error| credential_error("delete profile credential", &error))?;
+        }
+        let conn = get_db_conn().await?;
+        return write_profile_storage_row(&conn, profile_id, key, value_json).await;
+    }
+
+    let conn = get_db_conn().await?;
+    write_profile_storage_row(&conn, profile_id, key, value_json).await
+}
+
+async fn write_profile_storage_row(
+    conn: &turso::Connection,
+    profile_id: &str,
+    key: &str,
     value_json: Option<serde_json::Value>,
 ) -> Result<(), EnvError> {
-    let conn = get_db_conn().await?;
-    if key == PROFILE_STORAGE_KEY && value_json.is_none() {
-        let reference = vault_reference(profile_id)?;
-        credential_store()
-            .delete(&reference)
-            .await
-            .map_err(|error| credential_error("delete profile credential", &error))?;
-    }
-    if let Some(mut value) = value_json {
-        if key == PROFILE_STORAGE_KEY {
-            prepare_profile_for_storage(profile_id, &mut value).await?;
-        }
+    if let Some(value) = value_json {
         let val =
             serde_json::to_string(&value).map_err(|error| EnvError::Serde(error.to_string()))?;
         conn.execute(
@@ -553,9 +569,14 @@ fn vault_reference(profile_id: &str) -> Result<credential_store::CredentialRef, 
 pub const PENDING_CREDENTIAL_DELETES_KEY: &str = "pending_credential_deletes";
 static PENDING_CREDENTIAL_DELETE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static PROFILE_DELETE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static PROFILE_STORAGE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn pending_credential_delete_lock() -> &'static tokio::sync::Mutex<()> {
     PENDING_CREDENTIAL_DELETE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn profile_storage_lock() -> &'static tokio::sync::Mutex<()> {
+    PROFILE_STORAGE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// Shared lock synchronizing profile deletion with deferred credential cleanup recovery.
@@ -1170,6 +1191,7 @@ fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
 
 /// Prevents new core-storage database work and releases its retained handles.
 pub async fn shutdown_database() {
+    let _profile_guard = profile_storage_lock().lock().await;
     let _op_guard = DB_CONNECTION_OP.lock().await;
     DB_CONNECTION
         .write()

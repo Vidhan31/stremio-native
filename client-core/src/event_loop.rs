@@ -788,6 +788,7 @@ pub fn start_event_loop(
                                 disc,
                                 &runtime,
                                 &navigation,
+                                &ui,
                                 logical_width,
                             );
                             if let Some(view) = maybe_view {
@@ -939,13 +940,17 @@ fn handle_core_event(
     ui_state: &AppUiState,
 ) {
     match &event {
-        Event::UserAuthenticated { .. } => {
-            if ui_state.take_auth_cancelled() {
-                tracing::info!("ignoring late authentication completion after user cancellation");
-                runtime.dispatch(RuntimeAction {
-                    field: None,
-                    action: Action::Ctx(ActionCtx::Logout),
-                });
+        Event::UserAuthenticated { auth_request } => {
+            let cancelled = ui_state.take_auth_cancelled();
+            let accepted = ui_state.take_matching_auth(auth_request);
+            if cancelled || !accepted {
+                tracing::info!("ignoring stale authentication completion");
+                if cancelled {
+                    runtime.dispatch(RuntimeAction {
+                        field: None,
+                        action: Action::Ctx(ActionCtx::Logout),
+                    });
+                }
                 ui.emit(UiEvent::AuthLoading(false));
             } else {
                 for action in [ActionCtx::SyncLibraryWithAPI, ActionCtx::PullNotifications] {
@@ -961,9 +966,11 @@ fn handle_core_event(
             ui.emit(UiEvent::LoggedOut);
         }
         Event::Error { error, source } => match source.as_ref() {
-            Event::UserAuthenticated { .. } => {
-                if ui_state.take_auth_cancelled() {
-                    tracing::debug!("ignoring authentication error after cancellation");
+            Event::UserAuthenticated { auth_request } => {
+                let cancelled = ui_state.take_auth_cancelled();
+                let accepted = ui_state.take_matching_auth(auth_request);
+                if cancelled || !accepted {
+                    tracing::debug!("ignoring stale authentication error");
                     ui.emit(UiEvent::AuthLoading(false));
                     return;
                 }
@@ -1114,6 +1121,12 @@ mod tests {
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
         let ui_state = AppUiState::new();
         let runtime = test_runtime();
+        let auth_request = AuthRequest::Login {
+            email: "viewer@example.com".to_owned(),
+            password: String::new(),
+            facebook: false,
+        };
+        ui_state.begin_auth(auth_request.clone());
 
         handle_core_event(
             &Event::Error {
@@ -1121,13 +1134,7 @@ mod tests {
                     code: 2,
                     message: "Wrong password".to_owned(),
                 }),
-                source: Box::new(Event::UserAuthenticated {
-                    auth_request: AuthRequest::Login {
-                        email: "viewer@example.com".to_owned(),
-                        password: String::new(),
-                        facebook: false,
-                    },
-                }),
+                source: Box::new(Event::UserAuthenticated { auth_request }),
             },
             &runtime,
             &ui,

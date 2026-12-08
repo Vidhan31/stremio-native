@@ -155,19 +155,18 @@ impl AuthController {
             return;
         }
         self.ui_state.set_guest_mode(false);
-        self.ui_state.set_auth_cancelled(false);
+        let request = AuthRequest::Login {
+            email: email.to_owned(),
+            password: password.to_owned(),
+            facebook: false,
+        };
+        self.ui_state.begin_auth(request.clone());
         self.ui.emit(UiEvent::AuthLoading(true));
         let rt = Arc::clone(&self.runtime);
-        let email = email.to_owned();
-        let password = password.to_owned();
         tokio::spawn(async move {
             rt.dispatch(RuntimeAction {
                 field: None,
-                action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Login {
-                    email,
-                    password,
-                    facebook: false,
-                })),
+                action: Action::Ctx(ActionCtx::Authenticate(request)),
             });
         });
     }
@@ -210,25 +209,23 @@ impl AuthController {
             return;
         }
         self.ui_state.set_guest_mode(false);
-        self.ui_state.set_auth_cancelled(false);
-        self.ui.emit(UiEvent::AuthLoading(true));
-        let rt = Arc::clone(&self.runtime);
-        let email = email.to_owned();
-        let password = password.to_owned();
-        tokio::spawn(async move {
-            let gdpr_consent = GDPRConsent {
+        let request = AuthRequest::Register {
+            email: email.to_owned(),
+            password: password.to_owned(),
+            gdpr_consent: GDPRConsent {
                 tos,
                 privacy,
                 marketing,
                 from: Some("desktop".to_owned()),
-            };
+            },
+        };
+        self.ui_state.begin_auth(request.clone());
+        self.ui.emit(UiEvent::AuthLoading(true));
+        let rt = Arc::clone(&self.runtime);
+        tokio::spawn(async move {
             rt.dispatch(RuntimeAction {
                 field: None,
-                action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Register {
-                    email,
-                    password,
-                    gdpr_consent,
-                })),
+                action: Action::Ctx(ActionCtx::Authenticate(request)),
             });
         });
     }
@@ -239,6 +236,7 @@ impl AuthController {
         let login_url = format!("{STREMIO_URL}/login-fb/{state}");
 
         self.ui_state.set_guest_mode(false);
+        self.ui_state.cancel_pending_auth();
         self.ui_state.set_auth_cancelled(false);
         self.ui.emit(UiEvent::AuthLoading(true));
 
@@ -251,6 +249,7 @@ impl AuthController {
 
         let runtime = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
+        let ui_state = Arc::clone(&self.ui_state);
         let http_client = self.http_client.clone();
         let social_login_generation = Arc::clone(&self.social_login_generation);
         tokio::spawn(async move {
@@ -275,13 +274,15 @@ impl AuthController {
                 {
                     return;
                 }
+                let request = AuthRequest::Login {
+                    email: response.user.email,
+                    password: response.user.login_token,
+                    facebook: true,
+                };
+                ui_state.begin_auth(request.clone());
                 runtime.dispatch(RuntimeAction {
                     field: None,
-                    action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Login {
-                        email: response.user.email,
-                        password: response.user.login_token,
-                        facebook: true,
-                    })),
+                    action: Action::Ctx(ActionCtx::Authenticate(request)),
                 });
                 return;
             }
@@ -300,6 +301,7 @@ impl AuthController {
         let login_url = format!("{STREMIO_URL}/login-apple/{state}");
 
         self.ui_state.set_guest_mode(false);
+        self.ui_state.cancel_pending_auth();
         self.ui_state.set_auth_cancelled(false);
         self.ui.emit(UiEvent::AuthLoading(true));
 
@@ -312,6 +314,7 @@ impl AuthController {
 
         let runtime = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
+        let ui_state = Arc::clone(&self.ui_state);
         let http_client = self.http_client.clone();
         let social_login_generation = Arc::clone(&self.social_login_generation);
         tokio::spawn(async move {
@@ -336,14 +339,16 @@ impl AuthController {
                 {
                     return;
                 }
+                let request = AuthRequest::Apple {
+                    token: response.user.token,
+                    sub: response.user.sub,
+                    email: response.user.email,
+                    name: response.user.name,
+                };
+                ui_state.begin_auth(request.clone());
                 runtime.dispatch(RuntimeAction {
                     field: None,
-                    action: Action::Ctx(ActionCtx::Authenticate(AuthRequest::Apple {
-                        token: response.user.token,
-                        sub: response.user.sub,
-                        email: response.user.email,
-                        name: response.user.name,
-                    })),
+                    action: Action::Ctx(ActionCtx::Authenticate(request)),
                 });
                 return;
             }
@@ -358,6 +363,7 @@ impl AuthController {
 
     pub fn cancel_auth(&self) {
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
+        self.ui_state.cancel_pending_auth();
         self.ui_state.set_auth_cancelled(true);
         self.ui.emit(UiEvent::AuthLoading(false));
         self.ui.emit(UiEvent::Loading(false));
@@ -388,6 +394,7 @@ impl AuthController {
         let rt = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
+        self.ui_state.cancel_pending_auth();
         self.ui_state.set_guest_mode(false);
         self.ui_state.set_auth_cancelled(false);
         tokio::spawn(async move {
@@ -401,6 +408,7 @@ impl AuthController {
 
     pub fn guest_login(&self) {
         self.social_login_generation.fetch_add(1, Ordering::SeqCst);
+        self.ui_state.cancel_pending_auth();
         self.ui_state.set_auth_cancelled(true);
         self.ui_state.set_guest_mode(true);
         self.ui.emit(UiEvent::GuestLogin);
@@ -554,6 +562,38 @@ mod tests {
         assert!(matches!(recorded[0], UiEvent::AuthLoading(false)));
         assert!(matches!(recorded[1], UiEvent::Loading(false)));
         assert!(matches!(recorded[2], UiEvent::GuestLogin));
+    }
+
+    #[tokio::test]
+    async fn pending_auth_is_bound_to_the_submitted_credentials() {
+        use stremio_core::types::api::AuthRequest;
+
+        let (controller, _events, ui_state) = make_controller();
+        controller.submit_login("viewer@example.com", "secret");
+
+        let matching = AuthRequest::Login {
+            email: "viewer@example.com".to_owned(),
+            password: "secret".to_owned(),
+            facebook: false,
+        };
+        assert!(ui_state.take_matching_auth(&matching));
+        assert!(!ui_state.take_matching_auth(&matching));
+    }
+
+    #[tokio::test]
+    async fn cancel_auth_invalidates_pending_completion() {
+        use stremio_core::types::api::AuthRequest;
+
+        let (controller, _events, ui_state) = make_controller();
+        controller.submit_login("viewer@example.com", "secret");
+        controller.cancel_auth();
+
+        let matching = AuthRequest::Login {
+            email: "viewer@example.com".to_owned(),
+            password: "secret".to_owned(),
+            facebook: false,
+        };
+        assert!(!ui_state.take_matching_auth(&matching));
     }
 
     #[test]

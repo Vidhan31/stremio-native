@@ -885,6 +885,9 @@ void BridgeClient::handleRustDataExportSynced(bool loading, int state, const QSt
 }
 
 void BridgeClient::handleRustNavigationChanged(const NavigationSnapshotState& state) {
+    if (m_impl->lastNav.has_value() && state.revision < m_impl->lastNav->revision) {
+        return;
+    }
     m_impl->lastNav = state;
     emit navigationChanged(state);
 }
@@ -1175,6 +1178,7 @@ void on_navigation_changed(std::size_t receiver, const NavigationStateData& stat
                       .searchQuery = stremio::qt::toQString(state.search_query),
                       .discoverPreviewId = stremio::qt::toQString(state.discover_preview_id),
                       .detailsMediaId = stremio::qt::toQString(state.details_media_id),
+                      .revision = state.revision,
                   });
 }
 

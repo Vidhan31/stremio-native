@@ -9,6 +9,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
+use stremio_core::types::api::AuthRequest;
+
 #[derive(Debug)]
 pub struct AppUiState {
     logical_width_bits: AtomicU32,
@@ -17,6 +19,7 @@ pub struct AppUiState {
     addon_details_open: AtomicBool,
     guest_mode: AtomicBool,
     auth_cancelled: AtomicBool,
+    pending_auth: Mutex<Option<AuthRequest>>,
     addons_search_query: Mutex<String>,
     event_modal_addon_manifest_url: Mutex<String>,
 }
@@ -37,6 +40,7 @@ impl AppUiState {
             addon_details_open: AtomicBool::new(false),
             guest_mode: AtomicBool::new(false),
             auth_cancelled: AtomicBool::new(false),
+            pending_auth: Mutex::new(None),
             addons_search_query: Mutex::new(String::new()),
             event_modal_addon_manifest_url: Mutex::new(String::new()),
         }
@@ -121,6 +125,38 @@ impl AppUiState {
     #[must_use]
     pub fn take_auth_cancelled(&self) -> bool {
         self.auth_cancelled.swap(false, Ordering::AcqRel)
+    }
+
+    /// Records the authentication request whose completion the UI is waiting for.
+    pub fn begin_auth(&self, request: AuthRequest) {
+        self.set_auth_cancelled(false);
+        *self
+            .pending_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request);
+    }
+
+    /// Drops any pending authentication request so late completions are ignored.
+    pub fn cancel_pending_auth(&self) {
+        *self
+            .pending_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Accepts a completion only when it belongs to the pending authentication request.
+    #[must_use]
+    pub fn take_matching_auth(&self, request: &AuthRequest) -> bool {
+        let mut pending = self
+            .pending_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.as_ref() == Some(request) {
+            *pending = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_addons_search_query(&self, query: String) {

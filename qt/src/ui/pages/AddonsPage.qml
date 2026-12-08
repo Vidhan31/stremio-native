@@ -406,10 +406,20 @@ Item {
                             AppButton {
                                 variant: addonCard.isInstalled ? "secondary" : "primary"
                                 enabled: !addonCard.isInstalled || !addonCard.protectedAddon
-                                text: addonCard.isInstalled ? qsTr("Uninstall") : qsTr("Install")
+                                text: {
+                                    if (addonCard.isInstalled) {
+                                        return qsTr("Uninstall");
+                                    }
+                                    if (addonCard.configurationRequired) {
+                                        return qsTr("Configure");
+                                    }
+                                    return qsTr("Install");
+                                }
                                 onClicked: {
                                     if (addonCard.isInstalled) {
                                         AddonsController.uninstallAddon(addonCard.transportUrl);
+                                    } else if (addonCard.configurationRequired) {
+                                        AddonsController.configureAddon(addonCard.configurationUrl);
                                     } else {
                                         AddonsController.installAddon(addonCard.transportUrl);
                                     }
