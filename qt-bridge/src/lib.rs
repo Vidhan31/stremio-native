@@ -470,6 +470,9 @@ mod bridge_impl {
         extern "Rust" {
             type SessionHandle;
 
+            /// Runs the out-of-process crash reporter when this process was launched in helper mode.
+            fn run_crash_reporter_from_args() -> Result<bool>;
+
             /// Returns build and FFI version details for sanity checks.
             fn bridge_info() -> BridgeInfo;
 
@@ -1411,6 +1414,10 @@ mod bridge_impl {
             target: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             greeting: "Connected to Rust via CXX".to_owned(),
         }
+    }
+
+    pub(super) fn run_crash_reporter_from_args() -> Result<bool, String> {
+        client_core::crash_handler::run_helper_from_args(None).map_err(|error| error.to_string())
     }
 
     pub(super) fn community_addons_revision_is_current(revision: u64) -> bool {

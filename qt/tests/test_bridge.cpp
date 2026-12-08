@@ -12,10 +12,12 @@
 #include "StremioIconProvider.h"
 #include "StremioImageProvider.h"
 #include "ThemeHelper.h"
+#include "qt_bridge_cxx/lib.h"
 
 #include <QColor>
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QImage>
 #include <QQmlComponent>
 #include <QQmlEngine>
@@ -25,9 +27,12 @@
 #include <QScopedPointer>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QUrl>
 #include <QtTest/QTest>
 
 #include <clocale>
+#include <cstdio>
+#include <exception>
 #include <limits>
 
 Q_IMPORT_QML_PLUGIN(StremioPlugin)
@@ -849,6 +854,19 @@ private slots:
     }
 };
 
-QTEST_MAIN(BridgeSmokeTest)
+int main(int argc, char* argv[]) {
+    try {
+        if (stremio::bridge::run_crash_reporter_from_args()) {
+            return 0;
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "failed to run crash reporter: %s\n", error.what());
+        return 1;
+    }
+
+    QGuiApplication app(argc, argv);
+    BridgeSmokeTest test;
+    return QTest::qExec(&test, argc, argv);
+}
 
 #include "test_bridge.moc"

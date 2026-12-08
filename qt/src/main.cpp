@@ -1,5 +1,6 @@
 #include "BridgeClient.h"
 #include "StremioImageProvider.h"
+#include "qt_bridge_cxx/lib.h"
 
 #include <QFont>
 #include <QFontDatabase>
@@ -16,6 +17,8 @@
 #include <QtQml/QQmlExtensionPlugin>
 
 #include <clocale>
+#include <cstdio>
+#include <exception>
 #if defined(Q_OS_UNIX)
 #include <csignal>
 
@@ -109,6 +112,15 @@ void uninstallWindowsCtrlHandler() {
 #endif
 
 int main(int argc, char* argv[]) {
+    try {
+        if (stremio::bridge::run_crash_reporter_from_args()) {
+            return 0;
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "failed to run crash reporter: %s\n", error.what());
+        return 1;
+    }
+
 #if defined(Q_OS_LINUX)
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM") && !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")) {
         qputenv("QT_QPA_PLATFORM", "wayland");
