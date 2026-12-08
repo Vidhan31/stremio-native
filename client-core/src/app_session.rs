@@ -299,9 +299,12 @@ impl ProfileController {
                     models::calendar::clear_sync_state();
                     models::board::clear_sync_state();
                     ui_state.set_guest_mode(false);
+                    // Cancel before advancing the generation so a queued pre-switch
+                    // model cannot cache the old profile's auth under the new
+                    // generation (the projection is suppressed while cancelled).
+                    let cancelled_auth = ui_state.cancel_auth_attempt();
                     ui_state.advance_profile_generation();
                     ui_state.begin_profile_addons_sync();
-                    let _ = ui_state.cancel_auth_attempt();
                     ui.emit(UiEvent::ProfileSwitchedCleanup);
                     let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
                     ui.emit(UiEvent::NavigationChanged(transition.after));
@@ -311,6 +314,12 @@ impl ProfileController {
                         error: String::new(),
                     });
                     let has_token = token.is_some();
+                    if has_token {
+                        // The previous account is still installed until the pull
+                        // finishes; defer library/notification sync until then
+                        // (see the UserPulledFromAPI handling in the event loop).
+                        ui_state.begin_post_user_pull_sync(ui_state.profile_generation());
+                    }
                     runtime.dispatch(RuntimeAction {
                         field: None,
                         action: match token {
@@ -320,19 +329,16 @@ impl ProfileController {
                             None => Action::Ctx(ActionCtx::Logout),
                         },
                     });
-                    for action in [
-                        Some(ActionCtx::PullAddonsFromAPI),
-                        has_token.then_some(ActionCtx::SyncLibraryWithAPI),
-                        has_token.then_some(ActionCtx::PullNotifications),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        runtime.dispatch(RuntimeAction {
-                            field: Some(AppModelField::Ctx),
-                            action: Action::Ctx(action),
-                        });
+                    if !has_token && let Some(request) = cancelled_auth.as_ref() {
+                        // Logout may prevent the cancelled attempt's completion
+                        // from ever arriving; release the barrier (retiring the
+                        // attempt so any late completion is still rejected).
+                        ui_state.finish_cancelled_auth(request);
                     }
+                    runtime.dispatch(RuntimeAction {
+                        field: Some(AppModelField::Ctx),
+                        action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+                    });
                     trigger_initial_load(&runtime);
                     ui_state.set_addon_details_open(false);
                     refresh_profile_projection(&ui, None).await;

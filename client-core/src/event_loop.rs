@@ -439,24 +439,24 @@ pub fn start_event_loop(
                             id,
                         )
                     });
-                    let (details_is_in_library, details_is_watched, details_notifications_enabled) =
-                        details_library_id
-                            .as_deref()
-                            .and_then(|id| model.ctx.library.items.get(id))
-                            .map_or((false, false, true), |item| {
-                                (!item.removed, item.watched(), !item.state.no_notif)
-                            });
+                    let details_membership = details_library_id
+                        .as_deref()
+                        .and_then(|id| model.ctx.library.items.get(id))
+                        .map_or(models::details::LibraryMembership::NOT_IN_LIBRARY, |item| {
+                            models::details::LibraryMembership::from_resolved_item(Some(item))
+                        });
+                    let (details_is_in_library, details_is_watched, details_notifications_enabled) = (
+                        details_membership.is_member(),
+                        details_membership.is_watched(),
+                        details_membership.notifications_enabled(),
+                    );
                     let details_projection_changed = if meta_details_changed {
                         details_route
                             .as_ref()
                             .is_some_and(|(_media_id, presentation)| {
                                 let fingerprint = models::details::projection_fingerprint(
                                     &model.meta_details,
-                                    if details_is_in_library {
-                                        models::details::LibraryMembership::InLibrary
-                                    } else {
-                                        models::details::LibraryMembership::NotInLibrary
-                                    },
+                                    details_membership,
                                     *presentation,
                                 );
                                 let changed =
@@ -865,11 +865,7 @@ pub fn start_event_loop(
                     {
                         models::details::sync(
                             det,
-                            if details_is_in_library {
-                                models::details::LibraryMembership::InLibrary
-                            } else {
-                                models::details::LibraryMembership::NotInLibrary
-                            },
+                            details_membership,
                             &navigation,
                             &ui,
                             filter_revision,
@@ -956,6 +952,42 @@ fn auth_update_for_projection(
     })
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "logout_on_settle distinguishes a cancelled success from a cancelled error"
+)]
+fn handle_cancelled_auth_completion(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: &AppUiState,
+    auth_request: &stremio_core::types::api::AuthRequest,
+    logout_on_settle: bool,
+) {
+    if ui_state.has_cancelled_auth() {
+        // The barrier attempt's own completion arrived; settle it without
+        // retiring a phantom late completion.
+        if logout_on_settle {
+            runtime.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::Logout),
+            });
+        }
+        ui_state.settle_cancelled_auth(auth_request);
+    } else if let Some(pending) = ui_state.pending_auth_request() {
+        // A retired attempt (same request value) settled first. Core left its
+        // loading state for the pending attempt, so re-dispatch it to produce
+        // that attempt's own completion.
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Ctx(ActionCtx::Authenticate(pending)),
+        });
+    } else if logout_on_settle {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Ctx(ActionCtx::Logout),
+        });
+    }
+}
+
 fn handle_core_event(
     event: &Event,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
@@ -975,15 +1007,22 @@ fn handle_core_event(
     }
 
     match &event {
+        Event::UserPulledFromAPI { .. } => {
+            if ui_state.take_post_user_pull_sync() {
+                tracing::debug!("profile account installed; starting deferred library sync");
+                for action in [ActionCtx::SyncLibraryWithAPI, ActionCtx::PullNotifications] {
+                    runtime.dispatch(RuntimeAction {
+                        field: Some(crate::app_model::AppModelField::Ctx),
+                        action: Action::Ctx(action),
+                    });
+                }
+            }
+        }
         Event::UserAuthenticated { auth_request } => {
             match ui_state.take_auth_completion(auth_request) {
                 AuthCompletion::Cancelled => {
                     tracing::info!("ignoring cancelled authentication completion");
-                    runtime.dispatch(RuntimeAction {
-                        field: None,
-                        action: Action::Ctx(ActionCtx::Logout),
-                    });
-                    ui_state.finish_cancelled_auth(auth_request);
+                    handle_cancelled_auth_completion(runtime, ui_state, auth_request, true);
                 }
                 AuthCompletion::Stale => {
                     tracing::info!("ignoring stale authentication completion");
@@ -1007,7 +1046,7 @@ fn handle_core_event(
                 match ui_state.take_auth_completion(auth_request) {
                     AuthCompletion::Cancelled => {
                         tracing::debug!("ignoring cancelled authentication error");
-                        ui_state.finish_cancelled_auth(auth_request);
+                        handle_cancelled_auth_completion(runtime, ui_state, auth_request, false);
                     }
                     AuthCompletion::Stale => {
                         tracing::debug!("ignoring stale authentication error");
@@ -1026,6 +1065,8 @@ fn handle_core_event(
                 );
             }
             Event::UserPulledFromAPI { .. } => {
+                // The pulled account was not installed, so no deferred sync may follow.
+                let _ = ui_state.take_post_user_pull_sync();
                 if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) {
                     tracing::debug!("ignored user pull while logged out");
                     return;
@@ -1086,6 +1127,10 @@ mod tests {
         ui::{UiEvent, UiHandle, UiSink},
         ui_state::AppUiState,
     };
+
+    // Board projections dedupe through a process-wide fingerprint, so the
+    // board-sync tests must not interleave their syncs.
+    static BOARD_SYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct RecordingSink(Arc<Mutex<Vec<UiEvent>>>);
 
@@ -1188,6 +1233,10 @@ mod tests {
 
     #[test]
     fn empty_board_waits_for_profile_addons_to_settle() {
+        let _board_guard = BOARD_SYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::models::board::clear_sync_state();
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
         let ui_state = AppUiState::new();
@@ -1219,6 +1268,10 @@ mod tests {
 
     #[test]
     fn profile_addons_sync_finishes_after_pull_error() {
+        let _board_guard = BOARD_SYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::models::board::clear_sync_state();
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
         let ui_state = AppUiState::new();

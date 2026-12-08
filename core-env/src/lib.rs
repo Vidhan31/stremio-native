@@ -387,11 +387,22 @@ pub fn set_active_profile_scope(profile_id: impl Into<String>) {
 pub async fn load_profile_scope(
     profile_id: &str,
 ) -> Result<Option<stremio_core::types::profile::Profile>, EnvError> {
-    let mut conn = get_db_conn().await?;
+    let raw = read_profile_storage_json(profile_id, PROFILE_STORAGE_KEY).await?;
+    raw.map(|value| {
+        serde_json::from_value(value).map_err(|error| EnvError::Serde(error.to_string()))
+    })
+    .transpose()
+}
+
+async fn query_profile_storage_value(
+    profile_id: &str,
+    key: &str,
+) -> Result<Option<String>, EnvError> {
+    let conn = get_db_conn().await?;
     let mut rows = conn
         .query(
             "SELECT value FROM profile_core_storage WHERE profile_id = ? AND key = ?",
-            (profile_id, PROFILE_STORAGE_KEY),
+            (profile_id, key),
         )
         .await
         .map_err(|error| EnvError::StorageReadError(error.to_string()))?;
@@ -403,15 +414,42 @@ pub async fn load_profile_scope(
         .transpose()
         .map_err(|error| EnvError::StorageReadError(error.to_string()))?;
     drop(rows);
-    let Some(value) = value else {
+    Ok(value)
+}
+
+async fn read_profile_storage_json(
+    profile_id: &str,
+    key: &str,
+) -> Result<Option<serde_json::Value>, EnvError> {
+    read_profile_storage_json_with(profile_id, key, credential_store().as_ref()).await
+}
+
+async fn read_profile_storage_json_with(
+    profile_id: &str,
+    key: &str,
+    store: &dyn credential_store::CredentialStore,
+) -> Result<Option<serde_json::Value>, EnvError> {
+    if key != PROFILE_STORAGE_KEY {
+        let Some(value) = query_profile_storage_value(profile_id, key).await? else {
+            return Ok(None);
+        };
+        return serde_json::from_str(&value)
+            .map(Some)
+            .map_err(|error| EnvError::Serde(error.to_string()));
+    }
+
+    // Serialize against profile writes and plaintext migrations (both take
+    // this lock), but release the database operation guard before awaiting
+    // the credential store so unrelated work (e.g. HTTP cache reads) is not
+    // blocked behind a vault prompt.
+    let _profile_guard = profile_storage_lock().lock().await;
+    let Some(value) = query_profile_storage_value(profile_id, key).await? else {
         return Ok(None);
     };
     let mut raw: serde_json::Value =
         serde_json::from_str(&value).map_err(|error| EnvError::Serde(error.to_string()))?;
-    rehydrate_profile_from_vault(&mut conn, profile_id, &mut raw).await?;
-    serde_json::from_value(raw)
-        .map(Some)
-        .map_err(|error| EnvError::Serde(error.to_string()))
+    rehydrate_profile_from_vault_with(store, profile_id, &mut raw).await?;
+    Ok(Some(raw))
 }
 
 /// Returns the currently active profile scope ID.
@@ -431,36 +469,9 @@ pub async fn get_profile_storage<T: for<'de> Deserialize<'de> + Send + 'static>(
     profile_id: &str,
     key: &str,
 ) -> Result<Option<T>, EnvError> {
-    let mut conn = get_db_conn().await?;
-    let mut rows = conn
-        .query(
-            "SELECT value FROM profile_core_storage WHERE profile_id = ? AND key = ?",
-            (profile_id, key),
-        )
-        .await
-        .map_err(|e| EnvError::StorageReadError(e.to_string()))?;
-
-    let value_str = if let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| EnvError::StorageReadError(e.to_string()))?
-    {
-        Some(
-            row.get::<String>(0)
-                .map_err(|e| EnvError::StorageReadError(e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    drop(rows);
-    let Some(value_str) = value_str else {
+    let Some(json) = read_profile_storage_json(profile_id, key).await? else {
         return Ok(None);
     };
-    let mut json: serde_json::Value =
-        serde_json::from_str(&value_str).map_err(|error| EnvError::Serde(error.to_string()))?;
-    if key == PROFILE_STORAGE_KEY {
-        rehydrate_profile_from_vault(&mut conn, profile_id, &mut json).await?;
-    }
     serde_json::from_value(json)
         .map(Some)
         .map_err(|error| EnvError::Serde(error.to_string()))
@@ -1015,8 +1026,11 @@ async fn prepare_profile_for_storage(
     }
 }
 
-async fn rehydrate_profile_from_vault(
-    conn: &mut turso::Connection,
+/// Rehydrates a profile value from `store`. Callers must hold
+/// `profile_storage_lock()` so the vault wait and any migration write stay
+/// ordered against profile writes; no database guard is held across the wait.
+async fn rehydrate_profile_from_vault_with(
+    store: &dyn credential_store::CredentialStore,
     profile_id: &str,
     raw: &mut serde_json::Value,
 ) -> Result<(), EnvError> {
@@ -1025,7 +1039,7 @@ async fn rehydrate_profile_from_vault(
     };
     let reference = vault_reference(profile_id)?;
     if key.as_str() == Some(AUTH_VAULT_SENTINEL) {
-        let secret = credential_store()
+        let secret = store
             .get(&reference)
             .await
             .map_err(|error| credential_error("read profile credential", &error))?;
@@ -1036,10 +1050,12 @@ async fn rehydrate_profile_from_vault(
 
     // One-time plaintext migration: write the native vault first, then replace
     // the SQLite value within a transaction before returning hydrated data.
+    // The database guard is only taken for the transaction below, never held
+    // across the vault write.
     let plaintext = key.clone();
     let secret =
         serde_json::to_vec(&plaintext).map_err(|error| EnvError::Serde(error.to_string()))?;
-    credential_store()
+    store
         .put(
             &reference,
             credential_store::SecretKind::StremioAuth,
@@ -1050,6 +1066,7 @@ async fn rehydrate_profile_from_vault(
     *key = serde_json::Value::String(AUTH_VAULT_SENTINEL.to_owned());
     let redacted =
         serde_json::to_string(raw).map_err(|error| EnvError::Serde(error.to_string()))?;
+    let mut conn = get_db_conn().await?;
     let transaction = conn
         .transaction()
         .await
@@ -1643,6 +1660,78 @@ mod tests {
         }
     }
 
+    struct BlockingCredentialStore {
+        inner: credential_store::MemoryCredentialStore,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl credential_store::CredentialStore for BlockingCredentialStore {
+        fn put<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            reference: &'life1 credential_store::CredentialRef,
+            kind: credential_store::SecretKind,
+            value: credential_store::SecretValue,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), credential_store::CredentialError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(self.inner.put(reference, kind, value))
+        }
+
+        fn get<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            reference: &'life1 credential_store::CredentialRef,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            credential_store::SecretValue,
+                            credential_store::CredentialError,
+                        >,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner.get(reference).await
+            })
+        }
+
+        fn delete<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            reference: &'life1 credential_store::CredentialRef,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), credential_store::CredentialError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(self.inner.delete(reference))
+        }
+    }
+
     async fn setup_pending_cleanup_db() -> turso::Connection {
         let db = turso::Builder::new_local(":memory:")
             .build()
@@ -2067,5 +2156,117 @@ mod tests {
             Err(CredentialError::Missing),
             "database failure must not leave a changed vault credential"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile_read_releases_db_guard_during_blocked_vault_read() {
+        use credential_store::{CredentialStore as _, SecretKind, SecretValue};
+
+        let _test_guard = DATABASE_TEST_LOCK.lock().await;
+        let db = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("build db");
+        let _ = super::install_database(db);
+        {
+            let conn = super::get_db_conn().await.expect("db guard");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS profile_core_storage (
+                     profile_id TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     value TEXT NOT NULL,
+                     PRIMARY KEY (profile_id, key)
+                 );
+                 CREATE TABLE IF NOT EXISTS core_storage (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS http_cache (
+                     cache_key TEXT PRIMARY KEY,
+                     resource_kind TEXT NOT NULL,
+                     status INTEGER NOT NULL,
+                     body BLOB NOT NULL,
+                     etag TEXT,
+                     last_modified TEXT,
+                     stored_at INTEGER NOT NULL,
+                     validated_at INTEGER NOT NULL
+                 );",
+            )
+            .await
+            .expect("create tables");
+        }
+
+        let profile_id = "blocked-vault-read-profile";
+        {
+            let conn = super::get_db_conn().await.expect("db guard");
+            conn.execute(
+                "INSERT OR REPLACE INTO profile_core_storage (profile_id, key, value)
+                 VALUES (?, ?, ?)",
+                (
+                    profile_id,
+                    stremio_core::constants::PROFILE_STORAGE_KEY,
+                    serde_json::json!({"auth": {"key": super::AUTH_VAULT_SENTINEL}}).to_string(),
+                ),
+            )
+            .await
+            .expect("insert sentinel profile");
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let store = Arc::new(BlockingCredentialStore {
+            inner: credential_store::MemoryCredentialStore::default(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let reference = super::vault_reference(profile_id).expect("credential reference");
+        store
+            .inner
+            .put(
+                &reference,
+                SecretKind::StremioAuth,
+                SecretValue::new(
+                    serde_json::to_vec(&serde_json::json!("secret-token"))
+                        .expect("serialize secret"),
+                ),
+            )
+            .await
+            .expect("seed secret");
+
+        let read_store = Arc::clone(&store);
+        let mut read_task = tokio::spawn(async move {
+            super::read_profile_storage_json_with(
+                profile_id,
+                stremio_core::constants::PROFILE_STORAGE_KEY,
+                read_store.as_ref(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("vault read should be entered");
+
+        // The HTTP cache path acquires the same database guard; it must not
+        // wait behind the blocked credential-store read.
+        let cache_entry = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::http_cache::read_entry("missing-cache-key"),
+        )
+        .await
+        .expect("cache read must not block behind the vault read")
+        .expect("cache read succeeds");
+        assert!(cache_entry.is_none());
+
+        release.notify_one();
+        let raw = tokio::time::timeout(Duration::from_secs(1), &mut read_task)
+            .await
+            .expect("profile read should finish after vault release")
+            .expect("profile read task")
+            .expect("profile read");
+        let raw = raw.expect("profile value");
+        assert_eq!(raw["auth"]["key"], serde_json::json!("secret-token"));
+
+        super::shutdown_database().await;
     }
 }

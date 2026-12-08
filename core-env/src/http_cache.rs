@@ -403,7 +403,7 @@ fn directive_present(value: &str, directive: &str) -> bool {
         .any(|part| part == directive)
 }
 
-async fn read_entry(cache_key: &str) -> Result<Option<HttpCacheEntry>, String> {
+pub(crate) async fn read_entry(cache_key: &str) -> Result<Option<HttpCacheEntry>, String> {
     let conn = get_db_conn().await.map_err(|error| error.to_string())?;
     let mut rows = conn
         .query(

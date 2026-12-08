@@ -306,19 +306,10 @@ impl DiscoverController {
                 if !crate::models::details::selected_details_are_ready(&model, &id) {
                     return false;
                 }
-                let is_in_library = model
-                    .ctx
-                    .library
-                    .items
-                    .get(&id)
-                    .is_some_and(|item| !item.removed);
+                let membership = crate::models::details::resolved_library_membership(&model, &id);
                 crate::models::details::sync(
                     &model.meta_details,
-                    if is_in_library {
-                        crate::models::details::LibraryMembership::InLibrary
-                    } else {
-                        crate::models::details::LibraryMembership::NotInLibrary
-                    },
+                    membership,
                     &self.navigation,
                     &self.ui,
                     crate::models::details::current_filter_revision(),

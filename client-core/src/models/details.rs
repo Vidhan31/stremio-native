@@ -19,6 +19,7 @@ use stremio_core::{
     },
     types::{
         addon::ResourcePath,
+        library::LibraryItem,
         resource::{MetaItem, Video},
     },
 };
@@ -30,15 +31,42 @@ use crate::{
     ui::{DetailsSyncView, EpisodeItemView, UiEvent, UiHandle},
 };
 
+/// Library state resolved by the meta item's actual (preview) ID, which may
+/// differ from the selected ID. Carries the flags projected into details so
+/// the complete snapshot agrees with the library-flags patch event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LibraryMembership {
-    InLibrary,
-    NotInLibrary,
+pub struct LibraryMembership {
+    in_library: bool,
+    watched: bool,
+    notifications_enabled: bool,
 }
 
 impl LibraryMembership {
+    pub const NOT_IN_LIBRARY: Self = Self {
+        in_library: false,
+        watched: false,
+        notifications_enabled: true,
+    };
+
+    #[must_use]
+    pub fn from_resolved_item(item: Option<&LibraryItem>) -> Self {
+        item.map_or(Self::NOT_IN_LIBRARY, |item| Self {
+            in_library: !item.removed,
+            watched: item.watched(),
+            notifications_enabled: !item.state.no_notif,
+        })
+    }
+
     pub(crate) const fn is_member(self) -> bool {
-        matches!(self, Self::InLibrary)
+        self.in_library
+    }
+
+    pub(crate) const fn is_watched(self) -> bool {
+        self.watched
+    }
+
+    pub(crate) const fn notifications_enabled(self) -> bool {
+        self.notifications_enabled
     }
 }
 
@@ -109,6 +137,16 @@ pub(crate) fn resolved_library_item_id(
 ) -> String {
     find_ready_meta_item(meta_items, selected_id)
         .map_or_else(|| selected_id.to_owned(), |item| item.preview.id.clone())
+}
+
+/// Resolves library membership from the meta item's actual ID, matching
+/// `meta_details.library_item`'s source item when the IDs are the same.
+pub(crate) fn resolved_library_membership(
+    model: &AppModel,
+    selected_id: &str,
+) -> LibraryMembership {
+    let library_id = resolved_library_item_id(&model.meta_details.meta_items, selected_id);
+    LibraryMembership::from_resolved_item(model.ctx.library.items.get(&library_id))
 }
 
 pub(crate) fn selected_details_are_ready(model: &AppModel, id: &str) -> bool {
@@ -516,13 +554,8 @@ impl DetailsController {
             .meta_details
             .selected
             .as_ref()
-            .map(|selected| {
-                resolved_library_item_id(&model.meta_details.meta_items, &selected.meta_path.id)
-            })
-            .and_then(|id| model.ctx.library.items.get(&id))
-            .filter(|item| !item.removed)
-            .map_or(LibraryMembership::NotInLibrary, |_| {
-                LibraryMembership::InLibrary
+            .map_or(LibraryMembership::NOT_IN_LIBRARY, |selected| {
+                resolved_library_membership(&model, &selected.meta_path.id)
             });
         self.sync(&model.meta_details, membership);
     }
@@ -555,16 +588,7 @@ pub fn open_details_route(
         if !selected_details_are_ready(&model, id) {
             return false;
         }
-        let library_id = resolved_library_item_id(&model.meta_details.meta_items, id);
-        let membership = model
-            .ctx
-            .library
-            .items
-            .get(&library_id)
-            .filter(|item| !item.removed)
-            .map_or(LibraryMembership::NotInLibrary, |_| {
-                LibraryMembership::InLibrary
-            });
+        let membership = resolved_library_membership(&model, id);
         sync(
             &model.meta_details,
             membership,
@@ -792,18 +816,8 @@ pub(crate) fn projection_fingerprint(
         fingerprint.bool(false);
     }
 
-    fingerprint.bool(
-        meta_details
-            .library_item
-            .as_ref()
-            .is_some_and(stremio_core::types::library::LibraryItem::watched),
-    );
-    fingerprint.bool(
-        meta_details
-            .library_item
-            .as_ref()
-            .is_none_or(|item| !item.state.no_notif),
-    );
+    fingerprint.bool(membership.is_watched());
+    fingerprint.bool(membership.notifications_enabled());
     fingerprint.optional_str(
         meta_details
             .library_item
@@ -1028,14 +1042,10 @@ pub fn build_sync(
     let genres = projected_links(meta_item, &["genre", "genres"]);
     let cast = projected_links(meta_item, &["actor", "actors", "cast"]);
     let directors = projected_links(meta_item, &["director", "directors"]);
-    let is_watched = meta_details
-        .library_item
-        .as_ref()
-        .is_some_and(stremio_core::types::library::LibraryItem::watched);
-    let notifications_enabled = meta_details
-        .library_item
-        .as_ref()
-        .is_none_or(|item| !item.state.no_notif);
+    // Use the resolved item's flags (the same source as `membership.is_member()`),
+    // not `meta_details.library_item`, which is derived from the selected ID.
+    let is_watched = membership.is_watched();
+    let notifications_enabled = membership.notifications_enabled();
 
     if presentation == DetailsPresentation::Preview {
         let _span = tracing::info_span!("sync_preview_panel").entered();
@@ -1493,7 +1503,7 @@ mod tests {
 
         sync(
             &meta_details,
-            LibraryMembership::NotInLibrary,
+            LibraryMembership::NOT_IN_LIBRARY,
             &navigation,
             &ui,
             current_filter_revision(),
@@ -1507,5 +1517,127 @@ mod tests {
                 .any(|e| matches!(e, UiEvent::DetailsLoading(false))),
             "expected DetailsLoading(false) when all meta requests fail, got {events:?}"
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers the resolved item, membership, and complete snapshot"
+    )]
+    async fn complete_details_uses_resolved_library_item_flags() {
+        use std::sync::mpsc;
+
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            types::{
+                addon::ResourceRequest,
+                library::LibraryItemState,
+                resource::{MetaItem, MetaItemBehaviorHints, MetaItemPreview, PosterShape},
+            },
+        };
+        use url::Url;
+
+        use crate::ui::UiSink;
+
+        struct ChannelSink(Mutex<mpsc::Sender<UiEvent>>);
+
+        impl UiSink for ChannelSink {
+            fn send(&self, event: UiEvent) {
+                let _ = self.0.lock().expect("lock").send(event);
+            }
+            fn quit(&self) {}
+        }
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = UiHandle::new(ChannelSink(Mutex::new(tx)));
+        let navigation = NavigationController::new(0);
+        let transition = navigation.dispatch(NavigationIntent::OpenDetails {
+            media_id: "tmdb:999".to_owned(),
+        });
+
+        // The resolved item (preview ID) differs from the selected ID, and
+        // `meta_details.library_item` (derived from the selected ID) is absent.
+        let resolved_item = LibraryItem {
+            id: "tt123456".to_owned(),
+            name: String::new(),
+            r#type: "series".to_owned(),
+            poster: None,
+            poster_shape: PosterShape::default(),
+            removed: false,
+            temp: false,
+            ctime: None,
+            mtime: chrono::Utc::now(),
+            state: LibraryItemState {
+                times_watched: 2,
+                no_notif: true,
+                ..Default::default()
+            },
+            behavior_hints: MetaItemBehaviorHints::default(),
+        };
+        let membership = LibraryMembership::from_resolved_item(Some(&resolved_item));
+        assert!(membership.is_member());
+        assert!(membership.is_watched());
+        assert!(!membership.notifications_enabled());
+        assert_eq!(
+            LibraryMembership::from_resolved_item(None),
+            LibraryMembership::NOT_IN_LIBRARY
+        );
+
+        let mut meta_details = MetaDetails {
+            selected: Some(DetailsSelected {
+                meta_path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+                stream_path: None,
+                guess_stream: true,
+            }),
+            ..Default::default()
+        };
+        meta_details.meta_items.push(ResourceLoadable {
+            request: ResourceRequest {
+                base: Url::parse("https://addon.example/manifest.json").expect("valid url"),
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Ready(MetaItem {
+                preview: MetaItemPreview {
+                    id: "tt123456".to_owned(),
+                    r#type: "series".to_owned(),
+                    name: String::new(),
+                    poster: None,
+                    background: None,
+                    logo: None,
+                    description: None,
+                    release_info: None,
+                    runtime: None,
+                    released: None,
+                    poster_shape: PosterShape::default(),
+                    links: vec![],
+                    trailer_streams: vec![],
+                    behavior_hints: MetaItemBehaviorHints::default(),
+                },
+                videos: vec![],
+            })),
+        });
+
+        let view = build_sync(
+            &meta_details,
+            membership,
+            &navigation,
+            &ui,
+            current_filter_revision(),
+            transition.after.revision,
+        )
+        .expect("complete details snapshot");
+        assert!(view.is_in_library);
+        assert!(view.is_watched);
+        assert!(!view.notifications_enabled);
     }
 }
