@@ -103,13 +103,10 @@ Rectangle {
                         fillMode: Image.PreserveAspectFit
                         asynchronous: true
                         cache: true
-                        retainWhileLoading: true
+                        retainWhileLoading: false
                         sourceSize.width: ThemeHelper.cappedLogicalSize(260, Screen.devicePixelRatio, 520)
                         sourceSize.height: ThemeHelper.cappedLogicalSize(76, Screen.devicePixelRatio, 152)
-                        visible: DetailsController.logoSource.length > 0 && (status === Image.Ready || (status
-                                                                                                        === Image.Loading
-                                                                                                        && paintedWidth
-                                                                                                        > 0))
+                        visible: DetailsController.logoSource.length > 0 && status === Image.Ready
                     }
 
                     Text {

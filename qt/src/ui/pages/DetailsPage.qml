@@ -136,13 +136,10 @@ Item {
                             horizontalAlignment: Image.AlignLeft
                             asynchronous: true
                             cache: true
-                            retainWhileLoading: true
+                            retainWhileLoading: false
                             sourceSize.width: ThemeHelper.cappedLogicalSize(400, Screen.devicePixelRatio, 800)
                             sourceSize.height: ThemeHelper.cappedLogicalSize(120, Screen.devicePixelRatio, 240)
-                            visible: DetailsController.logoSource.length > 0 && (status === Image.Ready || (status
-                                                                                                            === Image.Loading
-                                                                                                            && paintedWidth
-                                                                                                            > 0))
+                            visible: DetailsController.logoSource.length > 0 && status === Image.Ready
                         }
 
                         Text {
