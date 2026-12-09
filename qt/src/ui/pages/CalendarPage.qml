@@ -384,12 +384,9 @@ Item {
                                             asynchronous: true
                                             cache: true
                                             mipmap: false
-                                            sourceSize.width: ThemeHelper.cappedLogicalSize(Math.round(
-                                                                                                posterButton.width),
-                                                                                            Screen.devicePixelRatio,
+                                            sourceSize.width: ThemeHelper.cappedLogicalSize(80, Screen.devicePixelRatio,
                                                                                             256)
-                                            sourceSize.height: ThemeHelper.cappedLogicalSize(Math.round(
-                                                                                                 posterButton.height),
+                                            sourceSize.height: ThemeHelper.cappedLogicalSize(120,
                                                                                              Screen.devicePixelRatio,
                                                                                              256)
                                         }
