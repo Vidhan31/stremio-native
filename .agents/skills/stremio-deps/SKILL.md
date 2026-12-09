@@ -5,11 +5,11 @@ description: Use when working on dependencies.
 
 # Stremio dependencies
 
-Instructions for managing dependency forks, version pins, and local vendor patches.
+Instructions for managing dependency version pins and local vendor patches.
 
-## Repository forks and workspace crates
+## Repository dependency and workspace crates
 
-Stremio Native relies on one forked repository dependency (`stremio-core`) and maintains the streaming server locally in the workspace.
+Stremio Native pins one upstream repository dependency (`stremio-core`) and maintains the streaming server locally in the workspace.
 
 ### Stream Server
 
@@ -19,13 +19,9 @@ It pairs with the repository's `triplets/` and `vcpkg-overlays/` (specifically `
 ### Stremio Core
 
 Stremio Core pins upstream `Stremio/stremio-core` at commit `feff147bc1be9585ecde5a902065704b8d7414d7`.
-Upstream now uses `flat2 = "1"`, matching the app's `zip` crate and Stream Server (`flat2` 1.1.x), so the `Vidhan31/stremio-core` fork pin is no longer needed.
+Upstream uses `flate2 = "1"`, matching the app's `zip` crate and Stream Server (`flate2` 1.1.x), so all three share one locked `flate2` version.
 
-## Slint runtime and vendor patch
+## Vendored sources
 
-Slint runtime and build crates must remain pinned together at version 1.19.
-
-The repository includes a patch at `vendor/i-slint-renderer-skia`.
-The patch tries desktop OpenGL versions in descending order because glutin unversioned requests select OpenGL 3.3.
-The driver selects the actual version.
-Preserve this behavior when upgrading Slint unless you replace context selection.
+`vendor/stremio-translations` is a git submodule (`Stremio/stremio-translations`); bump it with `git submodule update --remote vendor/stremio-translations` only when intentionally updating translations.
+`bindings/` vendors its native sources (`libtorrent-sys/cpp/`, `async-rar/vendor/unrar/`, `async-sevenz/vendor/7zip/`); keep those in step with the crates in `bindings/` when updating them.

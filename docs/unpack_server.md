@@ -165,36 +165,47 @@ print(f"Moved {len(vendor)} vendor files. Remaining: {len(files) - len(vendor)}.
 
 ## Step 3. Extract the dependency graph
 
-Run this script after Step 2 to parse `require("./123.js")` across the remaining custom files and write `docs/dependency_graph.md`. It groups modules by walking from each direct import of `index.js`, stopping at shared custom hubs with fan-in of 4 or more so each subsystem stays separate.
+Run this script after Step 2 to parse `require("./123.js")` across the remaining custom files and write `docs/dependency_graph.md`. It groups modules by walking from each direct import of `index.js`, stopping at shared custom hubs with fan-in of 4 or more so each subsystem stays separate. Sizes are byte counts. The header records the `stremio-server` version embedded in the unpacked files and the SHA-256 of `research/server.js` when that file is present, so staleness can be checked at a glance. Re-running the script on the same unpack must reproduce the committed `dependency_graph.md` exactly.
 
 ```python
+import hashlib
 import os
 import re
 from collections import defaultdict, deque
 
 ROOT = "research/unpacked"
 VENDOR_DIR = os.path.join(ROOT, "vendor")
+SERVER_JS = "research/server.js"
+FENCE = chr(96) * 3
 
 custom_files = sorted(
     f for f in os.listdir(ROOT)
     if f.endswith(".js") and f != "deobfuscated.js"
 )
 vendor_files = set(os.listdir(VENDOR_DIR)) if os.path.isdir(VENDOR_DIR) else set()
+custom_set = set(custom_files)
 
 req_re = re.compile(r'require\(["\'](\./\d+\.js)["\']\)')
 route_re = re.compile(r'\.(?:get|post|put|delete|use|all)\(["\'](/[^"\']*)["\']')
 export_re = re.compile(r"module\.exports\s*=\s*([A-Za-z0-9_$.]+)|exports\.([A-Za-z0-9_$]+)\s*=")
+version_re = re.compile(r'name:\s*"stremio-server",\s*\n\s*version:\s*"([^"]+)"')
 
 adj_custom = defaultdict(list)
 adj_vendor = defaultdict(list)
 rev_custom = defaultdict(list)
 sizes = {}
 hints = {}
+server_version = None
 
 for f in custom_files:
-    with open(os.path.join(ROOT, f), "r", encoding="utf-8", errors="replace") as fh:
+    path = os.path.join(ROOT, f)
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
         txt = fh.read()
-    sizes[f] = len(txt)
+    sizes[f] = os.path.getsize(path)
+    if server_version is None:
+        m = version_re.search(txt)
+        if m:
+            server_version = m.group(1)
     seen_c = []
     seen_v = []
     for r in req_re.findall(txt):
@@ -202,7 +213,7 @@ for f in custom_files:
         if target in vendor_files:
             if target not in seen_v:
                 seen_v.append(target)
-        elif target in custom_files:
+        elif target in custom_set:
             if target not in seen_c:
                 seen_c.append(target)
                 rev_custom[target].append(f)
@@ -235,14 +246,28 @@ def get_exclusive_subtree(root):
                 q.append(nxt)
     return seen
 
+def module_key(f):
+    stem = f[:-3]
+    return (0, int(stem), "") if stem.isdigit() else (1, 0, f)
+
 out_md = os.path.join("docs", "dependency_graph.md")
 with open(out_md, "w", encoding="utf-8") as out:
-    out.write("# Stremio server.js unpacked dependency graph\n\n")
-    out.write(f"- Custom modules: {len(custom_files)} files, {sum(sizes.values()):,} bytes\n")
-    out.write(f"- Vendor modules in vendor/: {len(vendor_files)} files\n")
-    out.write(f"- Shared custom hubs: {len(shared_hubs)} files\n\n")
+    out.write("# Stremio `server.js` Unpacked Dependency Graph\n\n")
+    out.write(f"- **Custom modules**: {len(custom_files)} files ({sum(sizes.values()):,} bytes)\n")
+    out.write(f"- **Vendor modules** (moved to `vendor/`): {len(vendor_files)} files\n")
+    out.write(f"- **Shared custom hubs** (fan-in >= 4): {len(shared_hubs)} files\n")
+    source_parts = []
+    if server_version:
+        source_parts.append(f"`stremio-server` {server_version}")
+    if os.path.exists(SERVER_JS):
+        with open(SERVER_JS, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        source_parts.append(f"SHA-256 `{digest}` (`{SERVER_JS}`)")
+    if source_parts:
+        out.write("- **Source bundle**: " + ", ".join(source_parts) + "\n")
+    out.write("\n## 1. `index.js` Subsystem Import Trees\n\n")
+    out.write("Each direct custom import of `index.js` and its owned subtree (stopping at shared hubs with fan-in >= 4):\n\n")
 
-    out.write("## Subsystem import trees from index.js\n\n")
     roots = sorted(
         adj_custom["index.js"],
         key=lambda r: sum(sizes[x] for x in get_exclusive_subtree(r)),
@@ -251,33 +276,50 @@ with open(out_md, "w", encoding="utf-8") as out:
     for r in roots:
         sub = get_exclusive_subtree(r)
         sub_bytes = sum(sizes[x] for x in sub)
+        h = hints[r]
+        if h["exports"]:
+            label = "exports " + ", ".join(f"`{e}`" for e in h["exports"])
+        else:
+            label = f"`{h['first']}`"
+        word = "file" if len(sub) == 1 else "files"
+        out.write(f"### `{r}` — {len(sub)} {word} ({sub_bytes:,} B) | {label}\n")
         all_routes = []
         for x in sub:
             for rt in hints[x]["routes"]:
                 if rt not in all_routes:
                     all_routes.append(rt)
-        h = hints[r]
-        label = ", ".join(h["exports"]) if h["exports"] else h["first"]
-        out.write(f"### `{r}`: {len(sub)} files, {sub_bytes:,} bytes, `{label}`\n")
         if all_routes:
-            out.write("- Routes: " + ", ".join(f"`{rt}`" for rt in all_routes[:10]) + "\n")
+            out.write("- **Routes**: " + ", ".join(f"`{rt}`" for rt in all_routes[:10]) + "\n")
         if len(sub) > 1:
             top_sub = sorted(sub[1:], key=lambda x: sizes[x], reverse=True)[:8]
-            out.write("- Key submodules: " + ", ".join(f"`{x}` ({sizes[x]:,} bytes)" for x in top_sub) + "\n")
+            out.write("- **Key submodules**: " + ", ".join(f"`{x}` ({sizes[x]:,} B)" for x in top_sub) + "\n")
+        used_hubs = sorted({d for x in sub for d in adj_custom[x] if d in shared_hubs})
+        if used_hubs:
+            out.write("- **Uses shared hubs**: " + ", ".join(f"`{x}`" for x in used_hubs) + "\n")
         out.write("\n")
 
-    out.write("## Custom module adjacency list\n\n```text\n")
+    out.write("## 2. Shared Custom Hubs (fan-in >= 4)\n\n")
+    out.write("| Module | Fan-in | Size (B) | First Line |\n")
+    out.write("| --- | ---: | ---: | --- |\n")
+    for f in sorted(shared_hubs, key=lambda f: (-len(rev_custom[f]), module_key(f))):
+        out.write(f"| `{f}` | {len(rev_custom[f])} | {sizes[f]:,} | `{hints[f]['first']}` |\n")
+    out.write("\n")
+
+    omitted = sum(1 for f in custom_files if not adj_custom[f] and not adj_vendor[f])
+    out.write("## 3. Custom Module Adjacency List\n\n")
+    out.write("Format: `module (size) -> [custom_deps] (vendor: N)`\n\n")
+    out.write(f"Modules with no custom or vendor imports are omitted ({omitted} files).\n\n")
+    out.write(FENCE + "text\n")
     ordered = ["index.js"] + sorted(
         [f for f in custom_files if f != "index.js"],
         key=lambda x: sizes[x],
         reverse=True,
     )
     for f in ordered:
-        c_deps = ", ".join(adj_custom[f])
-        v_cnt = len(adj_vendor[f])
-        if c_deps or v_cnt:
-            out.write(f"{f} ({sizes[f]} B): custom=[{c_deps}], vendor_count={v_cnt}\n")
-    out.write("```\n")
+        if adj_custom[f] or adj_vendor[f]:
+            c_deps = ", ".join(adj_custom[f])
+            out.write(f"{f} ({sizes[f]} B) -> [{c_deps}] (vendor: {len(adj_vendor[f])})\n")
+    out.write(FENCE + "\n")
 
 print(f"Wrote {out_md}")
 ```
@@ -286,4 +328,5 @@ print(f"Wrote {out_md}")
 
 - Do not commit `research/unpacked/` if it is ignored or temporary. Keep `research/server.js` as the source bundle.
 - Check the `index.js` direct imports printed in `dependency_graph.md` after each run. If a Stremio file was moved to `vendor/`, add its unique identifier to `STREMIO_GUARD` and rerun on a fresh unpack.
+- If the header's source bundle line (version or SHA-256) disagrees with a fresh `research/server.js`, the graph is stale: re-unpack and re-run Step 3 before trusting it.
 - If a large third-party package remains in `unpacked/`, add a defining regex to `patterns` rather than matching caller imports.

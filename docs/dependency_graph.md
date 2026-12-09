@@ -1,16 +1,17 @@
 # Stremio `server.js` Unpacked Dependency Graph
 
-- **Custom modules**: 475 files (1,290,580 bytes)
+- **Custom modules**: 475 files (1,291,504 bytes)
 - **Vendor modules** (moved to `vendor/`): 850 files
 - **Shared custom hubs** (fan-in >= 4): 28 files
+- **Source bundle**: `stremio-server` 4.22.6, SHA-256 `a9f8ffd1c4fd4cbe1d912f7370db9e3dd1605e05ea31daff347f9ba59145f5c8` (`research/server.js`)
 
 ## 1. `index.js` Subsystem Import Trees
 
 Each direct custom import of `index.js` and its owned subtree (stopping at shared hubs with fan-in >= 4):
 
-### `875.js` — 115 files (331,182 B) | exports `HLSRouter`
+### `875.js` — 115 files (331,184 B) | exports `HLSRouter`
 - **Routes**: `/:id/:track.m3u8`, `/:id/:track/init.mp4`, `/:id/:track/segment:sequenceNumber.:ext`, `/:id/burn`, `/:id/destroy`, `/:id/source/attachment/:attachmentId`, `/:id/source/subtitle/:subtitleId.ass`, `/probe`, `/:infoHash/:idx`, `/:infoHash/:idx/*`
-- **Key submodules**: `177.js` (21,552 B), `929.js` (20,210 B), `910.js` (18,481 B), `423.js` (13,645 B), `888.js` (11,064 B), `876.js` (10,588 B), `913.js` (10,060 B), `230.js` (9,912 B)
+- **Key submodules**: `177.js` (21,552 B), `929.js` (20,210 B), `910.js` (18,481 B), `423.js` (13,647 B), `888.js` (11,064 B), `876.js` (10,588 B), `913.js` (10,060 B), `230.js` (9,912 B)
 - **Uses shared hubs**: `107.js`, `125.js`, `145.js`, `146.js`, `153.js`, `41.js`, `46.js`, `82.js`
 
 ### `955.js` — 49 files (132,679 B) | exports `Casting`
@@ -18,11 +19,11 @@ Each direct custom import of `index.js` and its owned subtree (stopping at share
 - **Key submodules**: `177.js` (21,552 B), `960.js` (9,930 B), `244.js` (7,652 B), `489.js` (7,335 B), `1019.js` (7,132 B), `312.js` (7,066 B), `496.js` (5,318 B), `182.js` (5,313 B)
 - **Uses shared hubs**: `125.js`, `46.js`, `82.js`
 
-### `1099.js` — 38 files (121,708 B) | `const nzbGrabber = require("./1100.js");`
+### `1099.js` — 38 files (121,926 B) | `const nzbGrabber = require("./1100.js");`
 - **Routes**: `/create`, `/create/:createKey`, `/stream`, `/stream/:key/:fileName`
 - **Key submodules**: `1100.js` (9,762 B), `1101.js` (7,352 B), `621.js` (6,655 B), `620.js` (6,464 B), `1113.js` (5,943 B), `292.js` (5,028 B), `1127.js` (4,351 B), `511.js` (4,012 B)
 
-### `1033.js` — 57 files (109,759 B) | `const addonSDK = require("./1034.js");`
+### `1033.js` — 57 files (109,761 B) | `const addonSDK = require("./1034.js");`
 - **Routes**: `/`, `/:resource/:type/:id/:extra?.json`, `/manifest.json`
 - **Key submodules**: `312.js` (7,066 B), `1058.js` (6,883 B), `1068.js` (6,818 B), `621.js` (6,655 B), `620.js` (6,464 B), `292.js` (5,028 B), `1090.js` (3,512 B), `1073.js` (3,500 B)
 - **Uses shared hubs**: `104.js`, `72.js`, `91.js`
@@ -31,16 +32,16 @@ Each direct custom import of `index.js` and its owned subtree (stopping at share
 - **Key submodules**: `834.js` (10,836 B), `830.js` (9,595 B), `831.js` (9,098 B), `200.js` (7,827 B), `839.js` (7,253 B), `853.js` (3,910 B), `311.js` (3,831 B), `855.js` (2,874 B)
 - **Uses shared hubs**: `7.js`
 
-### `421.js` — 25 files (84,239 B) | `const profiles = require("./198.js");`
+### `421.js` — 25 files (84,241 B) | `const profiles = require("./198.js");`
 - **Routes**: `/:infoHash/:idx`, `/:infoHash/:idx/*`, `/:infoHash/:idx/stats.json`, `/:infoHash/create`, `/:infoHash/remove`, `/:infoHash/stats.json`, `/create`, `/favicon.ico`
-- **Key submodules**: `177.js` (21,552 B), `423.js` (13,645 B), `312.js` (7,066 B), `198.js` (6,159 B), `818.js` (5,914 B), `182.js` (5,313 B), `817.js` (4,079 B), `311.js` (3,831 B)
+- **Key submodules**: `177.js` (21,552 B), `423.js` (13,647 B), `312.js` (7,066 B), `198.js` (6,159 B), `818.js` (5,914 B), `182.js` (5,313 B), `817.js` (4,079 B), `311.js` (3,831 B)
 - **Uses shared hubs**: `107.js`, `125.js`, `145.js`, `46.js`, `82.js`
 
 ### `744.js` — 50 files (83,768 B) | `var subRetriever = require("./745.js");`
 - **Key submodules**: `793.js` (12,553 B), `792.js` (9,838 B), `778.js` (7,930 B), `780.js` (4,330 B), `761.js` (2,951 B), `784.js` (2,896 B), `786.js` (2,838 B), `787.js` (2,728 B)
 - **Uses shared hubs**: `144.js`
 
-### `423.js` — 21 files (71,356 B) | `var doClean;`
+### `423.js` — 21 files (71,358 B) | `var doClean;`
 - **Routes**: `/:infoHash/:idx`, `/:infoHash/:idx/*`, `/:infoHash/:idx/stats.json`, `/:infoHash/create`, `/:infoHash/remove`, `/:infoHash/stats.json`, `/create`, `/favicon.ico`
 - **Key submodules**: `177.js` (21,552 B), `312.js` (7,066 B), `818.js` (5,914 B), `182.js` (5,313 B), `311.js` (3,831 B), `625.js` (2,602 B), `820.js` (2,016 B), `181.js` (1,897 B)
 - **Uses shared hubs**: `125.js`, `145.js`, `46.js`, `82.js`
@@ -52,10 +53,10 @@ Each direct custom import of `index.js` and its owned subtree (stopping at share
 ### `1244.js` — 32 files (62,906 B) | `const store = require("./171.js");`
 - **Routes**: `/create`, `/create/:createKey`, `/stream`
 - **Key submodules**: `1249.js` (8,302 B), `1245.js` (6,451 B), `566.js` (5,416 B), `555.js` (3,506 B), `1296.js` (3,437 B), `570.js` (2,984 B), `567.js` (2,755 B), `554.js` (2,634 B)
-- **Uses shared hubs**: `118.js`, `119.js`, `171.js`, `172.js`, `173.js`, `46.js`, `61.js`, `65.js`
+- **Uses shared hubs**: `118.js`, `119.js`, `171.js`, `172.js`, `173.js`, `46.js`, `61.js`, `65.js`, `7.js`, `72.js`, `82.js`, `95.js`
 
-### `678.js` — 23 files (51,327 B) | `var events = require("./4.js");`
-- **Key submodules**: `313.js` (6,618 B), `684.js` (6,200 B), `687.js` (6,028 B), `729.js` (3,747 B), `682.js` (3,639 B), `680.js` (3,204 B), `683.js` (2,412 B), `726.js` (2,153 B)
+### `678.js` — 23 files (52,031 B) | `var events = require("./4.js");`
+- **Key submodules**: `313.js` (6,618 B), `684.js` (6,200 B), `687.js` (6,028 B), `682.js` (4,343 B), `729.js` (3,747 B), `680.js` (3,204 B), `683.js` (2,412 B), `726.js` (2,153 B)
 - **Uses shared hubs**: `104.js`, `41.js`, `72.js`, `83.js`
 
 ### `177.js` — 16 files (48,903 B) | exports `EngineFS`
@@ -63,7 +64,7 @@ Each direct custom import of `index.js` and its owned subtree (stopping at share
 - **Key submodules**: `312.js` (7,066 B), `182.js` (5,313 B), `311.js` (3,831 B), `625.js` (2,602 B), `181.js` (1,897 B), `636.js` (1,698 B), `675.js` (1,154 B), `128.js` (987 B)
 - **Uses shared hubs**: `125.js`, `46.js`, `82.js`
 
-### `1321.js` — 17 files (43,472 B) | `const {`
+### `1321.js` — 17 files (43,474 B) | `const {`
 - **Routes**: `/:fileName`, `/create`, `/create/:createKey`, `/stream`, `/stream/:key/:fileName`
 - **Key submodules**: `621.js` (6,655 B), `620.js` (6,464 B), `1324.js` (5,550 B), `292.js` (5,028 B), `1057.js` (2,988 B), `1035.js` (1,671 B), `50.js` (1,662 B), `97.js` (904 B)
 - **Uses shared hubs**: `46.js`
@@ -96,7 +97,7 @@ Each direct custom import of `index.js` and its owned subtree (stopping at share
 - **Key submodules**: `1306.js` (3,437 B), `574.js` (2,463 B), `1300.js` (2,424 B), `1303.js` (1,513 B), `1304.js` (520 B), `285.js` (508 B), `1305.js` (149 B)
 - **Uses shared hubs**: `174.js`, `46.js`, `61.js`, `72.js`, `82.js`
 
-### `947.js` — 1 files (11,548 B) | `module.exports = {`
+### `947.js` — 1 file (11,548 B) | `module.exports = {`
 
 ### `1131.js` — 8 files (11,340 B) | `const store = require("./167.js");`
 - **Routes**: `/create`, `/create/:createKey`, `/stream`
@@ -107,25 +108,25 @@ Each direct custom import of `index.js` and its owned subtree (stopping at share
 - **Key submodules**: `422.js` (5,052 B), `199.js` (230 B)
 - **Uses shared hubs**: `145.js`
 
-### `815.js` — 1 files (8,748 B) | `var path = require("./5.js");`
+### `815.js` — 1 file (8,748 B) | `var path = require("./5.js");`
 - **Routes**: `/:opts/:pathname(*)?`
 
 ### `145.js` — 2 files (5,704 B) | exports `appPath`
 - **Key submodules**: `422.js` (5,052 B)
 
-### `814.js` — 1 files (4,030 B) | `var https = require("./20.js");`
+### `814.js` — 1 file (4,030 B) | `var https = require("./20.js");`
 
-### `191.js` — 1 files (1,718 B) | exports `mkdirP.mkdirp`
+### `191.js` — 1 file (1,718 B) | exports `mkdirP.mkdirp`
 
-### `146.js` — 1 files (1,104 B) | `const EventEmitter = require("./4.js");`
+### `146.js` — 1 file (1,104 B) | `const EventEmitter = require("./4.js");`
 
-### `816.js` — 1 files (847 B) | `module.exports = ["udp://tracker.opentrackr.org:1337/announc`
+### `816.js` — 1 file (847 B) | `module.exports = ["udp://tracker.opentrackr.org:1337/announc`
 
-### `1130.js` — 1 files (818 B) | `var __dirname = "/";`
+### `1130.js` — 1 file (818 B) | `var __dirname = "/";`
 
-### `424.js` — 1 files (657 B) | exports `ffmpegPath`, `ffprobePath`
+### `424.js` — 1 file (657 B) | exports `ffmpegPath`, `ffprobePath`
 
-### `199.js` — 1 files (230 B) | exports `process.platform`
+### `199.js` — 1 file (230 B) | exports `process.platform`
 - **Uses shared hubs**: `145.js`
 
 ## 2. Shared Custom Hubs (fan-in >= 4)
@@ -133,37 +134,39 @@ Each direct custom import of `index.js` and its owned subtree (stopping at share
 | Module | Fan-in | Size (B) | First Line |
 | --- | ---: | ---: | --- |
 | `7.js` | 21 | 189 | `try {` |
-| `65.js` | 8 | 6,732 | `var fs$close;` |
 | `61.js` | 8 | 3,116 | `var extend = require("./162.js");` |
-| `72.js` | 7 | 1,379 | `module.exports = function (processor, concurrency) {` |
+| `65.js` | 8 | 6,732 | `var fs$close;` |
 | `46.js` | 7 | 1,566 | `require("./5.js");` |
-| `95.js` | 6 | 5,138 | `module.exports = Reader;` |
+| `72.js` | 7 | 1,379 | `module.exports = function (processor, concurrency) {` |
+| `82.js` | 6 | 450 | `const vm = require("./677.js");` |
 | `83.js` | 6 | 2,616 | `var paths;` |
 | `91.js` | 6 | 437 | `module.exports = {` |
-| `82.js` | 6 | 450 | `const vm = require("./677.js");` |
-| `118.js` | 5 | 665 | `var Stream = require("./3.js");` |
+| `95.js` | 6 | 5,138 | `module.exports = Reader;` |
 | `104.js` | 5 | 2,961 | `var stream = require("./3.js");` |
-| `119.js` | 5 | 8,624 | `module.exports = Writer;` |
-| `109.js` | 5 | 3,303 | `const miniget = require("./161.js");` |
 | `107.js` | 5 | 3,989 | `var util = require("./0.js");` |
-| `174.js` | 4 | 323 | `const cache = {};` |
-| `171.js` | 4 | 323 | `const cache = {};` |
-| `153.js` | 4 | 352 | `Object.defineProperty(exports, "__esModule", {` |
-| `172.js` | 4 | 203 | `var Buffer = require("./11.js").Buffer;` |
+| `109.js` | 5 | 3,303 | `const miniget = require("./161.js");` |
+| `118.js` | 5 | 665 | `var Stream = require("./3.js");` |
+| `119.js` | 5 | 8,624 | `module.exports = Writer;` |
+| `41.js` | 4 | 1,728 | `var tty = require("./120.js");` |
+| `125.js` | 4 | 1,955 | `var once = require("./36.js");` |
 | `144.js` | 4 | 1,966 | `function iteratedChar(input) {` |
-| `176.js` | 4 | 323 | `const cache = {};` |
+| `145.js` | 4 | 652 | `var pkg = require("./422.js");` |
+| `146.js` | 4 | 1,104 | `const EventEmitter = require("./4.js");` |
+| `153.js` | 4 | 352 | `Object.defineProperty(exports, "__esModule", {` |
 | `161.js` | 4 | 8,954 | `var __importDefault = this && this.__importDefault || functi` |
 | `167.js` | 4 | 323 | `const cache = {};` |
-| `175.js` | 4 | 323 | `const cache = {};` |
+| `171.js` | 4 | 323 | `const cache = {};` |
+| `172.js` | 4 | 203 | `var Buffer = require("./11.js").Buffer;` |
 | `173.js` | 4 | 529 | `module.exports = function (st) {` |
-| `146.js` | 4 | 1,104 | `const EventEmitter = require("./4.js");` |
-| `125.js` | 4 | 1,955 | `var once = require("./36.js");` |
-| `145.js` | 4 | 652 | `var pkg = require("./422.js");` |
-| `41.js` | 4 | 1,728 | `var tty = require("./120.js");` |
+| `174.js` | 4 | 323 | `const cache = {};` |
+| `175.js` | 4 | 323 | `const cache = {};` |
+| `176.js` | 4 | 323 | `const cache = {};` |
 
 ## 3. Custom Module Adjacency List
 
 Format: `module (size) -> [custom_deps] (vendor: N)`
+
+Modules with no custom or vendor imports are omitted (115 files).
 
 ```text
 index.js (25640 B) -> [177.js, 191.js, 678.js, 744.js, 804.js, 814.js, 815.js, 816.js, 421.js, 146.js, 423.js, 199.js, 424.js, 826.js, 145.js, 107.js, 864.js, 875.js, 947.js, 948.js, 955.js, 1033.js, 1099.js, 1130.js, 1131.js, 1244.js, 1297.js, 1299.js, 1307.js, 1314.js, 1321.js] (vendor: 11)
@@ -173,7 +176,7 @@ index.js (25640 B) -> [177.js, 191.js, 678.js, 744.js, 804.js, 814.js, 815.js, 8
 177.js (21552 B) -> [181.js, 182.js, 46.js, 125.js, 625.js, 311.js, 674.js, 675.js, 676.js, 82.js] (vendor: 10)
 929.js (20210 B) -> [460.js, 456.js, 239.js, 930.js, 932.js, 936.js, 480.js, 945.js] (vendor: 2)
 910.js (18481 B) -> [232.js, 231.js, 911.js, 235.js, 233.js, 234.js] (vendor: 0)
-423.js (13645 B) -> [177.js, 818.js, 199.js] (vendor: 5)
+423.js (13647 B) -> [177.js, 818.js, 199.js] (vendor: 5)
 949.js (13505 B) -> [161.js, 109.js, 484.js, 485.js, 951.js, 487.js, 488.js] (vendor: 3)
 1297.js (13038 B) -> [68.js, 145.js] (vendor: 5)
 793.js (12553 B) -> [794.js, 197.js] (vendor: 0)

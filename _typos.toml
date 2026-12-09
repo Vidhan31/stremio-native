@@ -18,3 +18,5 @@ strem = "strem"
 NIN = "NIN"
 # ISO 639-2 code for French.
 fre = "fre"
+# Rust flate2 crate; without this the hook rewrites it to flat2.
+flate = "flate"
