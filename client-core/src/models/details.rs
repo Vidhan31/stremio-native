@@ -20,7 +20,7 @@ use stremio_core::{
     types::{
         addon::ResourcePath,
         library::LibraryItem,
-        resource::{MetaItem, Video},
+        resource::{MetaItem, MetaItemPreview, Video},
     },
 };
 
@@ -614,12 +614,25 @@ impl DetailsController {
 
     /// Toggles watched state for every episode in `season`.
     pub fn toggle_season_watched(&self, season: i32) {
+        // Saved-record facts needed to repair the mutation below when the
+        // resolved preview ID differs from the selected ID.
+        struct SeasonToggleRepair {
+            library_id: String,
+            preview: MetaItemPreview,
+            was_member: bool,
+            no_notif: bool,
+        }
+        struct SeasonToggle {
+            all_watched: bool,
+            repair: Option<SeasonToggleRepair>,
+        }
+
         let rt = Arc::clone(&self.runtime);
         tokio::spawn(async move {
             let Ok(model) = rt.model() else {
                 return;
             };
-            let all_watched = model.meta_details.selected.as_ref().and_then(|selected| {
+            let toggle = model.meta_details.selected.as_ref().and_then(|selected| {
                 let meta = find_ready_meta_item_for_selected(
                     &model.meta_details.meta_items,
                     &selected.meta_path.id,
@@ -649,27 +662,66 @@ impl DetailsController {
                         let owned_videos: Vec<Video> =
                             season_videos.iter().map(|video| (*video).clone()).collect();
                         let bitfield = saved.state.watched_bitfield(&owned_videos);
-                        return season_videos
-                            .iter()
-                            .all(|video| bitfield.get_video(&video.id));
+                        return SeasonToggle {
+                            all_watched: season_videos
+                                .iter()
+                                .all(|video| bitfield.get_video(&video.id)),
+                            repair: Some(SeasonToggleRepair {
+                                library_id,
+                                preview: meta.preview.clone(),
+                                was_member: !saved.removed,
+                                no_notif: saved.state.no_notif,
+                            }),
+                        };
                     }
-                    model.meta_details.watched.as_ref().is_some_and(|watched| {
-                        season_videos
-                            .iter()
-                            .all(|video| watched.get_video(&video.id))
-                    })
+                    SeasonToggle {
+                        all_watched: model.meta_details.watched.as_ref().is_some_and(|watched| {
+                            season_videos
+                                .iter()
+                                .all(|video| watched.get_video(&video.id))
+                        }),
+                        repair: None,
+                    }
                 })
             });
             drop(model);
 
-            if let (Some(all_watched), Ok(season)) = (all_watched, u32::try_from(season)) {
+            if let (Some(toggle), Ok(season)) = (toggle, u32::try_from(season)) {
                 rt.dispatch(RuntimeAction {
                     field: None,
                     action: Action::MetaDetails(ActionMetaDetails::MarkSeasonAsWatched(
                         season,
-                        !all_watched,
+                        !toggle.all_watched,
                     )),
                 });
+                // When the preview ID differed from the selected ID, the
+                // season mark above was applied to core's temporary item
+                // for the selected ID and saved under the preview ID,
+                // losing the saved record's membership and notification
+                // preference. Restore both on the saved record: adding
+                // it back builds from the just-marked item (preserving
+                // the watched state) with membership restored, and the
+                // notification toggle re-applies the saved preference
+                // (the temporary item defaults to notifications on).
+                // A saved record that was not a member stays removed:
+                // the temporary item already carries `removed: true`.
+                if let Some(repair) = toggle.repair {
+                    if repair.was_member {
+                        rt.dispatch(RuntimeAction {
+                            field: None,
+                            action: Action::Ctx(ActionCtx::AddToLibrary(repair.preview)),
+                        });
+                    }
+                    if repair.no_notif {
+                        rt.dispatch(RuntimeAction {
+                            field: None,
+                            action: Action::Ctx(ActionCtx::ToggleLibraryItemNotifications(
+                                repair.library_id,
+                                true,
+                            )),
+                        });
+                    }
+                }
             }
         });
     }
@@ -1992,5 +2044,242 @@ mod tests {
         // record under the selected ID and reads as unwatched.
         model.meta_details.meta_items.clear();
         assert!(!resolved_is_watched(&model));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers the differing-ID repair and the matching-ID path"
+    )]
+    #[tokio::test]
+    async fn season_toggle_preserves_saved_membership_and_notifications() {
+        use std::{sync::mpsc, time::Duration};
+
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            runtime::Runtime,
+            types::{
+                addon::ResourceRequest,
+                content_settings::ContentSettingsBucket,
+                events::DismissedEventsBucket,
+                library::{LibraryBucket, LibraryItemState},
+                notifications::NotificationsBucket,
+                profile::Profile,
+                resource::{SeriesInfo, Video},
+                search_history::SearchHistoryBucket,
+                server_urls::ServerUrlsBucket,
+                stream_presets::StreamPresetsBucket,
+                streams::StreamsBucket,
+            },
+        };
+        use url::Url;
+
+        use crate::ui::UiSink;
+
+        struct ChannelSink(Mutex<mpsc::Sender<UiEvent>>);
+        impl UiSink for ChannelSink {
+            fn send(&self, event: UiEvent) {
+                let _ = self.0.lock().expect("lock").send(event);
+            }
+            fn quit(&self) {}
+        }
+
+        fn episode(id: &str, season: u32, episode: u32) -> Video {
+            Video {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                released: None,
+                overview: None,
+                thumbnail: None,
+                streams: vec![],
+                series_info: Some(SeriesInfo { season, episode }),
+                epg_info: None,
+                trailer_streams: vec![],
+            }
+        }
+
+        #[expect(
+            clippy::fn_params_excessive_bools,
+            reason = "the three flags are the exact LibraryItem fields this fixture varies"
+        )]
+        fn library_item(id: &str, removed: bool, temp: bool, no_notif: bool) -> LibraryItem {
+            LibraryItem {
+                id: id.to_owned(),
+                name: "VisionQuest".to_owned(),
+                r#type: "series".to_owned(),
+                poster: None,
+                poster_shape: stremio_core::types::resource::PosterShape::default(),
+                removed,
+                temp,
+                ctime: None,
+                mtime: chrono::Utc::now(),
+                state: LibraryItemState {
+                    no_notif,
+                    ..Default::default()
+                },
+                behavior_hints: stremio_core::types::resource::MetaItemBehaviorHints::default(),
+            }
+        }
+
+        // `selected_id` is the request ID (the saved record always lives
+        // under the preview ID `tt123456`), and `core_item` is the item
+        // core derived `meta_details.library_item`/`watched` from (the
+        // temporary item when the IDs differ, the saved record itself
+        // when they match).
+        fn season_runtime(
+            selected_id: &str,
+            core_item: LibraryItem,
+        ) -> Arc<Runtime<DesktopEnv, AppModel>> {
+            let videos = vec![episode("ep1", 1, 1), episode("ep2", 1, 2)];
+            let saved = library_item("tt123456", false, false, true);
+            let profile = Profile::default();
+            let uid = profile.uid();
+            let (streaming_server, _) =
+                stremio_core::models::streaming_server::StreamingServer::new::<DesktopEnv>(
+                    &profile,
+                );
+            let watched = core_item.state.watched_bitfield(&videos);
+            let model = AppModel {
+                ctx: stremio_core::models::ctx::Ctx::new(
+                    profile,
+                    LibraryBucket::new(uid.clone(), vec![saved]),
+                    StreamsBucket::new(uid.clone()),
+                    ContentSettingsBucket::new(uid.clone()),
+                    StreamPresetsBucket::new(uid.clone()),
+                    ServerUrlsBucket::new::<DesktopEnv>(uid.clone()),
+                    NotificationsBucket::new::<DesktopEnv>(uid.clone(), vec![]),
+                    SearchHistoryBucket::new(uid.clone()),
+                    DismissedEventsBucket::new(uid),
+                ),
+                auth_link: stremio_core::models::link::Link::default(),
+                data_export: stremio_core::models::data_export::DataExport::default(),
+                continue_watching_preview:
+                    stremio_core::models::continue_watching_preview::ContinueWatchingPreview::default(),
+                board: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+                discover:
+                    stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+                library: stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+                continue_watching:
+                    stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+                search: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+                local_search: stremio_core::models::local_search::LocalSearch::default(),
+                calendar: stremio_core::models::calendar::Calendar::default(),
+                meta_details: MetaDetails {
+                    selected: Some(DetailsSelected {
+                        meta_path: ResourcePath {
+                            resource: "meta".to_owned(),
+                            r#type: "series".to_owned(),
+                            id: selected_id.to_owned(),
+                            extra: vec![],
+                        },
+                        stream_path: None,
+                        guess_stream: true,
+                    }),
+                    library_item: Some(core_item),
+                    watched: Some(watched),
+                    meta_items: vec![ResourceLoadable {
+                        request: ResourceRequest {
+                            base: Url::parse("https://addon.example/manifest.json")
+                                .expect("valid url"),
+                            path: ResourcePath {
+                                resource: "meta".to_owned(),
+                                r#type: "series".to_owned(),
+                                id: selected_id.to_owned(),
+                                extra: vec![],
+                            },
+                        },
+                        content: Some(Loadable::Ready(MetaItem {
+                            preview: stremio_core::types::resource::MetaItemPreview {
+                                id: "tt123456".to_owned(),
+                                r#type: "series".to_owned(),
+                                name: "VisionQuest".to_owned(),
+                                poster: None,
+                                background: None,
+                                logo: None,
+                                description: None,
+                                release_info: None,
+                                runtime: None,
+                                released: None,
+                                poster_shape: stremio_core::types::resource::PosterShape::default(),
+                                links: vec![],
+                                trailer_streams: vec![],
+                                behavior_hints:
+                                    stremio_core::types::resource::MetaItemBehaviorHints::default(),
+                            },
+                            videos,
+                        })),
+                    }],
+                    ..Default::default()
+                },
+                player: stremio_core::models::player::Player::default(),
+                remote_addons:
+                    stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+                installed_addons:
+                    stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
+                addon_details: stremio_core::models::addon_details::AddonDetails::default(),
+                streaming_server,
+            };
+            let (runtime, rx) = Runtime::<DesktopEnv, _>::new(model, vec![], 16);
+            // Keep the receiver open: the toggle's storage effects emit
+            // library events and the runtime panics on a closed channel.
+            std::mem::forget(rx);
+            Arc::new(runtime)
+        }
+
+        async fn toggle_season(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
+            let (tx, _rx) = mpsc::channel();
+            let controller = DetailsController::new(
+                Arc::clone(runtime),
+                NavigationController::new(0),
+                UiHandle::new(ChannelSink(Mutex::new(tx))),
+            );
+            controller.toggle_season_watched(1);
+            // The toggle dispatches from a spawned task; poll until the
+            // season mark (and any repair) has landed in the model.
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let marked = runtime.model().is_ok_and(|model| {
+                    model.ctx.library.items.get("tt123456").is_some_and(|item| {
+                        let videos = vec![episode("ep1", 1, 1), episode("ep2", 1, 2)];
+                        let bitfield = item.state.watched_bitfield(&videos);
+                        bitfield.get_video("ep1")
+                            && bitfield.get_video("ep2")
+                            && !item.removed
+                            && item.state.no_notif
+                    })
+                });
+                if marked {
+                    return;
+                }
+            }
+        }
+
+        fn assert_season_marked_saved_record(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
+            let model = runtime.model().expect("model read");
+            let item = model
+                .ctx
+                .library
+                .items
+                .get("tt123456")
+                .expect("saved record still present");
+            let videos = vec![episode("ep1", 1, 1), episode("ep2", 1, 2)];
+            let bitfield = item.state.watched_bitfield(&videos);
+            assert!(bitfield.get_video("ep1"), "season episode 1 marked");
+            assert!(bitfield.get_video("ep2"), "season episode 2 marked");
+            assert!(!item.removed, "saved record stays in the library");
+            assert!(item.state.no_notif, "notification preference preserved");
+        }
+
+        // Differing IDs: core's temporary item (removed, notifications
+        // on) seeds the season mark. Without the repair the saved
+        // record would be overwritten by it.
+        let differing = season_runtime("tmdb:999", library_item("tt123456", true, true, false));
+        toggle_season(&differing).await;
+        assert_season_marked_saved_record(&differing);
+
+        // Matching IDs: the mark applies to the saved record itself, as
+        // before.
+        let matching = season_runtime("tt123456", library_item("tt123456", false, false, true));
+        toggle_season(&matching).await;
+        assert_season_marked_saved_record(&matching);
     }
 }

@@ -1178,6 +1178,57 @@ pub(crate) fn restore_previous_profile_scope(
     true
 }
 
+/// Reinstalls the profile active before a failed switch whose target
+/// token expired (API error 1): pinned core logs out the *installed*
+/// profile for that error even though only the switch target's token
+/// failed, so the rollback target is reinstalled from its own stored
+/// token (claimed/queued like a switch pull, so it serializes with any
+/// newer switch) instead of stranding the user on a logged-out core
+/// session while their profile is active. Runs only once core's own
+/// logout from the expired pull has landed (see the deferred restore
+/// in the `UserPulledFromAPI` error handler), so the logout's storage
+/// writes cannot land in the restored scope.
+fn spawn_reinstall_previous_profile(
+    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: Arc<AppUiState>,
+    previous_id: String,
+    generation: u64,
+) {
+    tokio::spawn(async move {
+        // A newer selection armed meanwhile owns the account slot now;
+        // reinstalling the rollback target would only fight it (and
+        // queueing behind its pull would be discarded by the generation
+        // check at handoff anyway).
+        if ui_state.profile_generation() != generation {
+            return;
+        }
+        let Ok(Some(previous_scope)) = core_env::load_profile_scope(&previous_id).await else {
+            return;
+        };
+        let Some(token) = previous_scope.auth_key().cloned() else {
+            return;
+        };
+        // Bind claim and dispatch to the current transition: ownership
+        // is revalidated at claim (after the await above, and including
+        // when the slot is free), so a newer selection that took
+        // ownership meanwhile rejects this stale ticket instead of
+        // receiving the previous profile's explicit token.
+        let dispatch_runtime = Arc::clone(&runtime);
+        let dispatch_token = token.clone();
+        ui_state.claim_switch_user_pull_and_dispatch(token, generation, &previous_id, move || {
+            dispatch_runtime.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::PullUserFromAPI {
+                    token: Some(dispatch_token),
+                }),
+            });
+        });
+        // Not claimed: either queued behind the in-flight pull (handed
+        // off, generation checked, on its completion) or rejected as
+        // stale.
+    });
+}
+
 /// Dispatches a tokenless selection's owed guest logout when it
 /// became ready with this user-pull completion (no switch pull in
 /// flight, no cancelled login running), as one operation ordered
@@ -1334,6 +1385,29 @@ fn handle_core_event(
                     action: Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) }),
                 });
             }
+            // Core's logout for an expired switch target has landed:
+            // its storage writes were queued under the target scope, so
+            // only now restore the previous profile's scope (before the
+            // pending-sync replay below, which the restore barrier
+            // keeps retained until the restoration finishes) and
+            // reinstall its account. A deferred restore from a
+            // superseded generation is discarded by the restore's own
+            // generation check.
+            if let Some((previous_id, generation)) = ui_state.take_pending_deferred_restore() {
+                let _ = restore_previous_profile_scope(
+                    runtime,
+                    ui,
+                    ui_state,
+                    previous_id.clone(),
+                    generation,
+                );
+                spawn_reinstall_previous_profile(
+                    Arc::clone(runtime),
+                    Arc::clone(ui_state),
+                    previous_id,
+                    generation,
+                );
+            }
             // The guest logout confirmation released the tokenless
             // selection's barrier (`note_guest_profile_installed`
             // above): replay a manual refresh retained while it (or
@@ -1417,76 +1491,39 @@ fn handle_core_event(
                 let restore_target = ui_state.pending_switch_failure_restore_target();
                 let mut restore_kicked = false;
                 if let Some((previous_id, generation)) = restore_target {
-                    restore_kicked = restore_previous_profile_scope(
-                        runtime,
-                        ui,
-                        ui_state,
-                        previous_id,
-                        generation,
-                    );
+                    if matches!(error, CtxError::API(api) if api.code == 1) {
+                        // Pinned core treats API error 1 on the switch
+                        // pull as session expiry and runs its own logout
+                        // of the installed profile. Restoring the
+                        // previous scope now would let that logout's
+                        // guest-profile storage write (and vault
+                        // credential deletion) land in the restored
+                        // profile, so defer the rollback — and the
+                        // reinstall of the previous account, which the
+                        // `UserLoggedOut` handler spawns from the same
+                        // deferred entry — until core's logout lands.
+                        // The restore marker keeps the switch barrier
+                        // (and retained refreshes) active meanwhile;
+                        // `restore_kicked` suppresses the immediate
+                        // pending-sync replay below just like a kicked
+                        // restoration. A refresh pull expiring against
+                        // the installed profile's own account never
+                        // reaches this branch (no switch restore
+                        // target) and keeps its normal logout.
+                        ui_state.store_pending_deferred_restore(previous_id, generation);
+                        ui_state.begin_profile_restore(generation);
+                        restore_kicked = true;
+                    } else {
+                        restore_kicked = restore_previous_profile_scope(
+                            runtime,
+                            ui,
+                            ui_state,
+                            previous_id,
+                            generation,
+                        );
+                    }
                 }
                 let outcome = ui_state.consume_user_pull_failure();
-                // Pinned core treats API error 1 on an explicit-token
-                // pull as session expiry and schedules a logout of the
-                // *installed* profile, even though only the switch
-                // target's token failed. Reinstall the rollback target
-                // from its own stored token (claimed/queued like a
-                // switch pull, so it serializes with any newer switch)
-                // so the failed switch does not strand the user on a
-                // logged-out core session while their profile is active.
-                if outcome.resolved_switch_uid.is_some()
-                    && outcome.queued_switch_token.is_none()
-                    && matches!(error, CtxError::API(api) if api.code == 1)
-                    && let Some(previous_id) = outcome.previous_profile_id.clone()
-                    && let Some(generation) = outcome.resolved_switch_generation
-                {
-                    let runtime = Arc::clone(runtime);
-                    let ui_state = Arc::clone(ui_state);
-                    tokio::spawn(async move {
-                        // A newer selection armed meanwhile owns the
-                        // account slot now; reinstalling the rollback
-                        // target would only fight it (and queueing
-                        // behind its pull would be discarded by the
-                        // generation check at handoff anyway).
-                        if ui_state.profile_generation() != generation {
-                            return;
-                        }
-                        let Ok(Some(previous_scope)) =
-                            core_env::load_profile_scope(&previous_id).await
-                        else {
-                            return;
-                        };
-                        let Some(token) = previous_scope.auth_key().cloned() else {
-                            return;
-                        };
-                        // Bind claim and dispatch to the current
-                        // transition: ownership is revalidated at
-                        // claim (after the await above, and including
-                        // when the slot is free), so a newer selection
-                        // that took ownership meanwhile rejects this
-                        // stale ticket instead of receiving the
-                        // previous profile's explicit token.
-                        let dispatch_runtime = Arc::clone(&runtime);
-                        let dispatch_token = token.clone();
-                        ui_state.claim_switch_user_pull_and_dispatch(
-                            token,
-                            generation,
-                            &previous_id,
-                            move || {
-                                dispatch_runtime.dispatch(RuntimeAction {
-                                    field: None,
-                                    action: Action::Ctx(ActionCtx::PullUserFromAPI {
-                                        token: Some(dispatch_token),
-                                    }),
-                                });
-                            },
-                        );
-                        // Not claimed: either queued behind the
-                        // in-flight pull (handed off, generation
-                        // checked, on its completion) or rejected as
-                        // stale.
-                    });
-                }
                 // The pulled account was not installed, so no deferred sync may follow.
                 // Settle the add-on loading state here: no add-on pull will be
                 // dispatched for an account that was never installed.
@@ -2308,6 +2345,97 @@ mod tests {
         // The replacement pull's success completes through the board
         // sync, which settles the profile sync.
         assert!(!ui_state.profile_addons_sync_pending());
+    }
+
+    // The profile-scope tests below share the process-wide active
+    // scope, so they must not run concurrently with each other.
+    static PROFILE_SCOPE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn failed_switch_setup(ui_state: &AppUiState) -> u64 {
+        let generation = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(generation, None, Some("profile-a".to_owned()));
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("switch-token".to_owned()),
+            generation,
+            "profile-b"
+        ));
+        generation
+    }
+
+    #[tokio::test]
+    async fn expired_switch_target_defers_restore_until_logout_lands() {
+        let _scope_guard = PROFILE_SCOPE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let original_scope = core_env::active_profile_scope();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        let runtime = test_runtime();
+        failed_switch_setup(&ui_state);
+        // The switch already pointed storage at the target profile.
+        core_env::set_active_profile_scope("profile-b");
+
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::API(APIError {
+                    code: 1,
+                    message: "session expired".to_owned(),
+                }),
+                source: Box::new(Event::UserPulledFromAPI { uid: None }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        // Core's own logout for the expired pull has not landed in the
+        // event loop yet: restoring profile-a's scope now would let
+        // its guest-profile write land in profile-a. The rollback (and
+        // the barrier keeping refreshes retained) stays deferred.
+        assert_eq!(core_env::active_profile_scope(), "profile-b");
+        assert!(ui_state.switch_barrier_active());
+
+        handle_core_event(
+            &Event::UserLoggedOut { uid: None },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        assert_eq!(core_env::active_profile_scope(), "profile-a");
+        assert_eq!(ui_state.take_pending_deferred_restore(), None);
+        core_env::set_active_profile_scope(original_scope);
+    }
+
+    #[tokio::test]
+    async fn network_failed_switch_restores_scope_without_deferral() {
+        let _scope_guard = PROFILE_SCOPE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let original_scope = core_env::active_profile_scope();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        let runtime = test_runtime();
+        failed_switch_setup(&ui_state);
+        core_env::set_active_profile_scope("profile-b");
+
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::Env(EnvError::Fetch("offline".to_owned())),
+                source: Box::new(Event::UserPulledFromAPI { uid: None }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        // No expiry logout is coming, so the rollback runs immediately
+        // and nothing is deferred.
+        assert_eq!(core_env::active_profile_scope(), "profile-a");
+        assert_eq!(ui_state.take_pending_deferred_restore(), None);
+        core_env::set_active_profile_scope(original_scope);
     }
 
     #[test]
