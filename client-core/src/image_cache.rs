@@ -257,56 +257,66 @@ pub async fn request_image_bytes_async(url: String) -> Result<Arc<[u8]>, String>
         return Ok(bytes);
     }
 
-    let (tx, rx) = oneshot::channel();
-    let previous_attempts = match register_bytes_waiter(&url, tx)? {
-        BytesRequestRole::Leader(previous_attempts) => previous_attempts,
-        BytesRequestRole::Hit(bytes) => return Ok(bytes),
-        BytesRequestRole::Follower => {
-            return match rx.await {
-                Ok(result) => result,
-                Err(_) => compressed_image_cache()
-                    .get(&url)
-                    .ok_or_else(|| "image request cancelled".to_owned()),
-            };
+    // Followers whose leader was cancelled (e.g. its Qt request was
+    // aborted) re-register and elect a new leader instead of failing:
+    // cancellation of one subscriber must not fail the others or trip
+    // the URL's failure backoff.
+    loop {
+        if let Some(bytes) = compressed_image_cache().get(&url) {
+            return Ok(bytes);
         }
-    };
+        let (tx, rx) = oneshot::channel();
+        let previous_attempts = match register_bytes_waiter(&url, tx)? {
+            BytesRequestRole::Leader(previous_attempts) => previous_attempts,
+            BytesRequestRole::Hit(bytes) => return Ok(bytes),
+            BytesRequestRole::Follower => match rx.await {
+                Ok(Ok(bytes)) => return Ok(bytes),
+                Ok(Err(error)) if error == LEADER_CANCELLED_ERROR => continue,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return compressed_image_cache()
+                        .get(&url)
+                        .ok_or_else(|| "image request cancelled".to_owned());
+                }
+            },
+        };
 
-    // Leader path: one fetch serves every coalesced waiter. The guard
-    // resolves waiters and records the failed download state if this
-    // future is dropped (e.g. the Qt bridge aborts a cancelled request).
-    let mut guard = BytesFetchAbandonGuard {
-        url: url.clone(),
-        previous_attempts,
-        settled: false,
-    };
-    let result = fetch_image_bytes(&url).await;
-    guard.settled = true;
-    match &result {
-        Ok(bytes) => {
-            compressed_image_cache().insert(url.clone(), Arc::clone(bytes));
-            download_state().invalidate(&url);
-        }
-        Err(error) => {
-            crate::performance::counters().record_image_failure();
-            let attempts = previous_attempts.saturating_add(1);
-            let backoff_seconds = 2_u64.saturating_pow(attempts.min(6)).max(2);
-            download_state().insert(
-                url.clone(),
-                DownloadState::Failed {
+        // Leader path: one fetch serves every coalesced waiter. The guard
+        // settles the waiters if this future is dropped (e.g. the Qt
+        // bridge aborts a cancelled request).
+        let mut guard = BytesFetchAbandonGuard {
+            url: url.clone(),
+            settled: false,
+        };
+        let result = fetch_image_bytes(&url).await;
+        guard.settled = true;
+        match &result {
+            Ok(bytes) => {
+                compressed_image_cache().insert(url.clone(), Arc::clone(bytes));
+                download_state().invalidate(&url);
+            }
+            Err(error) => {
+                crate::performance::counters().record_image_failure();
+                let attempts = previous_attempts.saturating_add(1);
+                let backoff_seconds = 2_u64.saturating_pow(attempts.min(6)).max(2);
+                download_state().insert(
+                    url.clone(),
+                    DownloadState::Failed {
+                        attempts,
+                        retry_at: Instant::now() + Duration::from_secs(backoff_seconds),
+                    },
+                );
+                tracing::warn!(
+                    url = %sanitized_url_for_log(&url),
+                    %error,
                     attempts,
-                    retry_at: Instant::now() + Duration::from_secs(backoff_seconds),
-                },
-            );
-            tracing::warn!(
-                url = %sanitized_url_for_log(&url),
-                %error,
-                attempts,
-                "image bytes request failed"
-            );
+                    "image bytes request failed"
+                );
+            }
         }
+        resolve_pending_bytes_waiters(&url, &result);
+        return result;
     }
-    resolve_pending_bytes_waiters(&url, &result);
-    result
 }
 
 /// Leader fetch for [`request_image_bytes_async`]: disk hit first, then a
@@ -445,12 +455,18 @@ fn resolve_pending_bytes_waiters(url: &str, result: &Result<Arc<[u8]>, String>) 
     }
 }
 
+/// Sentinel result sent to coalesced waiters when their leader's future
+/// is dropped. Followers treat it as "re-elect a leader", never as a
+/// fetch failure.
+const LEADER_CANCELLED_ERROR: &str = "image fetch leader cancelled";
+
 /// Mirrors [`FetchAbandonGuard`] for the bytes leader: if the leader
-/// future is dropped mid-flight, coalesced waiters are released with an
-/// error and the URL does not stay `InProgress` forever.
+/// future is dropped mid-flight, coalesced waiters are released with the
+/// leader-cancelled sentinel so they can elect a new leader, and the URL
+/// does not stay `InProgress` forever. Cancellation is not a network
+/// failure, so it records no failure and starts no backoff.
 struct BytesFetchAbandonGuard {
     url: String,
-    previous_attempts: u32,
     settled: bool,
 }
 
@@ -459,17 +475,8 @@ impl Drop for BytesFetchAbandonGuard {
         if self.settled {
             return;
         }
-        crate::performance::counters().record_image_failure();
-        let attempts = self.previous_attempts.saturating_add(1);
-        let backoff_seconds = 2_u64.saturating_pow(attempts.min(6)).max(2);
-        download_state().insert(
-            self.url.clone(),
-            DownloadState::Failed {
-                attempts,
-                retry_at: Instant::now() + Duration::from_secs(backoff_seconds),
-            },
-        );
-        resolve_pending_bytes_waiters(&self.url, &Err("image fetch cancelled".to_owned()));
+        download_state().invalidate(&self.url);
+        resolve_pending_bytes_waiters(&self.url, &Err(LEADER_CANCELLED_ERROR.to_owned()));
     }
 }
 
@@ -1881,6 +1888,76 @@ mod tests {
         assert!(
             !super::cache_path(&url).exists(),
             "rejected payload must not be written to the disk cache"
+        );
+    }
+
+    #[test]
+    fn cancelled_leader_promotes_follower_without_backoff() {
+        use super::{download_state, request_image_bytes_async};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _lock = FETCH_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        initialize_test_paths();
+
+        let png = encode_png_rgba(2, 1, &[255, 0, 0, 255, 0, 128, 255, 64]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (leader_url, follower_bytes) = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test server");
+            let address = listener.local_addr().expect("test server address");
+            let server_png = png.clone();
+            let server = tokio::spawn(async move {
+                // Slow first response so the leader is still in flight
+                // when it is aborted; the promoted follower's fetch is
+                // answered immediately.
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut request = [0_u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_png.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(&server_png).await;
+                }
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut request = [0_u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_png.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(&server_png).await;
+                }
+            });
+
+            let url = format!("http://{address}/leader-cancelled.png");
+            let leader = tokio::spawn(request_image_bytes_async(url.clone()));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let follower = tokio::spawn(request_image_bytes_async(url.clone()));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            leader.abort();
+            let follower_bytes = follower
+                .await
+                .expect("follower task")
+                .expect("promoted follower must fetch successfully");
+            server.await.expect("test server task");
+            (url, follower_bytes)
+        });
+
+        assert_eq!(follower_bytes.as_ref(), png.as_slice());
+        assert!(
+            download_state().get(&leader_url).is_none(),
+            "leader cancellation must not record a failure backoff for the URL"
         );
     }
 
