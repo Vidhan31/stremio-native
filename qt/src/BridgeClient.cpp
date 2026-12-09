@@ -426,22 +426,10 @@ struct CallbackAccess {
     static void onImageFetched(std::size_t receiver, std::uint64_t requestId, bool ok, bool encoded,
                                std::uint32_t width, std::uint32_t height, const QByteArray& data,
                                const QString& error) {
-        const auto gate = fromReceiverToken(receiver);
-        if (!gate || !gate->alive.load(std::memory_order_acquire)) {
-            return;
-        }
-        StremioImageProvider* provider = nullptr;
-        {
-            // Copy the provider pointer, then release the gate mutex
-            // before delivering: delivery enqueues decode work and must
-            // never run heavy work under this lock.
-            const QMutexLocker lock(&gate->imageProviderMutex);
-            provider = gate->imageProvider;
-        }
-        if (provider != nullptr) {
-            provider->deliverResult(requestId, ok, encoded, width, height, data, error);
-            return;
-        }
+        // Always dispatch through postToReceiver: handleRustImageFetched
+        // then runs on the Qt GUI thread (serialised with the provider
+        // lifetime), copies the provider pointer under the gate mutex,
+        // releases it, and only then enqueues decode work on the pool.
         postToReceiver(receiver, [requestId, ok, encoded, width, height, data, error](BridgeClient* client) {
             client->handleRustImageFetched(requestId, ok, encoded, width, height, data, error);
         });
