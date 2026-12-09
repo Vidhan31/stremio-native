@@ -1459,12 +1459,13 @@ mod bridge_impl {
                 error: String::new(),
             };
         }
-        match tokio::task::spawn_blocking(move || {
-            client_core::image_cache::decode_bytes_to_rgba(&bytes, max_width, max_height)
-        })
-        .await
+        // Bounded by client-core's shared decode semaphore, with the
+        // permit held inside the blocking closure so an aborted request
+        // cannot free the slot while its decode is still running.
+        match client_core::image_cache::decode_bytes_to_rgba_async(bytes, max_width, max_height)
+            .await
         {
-            Ok(Ok(image)) => ffi::ImageResultData {
+            Ok(image) => ffi::ImageResultData {
                 request_id,
                 ok: true,
                 encoded: false,
@@ -1473,8 +1474,7 @@ mod bridge_impl {
                 data: image.pixels.to_vec(),
                 error: String::new(),
             },
-            Ok(Err(error)) => failure(error),
-            Err(error) => failure(format!("image decoder stopped: {error}")),
+            Err(error) => failure(error),
         }
     }
 

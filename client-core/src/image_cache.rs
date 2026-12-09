@@ -485,6 +485,28 @@ pub fn decode_bytes_to_rgba(
     ))
 }
 
+/// Semaphore-bounded async variant of [`decode_bytes_to_rgba`].
+///
+/// The decode permit is acquired first and moved into the blocking
+/// closure, so cancelling the awaiting future does not release the
+/// admission slot while the blocking decode runs to completion.
+pub async fn decode_bytes_to_rgba_async(
+    bytes: Arc<[u8]>,
+    max_width: u32,
+    max_height: u32,
+) -> Result<RgbaImage, String> {
+    let permit = Arc::clone(decode_semaphore())
+        .acquire_owned()
+        .await
+        .map_err(|_| "image decode queue closed".to_owned())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        decode_bytes_to_rgba(&bytes, max_width, max_height)
+    })
+    .await
+    .map_err(|error| format!("image decoder stopped: {error}"))?
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CacheMissBehavior {
     FetchOnMiss,
@@ -1739,6 +1761,25 @@ mod tests {
         });
 
         assert_eq!(fetched.as_ref(), png.as_slice());
+    }
+
+    #[test]
+    fn decode_bytes_to_rgba_async_clamps_like_sync_helper() {
+        use super::decode_bytes_to_rgba_async;
+        use std::sync::Arc;
+
+        let webp = hex::decode(
+            "524946461e000000574542505650384c110000002f07c0000007508f22d7a3ff8188e87f0000",
+        )
+        .expect("fixture hex");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let decoded = runtime
+            .block_on(decode_bytes_to_rgba_async(Arc::from(webp.as_slice()), 4, 4))
+            .expect("bounded decode");
+        assert_eq!((decoded.width, decoded.height), (4, 2));
     }
 
     #[test]
