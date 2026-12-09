@@ -61,15 +61,18 @@ bool hasTransparentPixel(const QImage& image) {
     return false;
 }
 
-/// Worker runnable: decodes one delivered payload off the caller's thread
-/// and posts the finished image back to the response's thread.
+/// Worker runnable: decodes one delivered payload on the pool, then posts
+/// the result back to the provider by request id. The provider resolves
+/// the pending response on its own thread, so no response pointer ever
+/// crosses the handoff; only the registry (shared) and a guarded provider
+/// pointer travel with the work.
 class DecodeRunnable final : public QRunnable {
 public:
-    DecodeRunnable(std::shared_ptr<ImageRequestRegistry> registry, StremioImageResponse* response,
+    DecodeRunnable(std::shared_ptr<ImageRequestRegistry> registry, QPointer<StremioImageProvider> provider,
                    std::uint64_t requestId, QSize requestedSize, bool ok, bool encoded, std::uint32_t width,
                    std::uint32_t height, QByteArray data, QString error)
         : m_registry(std::move(registry))
-        , m_response(response)
+        , m_provider(std::move(provider))
         , m_requestId(requestId)
         , m_requestedSize(requestedSize)
         , m_ok(ok)
@@ -101,23 +104,35 @@ public:
             error = QStringLiteral("Invalid image data");
         }
 
-        if (m_response.isNull()) {
+        if (m_provider.isNull()) {
             return;
         }
-        const QPointer<StremioImageResponse> weakResponse(m_response);
+        const auto registry = m_registry;
+        const std::uint64_t requestId = m_requestId;
         QMetaObject::invokeMethod(
-            m_response.data(),
-            [weakResponse, image = std::move(image), error]() mutable {
-                if (!weakResponse.isNull()) {
-                    weakResponse->finishWithImage(std::move(image), error);
+            m_provider.data(),
+            [registry, requestId, image = std::move(image), error]() mutable {
+                StremioImageResponse* response = nullptr;
+                {
+                    const QMutexLocker lock(&registry->mutex);
+                    if (registry->cancelled.erase(requestId) > 0 || registry->detached) {
+                        return;
+                    }
+                    const auto it = registry->pending.find(requestId);
+                    if (it == registry->pending.end()) {
+                        return;
+                    }
+                    response = it.value();
+                    registry->pending.erase(it);
                 }
+                response->finishWithImage(std::move(image), error);
             },
             Qt::QueuedConnection);
     }
 
 private:
     std::shared_ptr<ImageRequestRegistry> m_registry;
-    QPointer<StremioImageResponse> m_response;
+    QPointer<StremioImageProvider> m_provider;
     std::uint64_t m_requestId = 0;
     QSize m_requestedSize;
     bool m_ok = false;
@@ -435,27 +450,28 @@ QQuickImageResponse* StremioImageProvider::requestImageResponse(const QString& i
 void StremioImageProvider::deliverResult(std::uint64_t requestId, bool ok, bool encoded, std::uint32_t width,
                                          std::uint32_t height, const QByteArray& data, const QString& error) {
     const auto registry = m_registry;
-    StremioImageResponse* response = nullptr;
     QSize requestedSize;
     {
         // Only the pending lookup happens under the registry lock; all
-        // decoding/scaling/conversion runs on the worker pool below.
+        // decoding/scaling/conversion runs on the worker pool below. The
+        // pending entry stays until the worker posts the result back and
+        // the provider resolves it by request id on its own thread, so
+        // cancel/detach/destruction in between simply drop the result.
         const QMutexLocker lock(&registry->mutex);
-        response = registry->pending.value(requestId);
-        if (response == nullptr) {
+        const auto it = registry->pending.find(requestId);
+        if (it == registry->pending.end()) {
             registry->cancelled.erase(requestId);
             return;
         }
         if (registry->detached) {
-            registry->pending.remove(requestId);
+            registry->pending.erase(it);
             return;
         }
-        requestedSize = response->requestedSize();
-        registry->pending.remove(requestId);
+        requestedSize = it.value()->requestedSize();
     }
 
-    auto* runnable =
-        new DecodeRunnable(registry, response, requestId, requestedSize, ok, encoded, width, height, data, error);
+    auto* runnable = new DecodeRunnable(registry, QPointer<StremioImageProvider>(this), requestId, requestedSize, ok,
+                                        encoded, width, height, data, error);
     m_threadPool->start(runnable);
 }
 
