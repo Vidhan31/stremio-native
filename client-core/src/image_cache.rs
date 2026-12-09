@@ -316,8 +316,13 @@ async fn fetch_image_bytes(url: &str) -> Result<Arc<[u8]>, String> {
     // the once-only disk eviction maintenance from here as well.
     start_disk_maintenance_once();
     if let Some(bytes) = load_bytes_from_disk(url).await {
-        crate::performance::counters().record_image_disk_hit();
-        return Ok(Arc::from(bytes));
+        if image_probe_passes(&bytes) {
+            crate::performance::counters().record_image_disk_hit();
+            return Ok(Arc::from(bytes));
+        }
+        // A cached payload a decoder rejects at the header level must not
+        // be served again; drop it and fall through to a fresh download.
+        invalidate_cached_image_bytes(url);
     }
 
     let bytes = {
@@ -332,6 +337,13 @@ async fn fetch_image_bytes(url: &str) -> Result<Arc<[u8]>, String> {
     if bytes.is_empty() || looks_like_markup(&bytes) {
         return Err("unsupported image payload".to_owned());
     }
+    // Do not admit undecodable payloads to the shared caches: the old
+    // download path decoded before writing, and a header-level probe keeps
+    // that guarantee here without paying for a full Rust decode that Qt
+    // would repeat.
+    if let Err(error) = probe_image_header(&bytes) {
+        return Err(format!("unsupported image payload: {error}"));
+    }
 
     let path = cache_path(url);
     let stored = Arc::from(bytes.as_slice());
@@ -341,6 +353,45 @@ async fn fetch_image_bytes(url: &str) -> Result<Arc<[u8]>, String> {
         Err(error) => tracing::warn!(%error, "image cache writer stopped"),
     }
     Ok(stored)
+}
+
+/// Magic-number sniff for formats the Rust `image` features can probe
+/// (PNG/JPEG/WebP). Other formats (GIF, BMP, TIFF, ...) are left to Qt's
+/// plugins and skip the probe.
+fn is_probeable_image(bytes: &[u8]) -> bool {
+    (bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'])
+        || (bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF])
+        || is_webp_bytes(bytes)
+}
+
+/// Header-level validation: parses the image header and rejects zero
+/// dimensions without decoding any pixels. Unprobeable formats pass.
+fn probe_image_header(bytes: &[u8]) -> Result<(), String> {
+    use image::ImageDecoder as _;
+
+    if !is_probeable_image(bytes) {
+        return Ok(());
+    }
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| error.to_string())?;
+    let decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err("image has zero dimensions".to_owned());
+    }
+    Ok(())
+}
+
+fn image_probe_passes(bytes: &[u8]) -> bool {
+    probe_image_header(bytes).is_ok()
+}
+
+/// Drops `url` from the compressed-bytes memory cache and the disk cache.
+/// Used when a decoder rejects bytes that were already admitted.
+pub fn invalidate_cached_image_bytes(url: &str) {
+    compressed_image_cache().invalidate(url);
+    let _ = std::fs::remove_file(cache_path(url));
 }
 
 /// Reads raw encoded bytes from the shared disk cache, honoring the TTL
@@ -1780,6 +1831,57 @@ mod tests {
             .block_on(decode_bytes_to_rgba_async(Arc::from(webp.as_slice()), 4, 4))
             .expect("bounded decode");
         assert_eq!((decoded.width, decoded.height), (4, 2));
+    }
+
+    #[test]
+    fn corrupt_probe_payload_is_not_cached() {
+        use super::request_image_bytes_async;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _lock = FETCH_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        initialize_test_paths();
+
+        // PNG signature followed by garbage: passes the fetch checks but
+        // fails the header probe, so it must not enter either cache.
+        let mut corrupt = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+        corrupt.extend_from_slice(b"not-a-real-png-chunk-at-all");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let url = runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind test server");
+            let address = listener.local_addr().expect("test server address");
+            let server_bytes = corrupt.clone();
+            let server = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut request = [0_u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_bytes.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(&server_bytes).await;
+                }
+            });
+
+            let url = format!("http://{address}/corrupt.png");
+            let result = request_image_bytes_async(url.clone()).await;
+            server.await.expect("test server task");
+            assert!(result.is_err(), "corrupt payload must be rejected");
+            url
+        });
+
+        assert!(
+            !super::cache_path(&url).exists(),
+            "rejected payload must not be written to the disk cache"
+        );
     }
 
     #[test]

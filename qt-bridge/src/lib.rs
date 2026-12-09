@@ -1444,7 +1444,7 @@ mod bridge_impl {
             data: Vec::new(),
             error,
         };
-        let bytes = match client_core::image_cache::request_image_bytes_async(url).await {
+        let bytes = match client_core::image_cache::request_image_bytes_async(url.clone()).await {
             Ok(bytes) => bytes,
             Err(error) => return failure(error),
         };
@@ -1474,7 +1474,12 @@ mod bridge_impl {
                 data: image.pixels.to_vec(),
                 error: String::new(),
             },
-            Err(error) => failure(error),
+            Err(error) => {
+                // The decoder rejected bytes the fetch layer admitted to
+                // the shared caches; do not keep serving them.
+                client_core::image_cache::invalidate_cached_image_bytes(&url);
+                failure(error)
+            }
         }
     }
 
