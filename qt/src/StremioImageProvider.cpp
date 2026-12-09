@@ -53,6 +53,19 @@ bool hasTransparentPixel(const QImage& image) {
         }
         return false;
     }
+    if (image.format() == QImage::Format_ARGB32 || image.format() == QImage::Format_ARGB32_Premultiplied) {
+        // QImageReader returns these formats for common PNG decodes; scan
+        // QRgb values directly instead of per-pixel pixelColor() calls.
+        for (int y = 0; y < image.height(); ++y) {
+            const auto* row = reinterpret_cast<const QRgb*>(image.constScanLine(y));
+            for (int x = 0; x < image.width(); ++x) {
+                if (qAlpha(row[x]) != 255) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     for (int y = 0; y < image.height(); ++y) {
         for (int x = 0; x < image.width(); ++x) {
             if (image.pixelColor(x, y).alpha() < 255) {
