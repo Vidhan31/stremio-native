@@ -1,0 +1,84 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: en-US
+inheritance: false
+
+reviews:
+  # Only post high-impact Critical/Major findings inline; fold the rest into the summary.
+  profile: quiet
+  collapse_walkthrough: true
+  in_progress_fortune: false
+  poem: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    # Review once when the PR opens; do NOT re-review every fix commit automatically.
+    # Comment `@coderabbitai review` manually if you actually want a second pass.
+    auto_incremental_review: false
+
+  path_filters:
+    - "!app/**"
+    - "!vendor/**"
+    - "!vcpkg-overlays/**"
+    - "!triplets/**"
+    - "!licenses/**"
+    - "!qt/assets/**"
+    - "!Cargo.lock"
+    - "!CHANGELOG.md"
+
+  tools:
+    # Disabled in sandbox (Clippy times out at 180s; Clang-Tidy lacks Qt 6.12 headers).
+    # Enforced locally via Just/pre-commit instead.
+    clippy:
+      enabled: false
+    clang:
+      enabled: false
+    cppcheck:
+      enabled: false
+    gitleaks:
+      enabled: true
+    actionlint:
+      enabled: true
+    opengrep:
+      enabled: true
+
+  path_instructions:
+    - path: "**"
+      instructions: |
+        - Prioritize bugs a real user can hit through normal interaction: crashes, deadlocks, memory/resource leaks, data corruption, broken UI flows, and real security/privacy issues.
+        - Do NOT flag contrived multi-step timing races (e.g., sub-millisecond interleavings requiring simultaneous profile switching, cancelled logins, and network failures) when the worst-case outcome is transient UI state recoverable by retrying or refreshing.
+        - Do NOT suggest adding extra locks, state barriers, or queues for theoretical edge cases unless there is concrete data corruption, a permanent hang, or a credential leak.
+
+    - path: "client-core/**"
+      instructions: |
+        - Upstream `Stremio/stremio-core` is pinned as-is (do not suggest forking it). Its events (`UserAuthenticated`, `AddonsPulledFromAPI`, `UserPulledFromAPI`) carry no request IDs or account keys, and `ActionCtx::Logout` does not abort in-flight futures. Do not flag races that only exist due to these upstream boundaries.
+        - Keep `client-core` free of Qt, Slint, and FFI types. Never retain raw passwords in retired/history auth structs.
+        - Selected metadata IDs (e.g., `tmdb:...`) can differ from `MetaItem.preview.id` (`tt...`); library projections and mutations must resolve through the same strict preview-ID helper.
+
+    - path: "core-env/**"
+      instructions: |
+        - Keep Turso operations serialized under `DB_CONNECTION_OP`, and never hold `DB_CONNECTION_OP` across credential-vault/keyring awaits.
+
+    - path: "qt/src/**/*.{h,cpp}"
+      instructions: |
+        - Rust callbacks must marshal to the Qt GUI thread via `Qt::QueuedConnection`, never emit reentrant signals while holding `sessionMutex`, and never hold mutexes across heavy image scaling.
+        - Keep `CallbackGate` alive across in-flight callbacks and reset session-scoped caches on `startSession()`.
+
+    - path: "qt/src/ui/**/*.qml"
+      instructions: |
+        - Target Qt 6.12 with `QtQuick.Templates`, `pragma ComponentBehavior: Bound`, and `STRICT_AOT=1`.
+        - Any `Text` rendering untrusted remote descriptions (addons, metadata, streams) must set `textFormat: Text.PlainText`.
+        - Gate animations/spinners on `visible && !Theme.reducedMotion`, set `focus: true` on popups using `CloseOnEscape`, and keep the video player viewport a plain opaque rectangle without clipping, blur, or scroll containers.
+
+    - path: "{server,enginefs}/**"
+      instructions: |
+        - Keep `.m3u8`/`.ts` extension matching case-insensitive consistently across dispatchers and parsers.
+        - In proxy playlist rewriting, pass HTTP 206 through untouched, never derive `HEAD` `Content-Length` from an empty body, and use checked/saturating arithmetic for seeks and piece priority windows.
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
