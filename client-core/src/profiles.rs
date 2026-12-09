@@ -485,10 +485,60 @@ pub async fn clear_pin(profile_id: &ProfileId) -> Result<(), ProfileError> {
     Ok(())
 }
 
-pub async fn authorize_owner_pin(
+/// Authorization to perform an owner-gated profile change.
+///
+/// When no owner has a PIN yet, authorizing would normally enroll
+/// the supplied PIN on the first owner as a side effect. Deferred
+/// authorization records that enrollment as pending instead, so the
+/// caller can commit it only after the guarded change itself
+/// succeeds: a rejected edit must leave the prior PIN state
+/// unchanged (including "no PIN enrolled").
+#[derive(Clone, Debug)]
+pub enum OwnerPinAuthorization {
+    /// The PIN verified against an existing protected owner.
+    Verified(ProfileId),
+    /// No owner has a PIN yet; committing enrolls the supplied PIN
+    /// on the first owner that still has none.
+    Enroll(ProfileId),
+}
+
+impl OwnerPinAuthorization {
+    #[must_use]
+    pub fn profile_id(&self) -> &ProfileId {
+        match self {
+            Self::Verified(id) | Self::Enroll(id) => id,
+        }
+    }
+
+    /// Commits a pending first-time enrollment. A verified
+    /// authorization has nothing to commit. Enrollment targets the
+    /// first current owner: the guarded edit may have reshuffled
+    /// owners, and if any owner gained a PIN meanwhile there is
+    /// nothing left to enroll.
+    pub async fn commit(&self, pin: &str) -> Result<(), ProfileError> {
+        if matches!(self, Self::Verified(_)) {
+            return Ok(());
+        }
+        validate_pin(pin)?;
+        let owners = list_profiles()
+            .await?
+            .into_iter()
+            .filter(|profile| profile.role == ProfileRole::Owner)
+            .collect::<Vec<_>>();
+        if owners.iter().any(|owner| owner.has_pin) {
+            return Ok(());
+        }
+        let owner = owners.first().ok_or(ProfileError::LastOwner)?;
+        set_pin(&owner.id, pin).await
+    }
+}
+
+/// Authorizes `pin` as an owner PIN without committing a first-time
+/// enrollment side effect. See [`OwnerPinAuthorization`].
+pub async fn authorize_owner_pin_deferred(
     pin: &str,
     limiter: &PinAttemptLimiter,
-) -> Result<ProfileId, ProfileError> {
+) -> Result<OwnerPinAuthorization, ProfileError> {
     validate_pin(pin)?;
     let owners = list_profiles()
         .await?
@@ -501,20 +551,28 @@ pub async fn authorize_owner_pin(
         .collect::<Vec<_>>();
     if protected.is_empty() {
         let owner = owners.first().ok_or(ProfileError::LastOwner)?;
-        set_pin(&owner.id, pin).await?;
-        verify_pin(&owner.id, pin, limiter).await?;
-        return Ok(owner.id.clone());
+        return Ok(OwnerPinAuthorization::Enroll(owner.id.clone()));
     }
     let mut rate_limit = None;
     for owner in protected {
         match verify_pin(&owner.id, pin, limiter).await {
-            Ok(()) => return Ok(owner.id.clone()),
+            Ok(()) => return Ok(OwnerPinAuthorization::Verified(owner.id.clone())),
             Err(error @ ProfileError::PinRateLimited(_)) => rate_limit = Some(error),
             Err(ProfileError::IncorrectPin | ProfileError::InvalidPin) => {}
             Err(error) => return Err(error),
         }
     }
     Err(rate_limit.unwrap_or(ProfileError::IncorrectPin))
+}
+
+pub async fn authorize_owner_pin(
+    pin: &str,
+    limiter: &PinAttemptLimiter,
+) -> Result<ProfileId, ProfileError> {
+    let authorization = authorize_owner_pin_deferred(pin, limiter).await?;
+    let profile_id = authorization.profile_id().clone();
+    authorization.commit(pin).await?;
+    Ok(profile_id)
 }
 
 pub async fn set_pin(profile_id: &ProfileId, pin: &str) -> Result<(), ProfileError> {

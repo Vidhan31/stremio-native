@@ -457,9 +457,17 @@ async fn open_archive_reader(
                 StatusCode::INTERNAL_SERVER_ERROR
             })?;
 
+        // The factory matches on the bare extension (`zip`/`7z`), so
+        // pass only the extension of the entry inside the torrent —
+        // the full internal path would never match.
+        let extension = archive_internal_path
+            .rsplit('.')
+            .next()
+            .filter(|ext| !ext.is_empty() && !ext.contains('/'))
+            .unwrap_or_default();
         return crate::archives::get_archive_reader_from_stream(
             Box::new(BackendStreamWrapper(reader)),
-            archive_internal_path,
+            extension,
         )
         .map_err(|e| {
             tracing::error!("Failed to create stream reader: {}", e);

@@ -218,6 +218,14 @@ private:
     bool m_loadingUiThreadVerified = false;
     bool m_sessionReady = false;
     bool m_sessionShutDown = false;
+    // Guarded by m_impl->sessionMutex: set before startSession emits
+    // state signals, so a direct-connected reentrant start/shutdown
+    // handler cannot slip past the "no session yet" check.
+    bool m_sessionStarting = false;
+    bool m_startCancelled = false;
+    // Retained across sessions so each fresh callback gate can be
+    // initialized with the provider the app registered.
+    StremioImageProvider* m_imageProvider = nullptr;
     QString m_sessionStatus;
     QString m_sessionError;
     QString m_globalError;

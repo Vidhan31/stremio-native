@@ -96,6 +96,20 @@ pub fn current_filter_revision() -> u64 {
 fn bump_filter_revision() -> u64 {
     FILTER_REVISION.fetch_add(1, Ordering::AcqRel) + 1
 }
+
+/// Revision of the latest episode-selection stream reload. Episode
+/// clicks dispatch their reload from a spawned task, so two rapid
+/// clicks can run their tasks out of order; only the task still
+/// owning the current revision may dispatch its stream request.
+static EPISODE_REQUEST_REVISION: AtomicU64 = AtomicU64::new(0);
+
+fn next_episode_request_revision() -> u64 {
+    EPISODE_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn episode_request_revision_is_current(revision: u64) -> bool {
+    EPISODE_REQUEST_REVISION.load(Ordering::Acquire) == revision
+}
 static ACTIVE_EPISODE_IDX: OnceLock<Mutex<usize>> = OnceLock::new();
 static EPISODE_SEARCH_QUERY: OnceLock<Mutex<String>> = OnceLock::new();
 static LAST_LOADED_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -437,24 +451,33 @@ impl DetailsController {
         // Reject an episode ID that does not belong to the currently
         // selected title: reloading would combine whatever title is
         // selected by then with this foreign video ID.
-        let Some((episode_idx, selected_id)) = self.runtime.model().ok().and_then(|model| {
-            let selected = model.meta_details.selected.as_ref()?;
-            let selected_id = selected.meta_path.id.clone();
-            let meta_item = find_ready_meta_item(&model.meta_details.meta_items, &selected_id)?;
-            let videos = series_videos(meta_item, active_season);
-            episode_index_by_id(videos.iter().map(|video| video.id.as_str()), &video_id)
-                .map(|idx| (idx, selected_id))
-        }) else {
+        let Some((episode_idx, selected_id, meta_path)) =
+            self.runtime.model().ok().and_then(|model| {
+                let selected = model.meta_details.selected.as_ref()?;
+                let selected_id = selected.meta_path.id.clone();
+                let meta_path = selected.meta_path.clone();
+                let meta_item = find_ready_meta_item(&model.meta_details.meta_items, &selected_id)?;
+                let videos = series_videos(meta_item, active_season);
+                episode_index_by_id(videos.iter().map(|video| video.id.as_str()), &video_id)
+                    .map(|idx| (idx, selected_id, meta_path))
+            })
+        else {
             return;
         };
         *get_active_episode_idx()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = episode_idx;
         bump_filter_revision();
+        // Claim the episode-request revision for this click: a queued
+        // reload task from an earlier click must not dispatch after
+        // this one, even if it happens to run last.
+        let revision = next_episode_request_revision();
         let rt = Arc::clone(&self.runtime);
         tokio::spawn(async move {
             // The title must still be the one the episode was picked
-            // from; a navigation meanwhile retargets the load.
+            // from, and no newer episode click may have superseded
+            // this reload; a navigation or newer click meanwhile
+            // retargets the load.
             let still_selected = rt.model().is_ok_and(|model| {
                 model
                     .meta_details
@@ -462,8 +485,8 @@ impl DetailsController {
                     .as_ref()
                     .is_some_and(|selected| selected.meta_path.id == selected_id)
             });
-            if still_selected {
-                reload_stream_for_video(&rt, video_id);
+            if still_selected && episode_request_revision_is_current(revision) {
+                reload_stream_for_video_with_path(&rt, video_id, meta_path);
             }
         });
     }
@@ -473,31 +496,36 @@ impl DetailsController {
         if episode < 1 || season < 0 {
             return;
         }
-        let video_id =
-            self.runtime.model().ok().and_then(|model| {
-                let selected = model.meta_details.selected.as_ref()?;
-                let ready_meta = model.meta_details.meta_items.iter().find_map(|resource| {
-                    match &resource.content {
-                        Some(Loadable::Ready(meta)) if meta.preview.id == selected.meta_path.id => {
-                            Some(meta)
-                        }
-                        _ => None,
-                    }
-                });
-                ready_meta
-                    .and_then(|meta| {
-                        meta.videos.iter().find_map(|video| {
-                            video.series_info.as_ref().and_then(|info| {
-                                (i32::try_from(info.season).ok() == Some(season)
-                                    && i32::try_from(info.episode).ok() == Some(episode))
-                                .then(|| video.id.clone())
-                            })
+        // Supersede any queued episode-click reload so it cannot
+        // dispatch its (older) episode after this manual selection.
+        let _revision = next_episode_request_revision();
+        let resolution = self.runtime.model().ok().and_then(|model| {
+            let selected = model.meta_details.selected.as_ref()?;
+            let meta_path = selected.meta_path.clone();
+            // Resolve with the same strict order as the library
+            // actions: the requested metadata may carry an opaque
+            // episode ID under a preview ID that differs from the
+            // selected ID, and only the synthesized fallback may
+            // use the selected ID as a prefix.
+            let ready_meta = find_ready_meta_item_for_selected(
+                &model.meta_details.meta_items,
+                &selected.meta_path.id,
+            );
+            let video_id = ready_meta
+                .and_then(|meta| {
+                    meta.videos.iter().find_map(|video| {
+                        video.series_info.as_ref().and_then(|info| {
+                            (i32::try_from(info.season).ok() == Some(season)
+                                && i32::try_from(info.episode).ok() == Some(episode))
+                            .then(|| video.id.clone())
                         })
                     })
-                    .or_else(|| Some(format!("{}:{season}:{episode}", selected.meta_path.id)))
-            });
-        if let Some(video_id) = video_id {
-            reload_stream_for_video(&self.runtime, video_id);
+                })
+                .unwrap_or_else(|| format!("{}:{season}:{episode}", selected.meta_path.id));
+            Some((video_id, meta_path))
+        });
+        if let Some((video_id, meta_path)) = resolution {
+            reload_stream_for_video_with_path(&self.runtime, video_id, meta_path);
         }
     }
 
@@ -558,17 +586,10 @@ impl DetailsController {
                 return;
             };
             let all_watched = model.meta_details.selected.as_ref().and_then(|selected| {
-                let meta =
-                    model.meta_details.meta_items.iter().find_map(|resource| {
-                        match &resource.content {
-                            Some(Loadable::Ready(item))
-                                if item.preview.id == selected.meta_path.id =>
-                            {
-                                Some(item)
-                            }
-                            _ => None,
-                        }
-                    })?;
+                let meta = find_ready_meta_item_for_selected(
+                    &model.meta_details.meta_items,
+                    &selected.meta_path.id,
+                )?;
                 let is_target_season = |video: &&Video| {
                     video
                         .series_info
@@ -752,40 +773,23 @@ fn details_selection(meta_path: ResourcePath, video_id: Option<String>) -> Detai
     }
 }
 
-fn reload_stream_for_video(rt: &Arc<Runtime<DesktopEnv, AppModel>>, video_id: String) {
-    let Ok(model) = rt.model() else {
-        return;
-    };
-    let meta_path = model
-        .meta_details
-        .selected
-        .as_ref()
-        .map(|selected| selected.meta_path.clone())
-        .or_else(|| {
-            let selected = model.player.selected.as_ref()?;
-            let meta_request = selected.meta_request.as_ref()?;
-            Some(meta_request.path.clone())
-        })
-        .or_else(|| {
-            let meta_item = model.player.meta_item.as_ref()?.content.as_ref()?.ready()?;
-            Some(ResourcePath {
-                resource: "meta".to_owned(),
-                r#type: meta_item.preview.r#type.clone(),
-                id: meta_item.preview.id.clone(),
-                extra: Vec::new(),
-            })
-        });
-    drop(model);
-
-    if let Some(meta_path) = meta_path {
-        rt.dispatch(RuntimeAction {
-            field: None,
-            action: Action::Load(ActionLoad::MetaDetails(details_selection(
-                meta_path,
-                Some(video_id),
-            ))),
-        });
-    }
+/// Reloads streams for `video_id` under the meta path captured when
+/// the episode was picked. Callers that dispatch from a spawned task
+/// must pass the captured path, never reread the selection at
+/// dispatch time: the title may have changed meanwhile, and pairing
+/// the old video with a new title would load the wrong streams.
+fn reload_stream_for_video_with_path(
+    rt: &Arc<Runtime<DesktopEnv, AppModel>>,
+    video_id: String,
+    meta_path: ResourcePath,
+) {
+    rt.dispatch(RuntimeAction {
+        field: None,
+        action: Action::Load(ActionLoad::MetaDetails(details_selection(
+            meta_path,
+            Some(video_id),
+        ))),
+    });
 }
 
 #[must_use]
@@ -1224,11 +1228,22 @@ pub fn build_sync(
 
     let route_reset = id_changed || route_opened;
     if route_reset {
-        let resumed_season = membership
-            .resume_video_id()
+        // The explicitly selected stream episode (e.g. a Continue
+        // Watching deep link) owns both the season and the projected
+        // active episode; the saved resume position is only the
+        // fallback when no stream episode was explicitly selected.
+        let stream_video_id = selected.stream_path.as_ref().map(|path| path.id.as_str());
+        let resumed_season = stream_video_id
             .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
             .and_then(|video| video.series_info.as_ref())
-            .and_then(|info| i32::try_from(info.season).ok());
+            .and_then(|info| i32::try_from(info.season).ok())
+            .or_else(|| {
+                membership
+                    .resume_video_id()
+                    .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
+                    .and_then(|video| video.series_info.as_ref())
+                    .and_then(|info| i32::try_from(info.season).ok())
+            });
         let preferred_season = is_series
             .then(|| preferred_series_season(&ordered_series_seasons(meta_item), resumed_season))
             .flatten()
@@ -1236,9 +1251,15 @@ pub fn build_sync(
         *get_active_season()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = preferred_season;
+        let resumed_episode_idx = stream_video_id
+            .and_then(|video_id| {
+                let videos = series_videos(meta_item, preferred_season);
+                episode_index_by_id(videos.iter().map(|video| video.id.as_str()), video_id)
+            })
+            .unwrap_or(0);
         *get_active_episode_idx()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resumed_episode_idx;
         if let Ok(mut query) = get_search_query().lock() {
             query.clear();
         }

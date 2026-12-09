@@ -283,7 +283,73 @@ async fn fetch_worker() {
             };
             job
         };
+        // If this worker is dropped mid-job (session runtime shutdown),
+        // the guard's Drop fails the URL, resolves its waiters, drains
+        // the queue, and frees the worker slot — none of which the
+        // cancelled future would otherwise ever do.
+        let mut guard = FetchAbandonGuard {
+            url: job.url.clone(),
+            previous_attempts: job.previous_attempts,
+            settled: false,
+        };
         process_fetch(job).await;
+        guard.settled = true;
+    }
+}
+
+/// Marks a dropped fetch worker's URL failed and resolves its waiters
+/// with an error, mirroring the failure path in `process_fetch`.
+fn fail_abandoned_fetch(url: &str, previous_attempts: u32) {
+    crate::performance::counters().record_image_failure();
+    let attempts = previous_attempts.saturating_add(1);
+    let backoff_seconds = 2_u64.saturating_pow(attempts.min(6)).max(2);
+    download_state().insert(
+        url.to_owned(),
+        DownloadState::Failed {
+            attempts,
+            retry_at: Instant::now() + Duration::from_secs(backoff_seconds),
+        },
+    );
+    resolve_pending_waiters(url, &Err("image fetch worker stopped".to_owned()));
+}
+
+/// Fails every still-queued job: their workers are gone with the
+/// runtime, so no completion will ever arrive for them either.
+fn abandon_queued_fetches() {
+    let jobs = {
+        let mut queue = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.jobs.drain(..).collect::<Vec<_>>()
+    };
+    for queued in jobs {
+        fail_abandoned_fetch(&queued.url, queued.previous_attempts);
+    }
+}
+
+/// Drop guard for one in-flight fetch job. Workers run on the session
+/// runtime; when it shuts down, a dropped worker future never reaches
+/// `process_fetch`'s completion paths, which would leave the URL
+/// `InProgress` forever (blocking later requests for it), its waiters
+/// unresolved, and its worker slot leaked. Dropping the future drops
+/// this guard, which performs that cleanup synchronously.
+struct FetchAbandonGuard {
+    url: String,
+    previous_attempts: u32,
+    settled: bool,
+}
+
+impl Drop for FetchAbandonGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        fail_abandoned_fetch(&self.url, self.previous_attempts);
+        abandon_queued_fetches();
+        let mut queue = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.active_workers = queue.active_workers.saturating_sub(1);
     }
 }
 
@@ -846,6 +912,62 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (2, 1));
         // RGB pixels are preserved and every alpha byte is opaque.
         assert_eq!(decoded.pixels.as_ref(), [255, 0, 0, 255, 0, 128, 255, 255]);
+    }
+
+    #[test]
+    fn dropped_fetch_worker_fails_url_and_resolves_waiters() {
+        use super::{
+            DownloadState, FETCH_QUEUE, FetchAbandonGuard, PENDING_IMAGE_WAITERS, download_state,
+            fetch_queue,
+        };
+        use std::sync::Mutex as StdMutex;
+        use tokio::sync::oneshot;
+
+        let url = "https://example.com/abandoned-worker-drop.jpg";
+        download_state().invalidate(url);
+        let (tx, rx) = oneshot::channel();
+        PENDING_IMAGE_WAITERS
+            .get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(url.to_owned())
+            .or_default()
+            .push(tx);
+
+        let workers_before = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_workers;
+        drop(FetchAbandonGuard {
+            url: url.to_owned(),
+            previous_attempts: 0,
+            settled: false,
+        });
+
+        // The URL must not stay InProgress (which would block every
+        // later request for it), and the waiter must be released.
+        assert!(
+            matches!(
+                download_state().get(url),
+                Some(DownloadState::Failed { .. })
+            ),
+            "dropped worker must mark its URL failed"
+        );
+        let resolved = rx.blocking_recv();
+        assert!(
+            matches!(resolved, Ok(Err(ref error)) if error.contains("worker stopped")),
+            "waiter must receive the abandonment error, got {resolved:?}"
+        );
+        let workers_after = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_workers;
+        assert_eq!(
+            workers_after,
+            workers_before.saturating_sub(1),
+            "dropped worker must free its slot"
+        );
+        let _ = FETCH_QUEUE.get();
     }
 
     #[test]

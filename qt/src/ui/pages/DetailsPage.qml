@@ -600,6 +600,7 @@ Item {
                             width: episodesList.width
                             implicitHeight: 68
                             focusPolicy: Qt.StrongFocus
+                            Accessible.name: qsTr("Episode %1: %2").arg(epItem.episodeNum).arg(epItem.title)
                             onClicked: {
                                 DetailsController.selectEpisode(epItem.episodeId);
                                 detailsPageRoot.showEpisodesTab = false;
@@ -789,6 +790,7 @@ Item {
                             implicitHeight: Math.max(88, streamCol.implicitHeight + Theme.spaceMd * 2)
                             padding: Theme.spaceMd
                             focusPolicy: Qt.StrongFocus
+                            Accessible.name: qsTr("%1 stream: %2").arg(streamDelegate.provider).arg(streamDelegate.name)
                             onClicked: DetailsController.playStream(streamDelegate.streamId)
 
                             background: Rectangle {

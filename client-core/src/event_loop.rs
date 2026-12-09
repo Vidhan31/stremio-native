@@ -989,6 +989,10 @@ fn handle_cancelled_auth_completion(
                 field: None,
                 action: Action::Ctx(ActionCtx::Logout),
             });
+            // A caller racing this settlement (profile switch, manual
+            // logout) must be able to tell the logout was already
+            // dispatched from a settlement that dispatched none.
+            ui_state.note_logout_dispatched_on_auth_settle();
         }
         ui_state.settle_cancelled_auth(auth_request);
         // Guest profile pull claimed behind the deferred logout: core
@@ -1008,53 +1012,92 @@ fn handle_cancelled_auth_completion(
 }
 
 /// Restores the profile active before a failed switch. The storage scope
-/// is restored synchronously, before any deferred refresh is dispatched
-/// against the still-installed outgoing account; the persisted active
-/// profile and cached secrets follow on a spawned task guarded by the
-/// switch generation so a newer switch cannot be clobbered. The switch
-/// barrier stays active until that task finishes, and a manual refresh
-/// retained meanwhile is replayed against the restored profile.
+/// is restored synchronously — generation-checked under the profile
+/// transition lock, so a newer selection that armed meanwhile cannot
+/// be clobbered — before any deferred refresh is dispatched against
+/// the still-installed outgoing account; the persisted active profile
+/// and cached secrets follow on a spawned task guarded by the switch
+/// generation. The switch barrier stays active until that task
+/// finishes, and a manual refresh retained meanwhile is replayed
+/// against the restored profile — but only when every restore step
+/// succeeded: a partial restore is reported instead of dispatching
+/// against mismatched state, and the retained refresh stays retained
+/// for the next manual sync.
+///
+/// Returns `false` when a newer selection already superseded this
+/// rollback (nothing was kicked off).
 fn restore_previous_profile_scope(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: &UiHandle,
     ui_state: &Arc<AppUiState>,
     previous_profile_id: String,
     generation: u64,
-) {
-    core_env::set_active_profile_scope(previous_profile_id.clone());
+) -> bool {
+    if !ui_state.restore_profile_scope_if_current(generation, &previous_profile_id) {
+        return false;
+    }
     ui_state.begin_profile_restore(generation);
     let runtime = Arc::clone(runtime);
+    let ui = ui.clone();
     let ui_state = Arc::clone(ui_state);
     tokio::spawn(async move {
-        if ui_state.profile_generation() == generation {
-            if let Ok(previous) = crate::profiles::ProfileId::parse(previous_profile_id.clone())
-                && let Err(error) = crate::profiles::set_active_profile(&previous).await
-            {
-                tracing::warn!(%error, "could not restore previous active profile");
-            }
+        let mut restore_ok = true;
+        if ui_state.profile_generation() == generation
+            && let Ok(previous) = crate::profiles::ProfileId::parse(previous_profile_id.clone())
+            && let Err(error) = crate::profiles::set_active_profile(&previous).await
+        {
+            tracing::warn!(%error, "could not restore previous active profile");
             if ui_state.profile_generation() == generation {
-                match crate::secure_settings::prepare_profile(&previous_profile_id, None).await {
-                    Ok(prepared) => {
-                        if ui_state.profile_generation() == generation {
-                            crate::secure_settings::commit_prepared_profile(prepared);
-                            core_env::set_active_profile_scope(previous_profile_id);
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not restore previous profile secrets");
+                restore_ok = false;
+            }
+        }
+        if ui_state.profile_generation() == generation {
+            match crate::secure_settings::prepare_profile(&previous_profile_id, None).await {
+                Ok(prepared) => {
+                    // Generation-checked together with the writes, so
+                    // a newer selection's secrets/scope cannot be
+                    // clobbered by this commit landing late.
+                    let _ = ui_state.commit_restored_profile_if_current(
+                        generation,
+                        prepared,
+                        &previous_profile_id,
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not restore previous profile secrets");
+                    if ui_state.profile_generation() == generation {
+                        restore_ok = false;
                     }
                 }
             }
         }
         ui_state.end_profile_restore(generation);
+        if ui_state.profile_generation() != generation {
+            // A newer switch owns the barrier and any retained
+            // refresh now.
+            return;
+        }
+        if !restore_ok {
+            // Report the partial restore and release the barrier
+            // without dispatching: the persisted selection and/or
+            // cached secrets may still point at the failed switch's
+            // target. The retained refresh stays pending for the
+            // next manual sync (`sync_now` replays it once the
+            // barrier is gone), and re-selecting the profile retries
+            // the restore through the normal switch path.
+            ui.emit(UiEvent::CoreError(
+                "The previous profile could not be fully restored. Refresh or switch profiles to retry."
+                    .to_owned(),
+            ));
+            return;
+        }
         // Replay a refresh retained while restoration ran, unless a
         // newer switch has taken over (its own ticket owns the flag).
-        if ui_state.profile_generation() == generation
-            && !ui_state.switch_barrier_active()
-            && ui_state.take_pending_sync()
-        {
+        if !ui_state.switch_barrier_active() && ui_state.take_pending_sync() {
             crate::app_session::dispatch_sync_now_actions(&runtime, &ui_state);
         }
     });
+    true
 }
 
 #[expect(
@@ -1113,8 +1156,10 @@ fn handle_core_event(
                 // runs now, against the installed profile. Its library,
                 // notification, and add-on components were dispatched
                 // above as part of resolving the switch; the remaining
-                // component is the user pull.
-                if ui_state.take_pending_sync()
+                // component is the user pull. A newer switch already
+                // owning the barrier keeps the request retained.
+                if !ui_state.switch_barrier_active()
+                    && ui_state.take_pending_sync()
                     && runtime
                         .model()
                         .is_ok_and(|model| model.ctx.profile.auth.is_some())
@@ -1131,9 +1176,14 @@ fn handle_core_event(
                 }
             } else if outcome.completed_refresh
                 && outcome.queued_switch_token.is_none()
+                && !ui_state.switch_barrier_active()
                 && ui_state.take_pending_sync()
             {
-                // A refresh retained behind this one runs now.
+                // A refresh retained behind this one runs now — unless
+                // a profile switch owns the barrier (its scope change
+                // may already be in flight while no switch pull is
+                // queued yet), in which case the request stays
+                // retained for the switch's resolution.
                 crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
             }
             if let Some(token) = outcome.queued_switch_token {
@@ -1180,6 +1230,14 @@ fn handle_core_event(
                     field: Some(crate::app_model::AppModelField::Ctx),
                     action: Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) }),
                 });
+            }
+            // The guest logout confirmation released the tokenless
+            // selection's barrier (`note_guest_profile_installed`
+            // above): replay a manual refresh retained while it (or
+            // a deferred logout) was resolving, now against the
+            // installed guest profile.
+            if !ui_state.switch_barrier_active() && ui_state.take_pending_sync() {
+                crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
             }
         }
         Event::UserAuthenticated { auth_request } => {
@@ -1253,12 +1311,68 @@ fn handle_core_event(
                 // points at the target, letting a concurrent refresh
                 // dispatch against the wrong scope. The barrier then
                 // stays active until the async restoration finishes.
-                if let Some((previous_id, generation)) =
-                    ui_state.pending_switch_failure_restore_target()
-                {
-                    restore_previous_profile_scope(runtime, ui_state, previous_id, generation);
+                let restore_target = ui_state.pending_switch_failure_restore_target();
+                let mut restore_kicked = false;
+                if let Some((previous_id, generation)) = restore_target {
+                    restore_kicked = restore_previous_profile_scope(
+                        runtime,
+                        ui,
+                        ui_state,
+                        previous_id,
+                        generation,
+                    );
                 }
                 let outcome = ui_state.consume_user_pull_failure();
+                // Pinned core treats API error 1 on an explicit-token
+                // pull as session expiry and schedules a logout of the
+                // *installed* profile, even though only the switch
+                // target's token failed. Reinstall the rollback target
+                // from its own stored token (claimed/queued like a
+                // switch pull, so it serializes with any newer switch)
+                // so the failed switch does not strand the user on a
+                // logged-out core session while their profile is active.
+                if outcome.resolved_switch_uid.is_some()
+                    && outcome.queued_switch_token.is_none()
+                    && matches!(error, CtxError::API(api) if api.code == 1)
+                    && let Some(previous_id) = outcome.previous_profile_id.clone()
+                    && let Some(generation) = outcome.resolved_switch_generation
+                {
+                    let runtime = Arc::clone(runtime);
+                    let ui_state = Arc::clone(ui_state);
+                    tokio::spawn(async move {
+                        // A newer selection armed meanwhile owns the
+                        // account slot now; reinstalling the rollback
+                        // target would only fight it (and queueing
+                        // behind its pull would be discarded by the
+                        // generation check at handoff anyway).
+                        if ui_state.profile_generation() != generation {
+                            return;
+                        }
+                        let Ok(Some(previous_scope)) =
+                            core_env::load_profile_scope(&previous_id).await
+                        else {
+                            return;
+                        };
+                        let Some(token) = previous_scope.auth_key().cloned() else {
+                            return;
+                        };
+                        if ui_state.try_claim_switch_user_pull(
+                            token.clone(),
+                            generation,
+                            &previous_id,
+                        ) {
+                            runtime.dispatch(RuntimeAction {
+                                field: None,
+                                action: Action::Ctx(ActionCtx::PullUserFromAPI {
+                                    token: Some(token),
+                                }),
+                            });
+                        }
+                        // Not claimed: the token is queued behind the
+                        // in-flight pull and handed off (generation
+                        // checked) on its completion.
+                    });
+                }
                 // The pulled account was not installed, so no deferred sync may follow.
                 // Settle the add-on loading state here: no add-on pull will be
                 // dispatched for an account that was never installed.
@@ -1276,15 +1390,27 @@ fn handle_core_event(
                         models::board::emit_cleared_sync(runtime, ui, ui_state);
                     }
                     // A manual refresh retained while the switch was
-                    // pending runs now, against the restored profile.
-                    if ui_state.take_pending_sync() {
+                    // pending runs now, against the restored profile —
+                    // unless the async scope restoration kicked off
+                    // above is still running: the barrier stays active
+                    // until it finishes, and its completion replays the
+                    // retained refresh against the fully restored
+                    // profile. Dispatching here would bypass that
+                    // barrier while the persisted selection and cached
+                    // secrets still point at the failed switch's target.
+                    if !restore_kicked
+                        && !ui_state.switch_barrier_active()
+                        && ui_state.take_pending_sync()
+                    {
                         crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
                     }
                 } else if outcome.completed_refresh
                     && outcome.queued_switch_token.is_none()
+                    && !ui_state.switch_barrier_active()
                     && ui_state.take_pending_sync()
                 {
-                    // A refresh retained behind this one runs now.
+                    // A refresh retained behind this one runs now,
+                    // unless a switch/restore owns the barrier.
                     crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
                 }
                 if let Some(token) = outcome.queued_switch_token {

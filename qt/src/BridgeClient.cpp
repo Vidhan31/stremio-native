@@ -562,9 +562,14 @@ QString BridgeClient::ping(const QString& message) {
 void BridgeClient::startSession() {
     {
         const QMutexLocker lock(&m_impl->sessionMutex);
-        if (m_impl->session.has_value()) {
+        if (m_impl->session.has_value() || m_sessionStarting) {
             return;
         }
+        // Marked before any signal is emitted below: a direct-connected
+        // observer reentering startSession() from loadingChanged() or
+        // sessionStateChanged() must see the start already in progress.
+        m_sessionStarting = true;
+        m_startCancelled = false;
     }
 
     m_impl->lastNav.reset();
@@ -581,6 +586,16 @@ void BridgeClient::startSession() {
     {
         const auto previousToken = m_impl->callbackToken;
         auto freshGate = std::make_shared<CallbackGate>(this);
+        {
+            // Preserve the registered image provider across the gate
+            // replacement: it lives on BridgeClient, not on the gate
+            // of the previous session.
+            const QMutexLocker gateLock(&freshGate->imageProviderMutex);
+            freshGate->imageProvider = m_imageProvider;
+            if (m_imageProvider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {
+                m_imageProvider->setAvatarImage(m_impl->lastAuth->avatarImage);
+            }
+        }
         const auto freshToken = registerCallbackGate(freshGate);
         unregisterCallbackGate(previousToken);
         m_impl->callbackGate = std::move(freshGate);
@@ -593,14 +608,41 @@ void BridgeClient::startSession() {
         const auto receiverToken = m_impl->callbackToken;
         auto started = stremio::bridge::start_session(receiverToken);
         const std::optional<float> widthToSync = m_impl->pendingLogicalWidth;
+        bool startCancelled = false;
         {
             const QMutexLocker lock(&m_impl->sessionMutex);
-            m_impl->session.emplace(std::move(started));
+            startCancelled = m_startCancelled;
+            if (!startCancelled) {
+                m_impl->session.emplace(std::move(started));
+            }
+            m_sessionStarting = false;
+            m_startCancelled = false;
+        }
+        if (startCancelled) {
+            // shutdownSession() ran reentrantly while startup was in
+            // flight (before any handle existed to shut down): tear
+            // down the just-started session instead of publishing it.
+            m_impl->callbackGate->alive.store(false, std::memory_order_release);
+            try {
+                stremio::bridge::shutdown_session(std::move(started));
+            } catch (const std::exception&) { }
+            m_loading = false;
+            m_sessionReady = false;
+            m_sessionShutDown = true;
+            m_sessionStatus = QStringLiteral("Session stopped");
+            emit loadingChanged();
+            emit sessionStateChanged();
+            return;
         }
         if (widthToSync.has_value()) {
             withSession([width = *widthToSync](const auto& session) { session.set_logical_width(width); });
         }
     } catch (const std::exception& error) {
+        {
+            const QMutexLocker lock(&m_impl->sessionMutex);
+            m_sessionStarting = false;
+            m_startCancelled = false;
+        }
         m_loading = false;
         m_sessionReady = false;
         m_sessionShutDown = true;
@@ -617,6 +659,11 @@ void BridgeClient::shutdownSession() {
     {
         const QMutexLocker lock(&m_impl->sessionMutex);
         if (!m_impl->session.has_value()) {
+            if (m_sessionStarting) {
+                // No handle exists yet; the in-flight startSession()
+                // checks this flag before publishing its handle.
+                m_startCancelled = true;
+            }
             if (!m_sessionShutDown) {
                 m_sessionReady = false;
                 m_sessionShutDown = true;
@@ -690,6 +737,9 @@ void BridgeClient::setLogicalWidth(float width) {
 }
 
 void BridgeClient::setImageProvider(StremioImageProvider* provider) {
+    // Retained on BridgeClient so startSession() can initialize each
+    // fresh callback gate with it.
+    m_imageProvider = provider;
     const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
     m_impl->callbackGate->imageProvider = provider;
     if (provider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {

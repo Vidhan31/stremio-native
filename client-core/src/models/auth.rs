@@ -423,10 +423,18 @@ impl AuthController {
         // attempt is still running the logout itself is deferred until
         // the attempt settles observably; dispatching it now would let
         // the old attempt's late result complete an identical retry.
-        let cancelled = self.ui_state.cancel_auth_attempt();
+        // Atomic cancel+register: a completion settling between a
+        // separate cancel and registration would strand the deferred
+        // flag and skip this logout entirely.
+        let deferred = self.ui_state.cancel_auth_attempt_and_defer_logout();
         self.ui_state.set_guest_mode(false);
-        if cancelled.is_some() {
-            self.ui_state.request_logout_on_auth_settle();
+        if deferred {
+            self.ui.emit(UiEvent::LoggedOut);
+            return;
+        }
+        if self.ui_state.take_logout_dispatched_on_auth_settle() {
+            // The attempt settled successfully in the meantime and
+            // its handler already dispatched the logout.
             self.ui.emit(UiEvent::LoggedOut);
             return;
         }

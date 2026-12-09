@@ -235,6 +235,10 @@ impl ProfileController {
 
         tokio::spawn(async move {
             let _switch_guard = switch_lock.lock().await;
+            // Generation this selection armed (if it got that far):
+            // the failure path below may only release its own barrier,
+            // never a still-running earlier switch's.
+            let mut armed_generation: Option<u64> = None;
             let result = async {
                 let previous_id = profiles::active_profile_id().await?;
                 if previous_id == target_id {
@@ -262,9 +266,11 @@ impl ProfileController {
                 // the still-installed outgoing account, because its
                 // storage writes would resolve under the target scope.
                 let generation = ui_state.arm_switch_barrier();
+                armed_generation = Some(generation);
                 profiles::set_active_profile(&target_id).await?;
-                secure_settings::commit_prepared_profile(prepared_secure);
-                core_env::set_active_profile_scope(target_id.as_str());
+                // Secrets commit + scope write under the transition
+                // lock, serialized against failed-switch rollback.
+                ui_state.commit_prepared_profile_scope(prepared_secure, target_id.as_str());
                 if let Err(error) = download_manager.pause_profile(previous_id.as_str()).await {
                     tracing::warn!(%error, "could not pause every previous-profile download");
                 }
@@ -341,6 +347,7 @@ impl ProfileController {
                             Some(previous_id.as_str().to_owned()),
                         );
                     }
+                    let mut tokenless_logout_deferred = false;
                     match token {
                         Some(token) => {
                             // Serialize behind any in-flight user pull (e.g. a
@@ -367,15 +374,21 @@ impl ProfileController {
                             // will resolve it, and the generation check
                             // inside keeps a newer switch's ticket safe.
                             ui_state.begin_tokenless_profile_selection(target_id.as_str());
-                            if cancelled_auth.is_some() {
-                                // A cancelled login is still running in core and
-                                // logout does not abort it: dispatching Logout now
-                                // would suppress its completion and let a later
-                                // identical retry be completed by the old attempt.
-                                // The event loop dispatches the logout (and the
-                                // add-on pull below) once the attempt settles.
-                                ui_state.request_logout_on_auth_settle();
-                            } else {
+                            // A cancelled login still running in core must
+                            // settle before the logout: dispatching Logout
+                            // now would suppress its completion and let a
+                            // later identical retry be completed by the old
+                            // attempt. Registration is atomic against the
+                            // attempt's settlement — if it already settled
+                            // after the cancel above, deferring would strand
+                            // a flag no completion consumes, so dispatch the
+                            // guest logout immediately instead, unless the
+                            // settle handler already dispatched one.
+                            tokenless_logout_deferred = cancelled_auth.is_some()
+                                && ui_state.defer_logout_until_auth_settles();
+                            if !tokenless_logout_deferred
+                                && !ui_state.take_logout_dispatched_on_auth_settle()
+                            {
                                 runtime.dispatch(RuntimeAction {
                                     field: None,
                                     action: Action::Ctx(ActionCtx::Logout),
@@ -384,11 +397,13 @@ impl ProfileController {
                         }
                     }
                     if !has_token {
-                        // Logout was dispatched first (or deferred until a
-                        // cancelled auth attempt settles), so core installs the
-                        // default profile before processing this pull; its
-                        // completion settles the add-on loading state.
-                        if ui_state.arm_profile_addons_pull(None) && cancelled_auth.is_none() {
+                        // Logout was dispatched first (by this branch or by
+                        // the cancelled attempt's settle handler) or is
+                        // deferred until that attempt settles, so core
+                        // installs the default profile before processing
+                        // this pull; its completion settles the add-on
+                        // loading state.
+                        if ui_state.arm_profile_addons_pull(None) && !tokenless_logout_deferred {
                             runtime.dispatch(RuntimeAction {
                                 field: Some(AppModelField::Ctx),
                                 action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -406,13 +421,14 @@ impl ProfileController {
                     maybe_flush_pending_credential_deletes();
                 }
                 Err(error) => {
-                    // Release a barrier armed before the failure point
-                    // (selection/scope persistence); a no-op when the
-                    // failure happened before arming. Profile
-                    // selection is serialized, so this releases only
-                    // this switch's marker.
-                    ui_state.release_switch_pending();
-                    ui_state.end_auth_projection_barrier_current();
+                    // Release only the barrier this selection armed,
+                    // and only if it armed one: failing before arming
+                    // (e.g. a wrong PIN for a later profile) must not
+                    // clear an earlier switch's still-active barrier.
+                    if let Some(generation) = armed_generation {
+                        ui_state.release_switch_pending_for(generation);
+                        ui_state.end_auth_projection_barrier_for(generation);
+                    }
                     ui.emit(UiEvent::ProfilePickerState {
                         open: true,
                         error: error.to_string(),
@@ -477,9 +493,16 @@ impl ProfileController {
                     profiles::ProfilePinUpdate::Keep
                 };
                 profiles::validate_profile_edit(&name, pin_update)?;
-                profiles::authorize_owner_pin(&owner_pin, &limiter).await?;
+                // Deferred enrollment: if no owner has a PIN yet, the
+                // supplied PIN becomes the enrollment candidate, but
+                // it is committed only after the edit succeeds — a
+                // rejected edit (e.g. demoting the last owner) must
+                // not leave a newly enrolled PIN behind.
+                let authorization =
+                    profiles::authorize_owner_pin_deferred(&owner_pin, &limiter).await?;
                 profiles::update_profile_with_pin(&profile_id, &name, role, None, pin_update)
                     .await?;
+                authorization.commit(&owner_pin).await?;
                 Ok(())
             }
             .await;
@@ -1693,6 +1716,10 @@ impl WindowController {
             }
             return;
         }
+        // Consume any retained flag this direct dispatch satisfies
+        // (e.g. retained through a failed rollback); a failed claim
+        // inside the dispatch re-retains it.
+        let _ = self.ui_state.take_pending_sync();
         dispatch_sync_now_actions(&self.runtime, &self.ui_state);
     }
 

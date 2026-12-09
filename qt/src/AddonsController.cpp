@@ -472,8 +472,24 @@ void AddonsController::handleCommunityAddonsLoading() {
 
 void AddonsController::handleCommunityAddonsLoaded(const QVector<AddonItemEntry>& items, bool hasNextPage, bool append,
                                                    std::uint64_t revision) {
-    if (!stremio::bridge::community_addons_revision_is_current(revision) ||
-        m_communityRequestedFilters != communityFilterValues()) {
+    if (!stremio::bridge::community_addons_revision_is_current(revision)) {
+        // Superseded by a newer request; its completion settles the
+        // pending flags.
+        return;
+    }
+    if (m_communityRequestedFilters != communityFilterValues()) {
+        // The view moved on (source/query changed) while this request
+        // was in flight, but no newer community request superseded it:
+        // settle its pending flags here or pagination stays blocked
+        // for the rest of the session. Its rows belong to the old
+        // view, so they are not applied.
+        if (append) {
+            m_communityAppendPending = false;
+        } else {
+            m_communityRequestPending = false;
+            m_communityLoading = false;
+        }
+        emit communityStateChanged();
         return;
     }
     m_communityFetchedOnce = true;
@@ -502,8 +518,16 @@ void AddonsController::handleCommunityAddonsLoaded(const QVector<AddonItemEntry>
 }
 
 void AddonsController::handleCommunityAddonsUnavailable(const QString& message, std::uint64_t revision) {
-    if (!stremio::bridge::community_addons_revision_is_current(revision) ||
-        m_communityRequestedFilters != communityFilterValues()) {
+    if (!stremio::bridge::community_addons_revision_is_current(revision)) {
+        return;
+    }
+    if (m_communityRequestedFilters != communityFilterValues()) {
+        // Same settlement as the loaded path: the in-flight request is
+        // done, only its view is stale.
+        m_communityLoading = false;
+        m_communityRequestPending = false;
+        m_communityAppendPending = false;
+        emit communityStateChanged();
         return;
     }
     const bool failedAppend = m_communityAppendPending;
