@@ -303,7 +303,13 @@ impl ProfileController {
                     // Cancel before advancing the generation so a queued pre-switch
                     // model cannot cache the old profile's auth under the new
                     // generation (the projection is suppressed while cancelled).
+                    // The projection barrier is armed unconditionally: with no
+                    // auth attempt pending there is no cancelled barrier, and a
+                    // queued update could otherwise cache the outgoing
+                    // profile's identical email/avatar under the new generation
+                    // and suppress the target profile's projection.
                     let cancelled_auth = ui_state.cancel_auth_attempt();
+                    ui_state.begin_auth_projection_barrier();
                     ui_state.advance_profile_generation();
                     ui_state.begin_profile_addons_sync();
                     ui.emit(UiEvent::ProfileSwitchedCleanup);
@@ -335,7 +341,11 @@ impl ProfileController {
                             // no request identity on completion, so the queued
                             // pull is dispatched by the event loop only once
                             // the in-flight completion has been consumed.
-                            if ui_state.try_claim_switch_user_pull(token.clone(), generation) {
+                            if ui_state.try_claim_switch_user_pull(
+                                token.clone(),
+                                generation,
+                                target_id.as_str(),
+                            ) {
                                 runtime.dispatch(RuntimeAction {
                                     field: None,
                                     action: Action::Ctx(ActionCtx::PullUserFromAPI {
@@ -345,21 +355,28 @@ impl ProfileController {
                             }
                         }
                         None => {
-                            runtime.dispatch(RuntimeAction {
-                                field: None,
-                                action: Action::Ctx(ActionCtx::Logout),
-                            });
+                            if cancelled_auth.is_some() {
+                                // A cancelled login is still running in core and
+                                // logout does not abort it: dispatching Logout now
+                                // would suppress its completion and let a later
+                                // identical retry be completed by the old attempt.
+                                // The event loop dispatches the logout (and the
+                                // add-on pull below) once the attempt settles.
+                                ui_state.request_logout_on_auth_settle();
+                            } else {
+                                runtime.dispatch(RuntimeAction {
+                                    field: None,
+                                    action: Action::Ctx(ActionCtx::Logout),
+                                });
+                            }
                         }
                     }
-                    drop(cancelled_auth);
                     if !has_token {
-                        // Logout was dispatched first, so core installs the
+                        // Logout was dispatched first (or deferred until a
+                        // cancelled auth attempt settles), so core installs the
                         // default profile before processing this pull; its
-                        // completion settles the add-on loading state. The
-                        // cancelled auth barrier stays held until core's
-                        // logout confirmation retires it in the event loop,
-                        // so no retry can overlap the logout.
-                        if ui_state.arm_profile_addons_pull() {
+                        // completion settles the add-on loading state.
+                        if ui_state.arm_profile_addons_pull(None) && cancelled_auth.is_none() {
                             runtime.dispatch(RuntimeAction {
                                 field: Some(AppModelField::Ctx),
                                 action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -1639,16 +1656,20 @@ impl WindowController {
         // refresh (tokenless) pull from the switch pull when local profiles
         // share an account. Retain the request instead of dropping it; the
         // event loop runs it against the current profile once the switch
-        // resolves. The focus-sync debounce only advances when a refresh
-        // actually starts (see `dispatch_sync_now_actions`).
-        if self.ui_state.post_user_pull_sync_pending() {
+        // resolves. The barrier also covers a failed switch's scope
+        // restoration, so the refresh cannot dispatch against the target
+        // profile's scope while the outgoing account is installed. The
+        // focus-sync debounce only advances when a refresh actually starts
+        // (see `dispatch_sync_now_actions`).
+        if self.ui_state.switch_barrier_active() {
             self.ui_state.request_pending_sync();
             // The switch may have resolved between the check above and
             // retaining the request, in which case the event loop's
             // deferred-refresh handling already ran and will not see this
-            // flag. Re-check: if the ticket is gone, take the retained flag
-            // and dispatch now; otherwise leave it for the event loop.
-            if !self.ui_state.post_user_pull_sync_pending() && self.ui_state.take_pending_sync() {
+            // flag. Re-check: if the barrier is gone, take the retained flag
+            // and dispatch now; otherwise leave it for the event loop (or
+            // the restoration completion) to replay.
+            if !self.ui_state.switch_barrier_active() && self.ui_state.take_pending_sync() {
                 dispatch_sync_now_actions(&self.runtime, &self.ui_state);
             }
             return;
@@ -1702,9 +1723,12 @@ pub(crate) fn dispatch_sync_now_actions(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: &AppUiState,
 ) {
-    let has_auth = runtime
-        .model()
-        .is_ok_and(|model| model.ctx.profile.auth.is_some());
+    let (has_auth, auth_key) = runtime.model().map_or((false, None), |model| {
+        (
+            model.ctx.profile.auth.is_some(),
+            model.ctx.profile.auth_key().cloned(),
+        )
+    });
     // Serialize user pulls behind the one in-flight pull: when busy, retain
     // the whole refresh instead of dispatching; the event loop replays it
     // once the in-flight completion is consumed.
@@ -1713,7 +1737,7 @@ pub(crate) fn dispatch_sync_now_actions(
         return;
     }
     ui_state.mark_sync_started();
-    let claim_addon_pull = ui_state.try_claim_standalone_addon_pull();
+    let claim_addon_pull = ui_state.try_claim_standalone_addon_pull(auth_key);
     for action in [
         claim_addon_pull.then_some(ActionCtx::PullAddonsFromAPI),
         has_auth.then_some(ActionCtx::PullUserFromAPI { token: None }),
@@ -2149,7 +2173,11 @@ impl AppSession {
         // for a guest core answers the pull synchronously with its official
         // add-ons, so every path settles through the pull's completion.
         ui_state.begin_profile_addons_sync();
-        if ui_state.arm_profile_addons_pull() {
+        let startup_auth_key = runtime
+            .model()
+            .ok()
+            .and_then(|model| model.ctx.profile.auth_key().cloned());
+        if ui_state.arm_profile_addons_pull(startup_auth_key) {
             runtime.dispatch(RuntimeAction {
                 field: Some(AppModelField::Ctx),
                 action: Action::Ctx(ActionCtx::PullAddonsFromAPI),

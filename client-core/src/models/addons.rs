@@ -129,7 +129,11 @@ async fn persist_addon_reorder(task: AddonReorderPersistTask) {
         Ok(APIResult::Ok(_)) => {
             // Serialized behind any in-flight pull; when busy the pull is
             // queued and dispatched by the event loop on its completion.
-            if ui_state.try_claim_standalone_addon_pull() {
+            let claim_key = runtime
+                .model()
+                .ok()
+                .and_then(|model| model.ctx.profile.auth_key().cloned());
+            if ui_state.try_claim_standalone_addon_pull(claim_key) {
                 runtime.dispatch(RuntimeAction {
                     field: None,
                     action: Action::Ctx(ActionCtx::PullAddonsFromAPI),

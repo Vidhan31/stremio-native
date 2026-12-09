@@ -418,9 +418,18 @@ impl AuthController {
         // The cancelled attempt's barrier stays held until the event loop
         // processes core's logout confirmation, so an identical retry
         // cannot be dispatched (and have its result discarded by core)
-        // before the logout that invalidated the cancelled attempt.
-        let _ = self.ui_state.cancel_auth_attempt();
+        // before the logout that invalidated the cancelled attempt. Core
+        // does not abort the attempt's future on logout, so while an
+        // attempt is still running the logout itself is deferred until
+        // the attempt settles observably; dispatching it now would let
+        // the old attempt's late result complete an identical retry.
+        let cancelled = self.ui_state.cancel_auth_attempt();
         self.ui_state.set_guest_mode(false);
+        if cancelled.is_some() {
+            self.ui_state.request_logout_on_auth_settle();
+            self.ui.emit(UiEvent::LoggedOut);
+            return;
+        }
         tokio::spawn(async move {
             rt.dispatch(RuntimeAction {
                 field: None,

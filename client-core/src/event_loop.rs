@@ -935,6 +935,14 @@ fn auth_update_for_projection(
     ui_state: &AppUiState,
     last_auth_projection: &mut Option<(u64, String, Option<String>)>,
 ) -> Option<(String, Option<String>)> {
+    // While a profile switch is resolving, core may still show the
+    // outgoing profile under the new generation: never cache that as the
+    // new generation's projection, or the target profile's identical
+    // email/avatar would be suppressed as already emitted. The barrier
+    // is armed even when no auth attempt is pending.
+    if ui_state.auth_projection_barrier_active() {
+        return None;
+    }
     if projection
         .as_ref()
         .is_some_and(|(email, _)| !email.is_empty())
@@ -970,14 +978,28 @@ fn handle_cancelled_auth_completion(
 ) {
     if ui_state.has_cancelled_auth() {
         // The barrier attempt's own completion arrived; settle it without
-        // retiring a phantom late completion.
-        if logout_on_settle {
+        // retiring a phantom late completion. A logout requested while
+        // the attempt ran was deferred until now: core still had this
+        // attempt as its loading request, so dispatching logout earlier
+        // would have suppressed its completion and let an identical
+        // retry be completed by this attempt's late result.
+        let deferred_logout = ui_state.take_logout_on_auth_settle();
+        if logout_on_settle || deferred_logout {
             runtime.dispatch(RuntimeAction {
                 field: None,
                 action: Action::Ctx(ActionCtx::Logout),
             });
         }
         ui_state.settle_cancelled_auth(auth_request);
+        // Guest profile pull claimed behind the deferred logout: core
+        // processes the logout first, so the pull reads the default
+        // profile exactly as an immediate dispatch would have.
+        if deferred_logout && ui_state.armed_addon_pull_in_flight() {
+            runtime.dispatch(RuntimeAction {
+                field: Some(crate::app_model::AppModelField::Ctx),
+                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+            });
+        }
     }
     // A retired attempt never triggers another Authenticate dispatch: its
     // logout was already dispatched when it was retired, and a live pending
@@ -989,36 +1011,48 @@ fn handle_cancelled_auth_completion(
 /// is restored synchronously, before any deferred refresh is dispatched
 /// against the still-installed outgoing account; the persisted active
 /// profile and cached secrets follow on a spawned task guarded by the
-/// switch generation so a newer switch cannot be clobbered.
+/// switch generation so a newer switch cannot be clobbered. The switch
+/// barrier stays active until that task finishes, and a manual refresh
+/// retained meanwhile is replayed against the restored profile.
 fn restore_previous_profile_scope(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: &Arc<AppUiState>,
     previous_profile_id: String,
     generation: u64,
 ) {
     core_env::set_active_profile_scope(previous_profile_id.clone());
+    ui_state.begin_profile_restore(generation);
+    let runtime = Arc::clone(runtime);
     let ui_state = Arc::clone(ui_state);
     tokio::spawn(async move {
-        if ui_state.profile_generation() != generation {
-            return;
-        }
-        if let Ok(previous) = crate::profiles::ProfileId::parse(previous_profile_id.clone())
-            && let Err(error) = crate::profiles::set_active_profile(&previous).await
-        {
-            tracing::warn!(%error, "could not restore previous active profile");
-        }
-        if ui_state.profile_generation() != generation {
-            return;
-        }
-        match crate::secure_settings::prepare_profile(&previous_profile_id, None).await {
-            Ok(prepared) => {
-                if ui_state.profile_generation() == generation {
-                    crate::secure_settings::commit_prepared_profile(prepared);
-                    core_env::set_active_profile_scope(previous_profile_id);
+        if ui_state.profile_generation() == generation {
+            if let Ok(previous) = crate::profiles::ProfileId::parse(previous_profile_id.clone())
+                && let Err(error) = crate::profiles::set_active_profile(&previous).await
+            {
+                tracing::warn!(%error, "could not restore previous active profile");
+            }
+            if ui_state.profile_generation() == generation {
+                match crate::secure_settings::prepare_profile(&previous_profile_id, None).await {
+                    Ok(prepared) => {
+                        if ui_state.profile_generation() == generation {
+                            crate::secure_settings::commit_prepared_profile(prepared);
+                            core_env::set_active_profile_scope(previous_profile_id);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not restore previous profile secrets");
+                    }
                 }
             }
-            Err(error) => {
-                tracing::warn!(%error, "could not restore previous profile secrets");
-            }
+        }
+        ui_state.end_profile_restore(generation);
+        // Replay a refresh retained while restoration ran, unless a
+        // newer switch has taken over (its own ticket owns the flag).
+        if ui_state.profile_generation() == generation
+            && !ui_state.switch_barrier_active()
+            && ui_state.take_pending_sync()
+        {
+            crate::app_session::dispatch_sync_now_actions(&runtime, &ui_state);
         }
     });
 }
@@ -1059,13 +1093,17 @@ fn handle_core_event(
                         action: Action::Ctx(action),
                     });
                 }
-                // The outgoing account's in-flight pull will be discarded
-                // by core now that this account is installed, without a
-                // completion. Replace its claim and any queued standalone
-                // pull with one claimed pull for this profile, then dispatch
-                // it: only now is the target account installed, so the pull
-                // reads that account's key instead of the outgoing one.
-                if ui_state.replace_inflight_addon_pull_with_profile() {
+                // The outgoing account's in-flight pull is superseded now
+                // that this account is installed. Core discards its result
+                // only when the account key changed; with the same key its
+                // completion is still coming and must be consumed as
+                // retired before the profile pull dispatches (see
+                // `replace_inflight_addon_pull_with_profile`).
+                let target_key = runtime
+                    .model()
+                    .ok()
+                    .and_then(|model| model.ctx.profile.auth_key().cloned());
+                if ui_state.replace_inflight_addon_pull_with_profile(target_key) {
                     runtime.dispatch(RuntimeAction {
                         field: Some(crate::app_model::AppModelField::Ctx),
                         action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -1106,15 +1144,25 @@ fn handle_core_event(
             }
         }
         Event::UserLoggedOut { .. } => {
-            // Core confirming the logout is what releases a cancelled
-            // auth attempt's barrier and invalidates any in-flight add-on
-            // pull under the outgoing account.
+            // A guest profile switch resolves here: its auth projection
+            // may be cached again. A cancelled auth attempt is retired
+            // into the FIFO queue rather than forgotten (logout does not
+            // abort its core future), and a retired attempt is no longer
+            // dropped sight-unseen: its late completion, if core emits
+            // one, is consumed as cancelled ahead of an identical retry.
+            ui_state.end_auth_projection_barrier_current();
             if ui_state.has_cancelled_auth() {
                 ui_state.retire_cancelled_auth();
-            } else {
-                ui_state.invalidate_retired_auth();
             }
-            if ui_state.invalidate_inflight_addon_pull().is_some() {
+            let current_key = runtime
+                .model()
+                .ok()
+                .and_then(|model| model.ctx.profile.auth_key().cloned());
+            if ui_state
+                .invalidate_inflight_addon_pull(current_key.clone())
+                .is_some()
+            {
+                ui_state.note_addon_pull_dispatched(current_key);
                 runtime.dispatch(RuntimeAction {
                     field: Some(crate::app_model::AppModelField::Ctx),
                     action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -1191,18 +1239,22 @@ fn handle_core_event(
                 // a refresh that started before the switch fails against the
                 // still-installed outgoing account and says nothing about
                 // the switch pull still to come.
-                let outcome = ui_state.consume_user_pull_failure();
+                //
                 // The switch failed, so the target account was never
                 // installed while the local scope already points at the
-                // target profile. Restore the previous profile and scope
-                // before anything below (board projection, retained
-                // refresh) reads or writes scoped storage.
-                if let (Some(previous_id), Some(generation)) = (
-                    outcome.previous_profile_id.clone(),
-                    outcome.resolved_switch_generation,
-                ) {
-                    restore_previous_profile_scope(ui_state, previous_id, generation);
+                // target profile. Peek the rollback target from the
+                // in-flight switch pull and restore the previous profile
+                // and scope *before* consuming the ticket: consuming first
+                // would lift the switch barrier while the scope still
+                // points at the target, letting a concurrent refresh
+                // dispatch against the wrong scope. The barrier then
+                // stays active until the async restoration finishes.
+                if let Some((previous_id, generation)) =
+                    ui_state.pending_switch_failure_restore_target()
+                {
+                    restore_previous_profile_scope(runtime, ui_state, previous_id, generation);
                 }
+                let outcome = ui_state.consume_user_pull_failure();
                 // The pulled account was not installed, so no deferred sync may follow.
                 // Settle the add-on loading state here: no add-on pull will be
                 // dispatched for an account that was never installed.
@@ -1282,6 +1334,11 @@ fn handle_addon_pull_completion(
     // A pull queued behind this one was claimed by the consumption;
     // dispatch it now that the prior completion has been consumed.
     if outcome.queued_pull.is_some() {
+        let dispatched_key = runtime
+            .model()
+            .ok()
+            .and_then(|model| model.ctx.profile.auth_key().cloned());
+        ui_state.note_addon_pull_dispatched(dispatched_key);
         runtime.dispatch(RuntimeAction {
             field: Some(crate::app_model::AppModelField::Ctx),
             action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -1399,7 +1456,11 @@ mod tests {
             addon_details: stremio_core::models::addon_details::AddonDetails::default(),
             streaming_server,
         };
-        let (runtime, _rx) = Runtime::<core_env::DesktopEnv, _>::new(model, vec![], 16);
+        let (runtime, rx) = Runtime::<core_env::DesktopEnv, _>::new(model, vec![], 16);
+        // Keep the receiver open for the test's lifetime: handlers under
+        // test dispatch actions whose processing emits events, and the
+        // runtime panics when emitting to a disconnected channel.
+        std::mem::forget(rx);
         Arc::new(runtime)
     }
 
@@ -1441,7 +1502,7 @@ mod tests {
             &ui_state,
         );
         assert!(ui_state.profile_addons_sync_pending());
-        ui_state.arm_profile_addons_pull();
+        ui_state.arm_profile_addons_pull(None);
         handle_core_event(
             &Event::AddonsPulledFromAPI {
                 transport_urls: vec![],
@@ -1475,7 +1536,7 @@ mod tests {
         let ui_state = Arc::new(AppUiState::new());
         let runtime = test_runtime_with_selected_board();
         ui_state.begin_profile_addons_sync();
-        ui_state.arm_profile_addons_pull();
+        ui_state.arm_profile_addons_pull(None);
 
         handle_core_event(
             &Event::Error {
@@ -1683,9 +1744,11 @@ mod tests {
         let generation = ui_state.advance_profile_generation();
         ui_state.begin_profile_addons_sync();
         ui_state.begin_post_user_pull_sync(generation, None, None);
-        assert!(
-            ui_state.try_claim_switch_user_pull(AuthKey("switch-token".to_owned()), generation)
-        );
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("switch-token".to_owned()),
+            generation,
+            "target-profile"
+        ));
 
         handle_core_event(
             &Event::Error {
@@ -1774,6 +1837,229 @@ mod tests {
             ),
             Some(projection)
         );
+    }
+
+    #[test]
+    fn delayed_retired_failure_does_not_complete_identical_retry() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        let runtime = test_runtime();
+        let auth_request = AuthRequest::Login {
+            email: "viewer@example.com".to_owned(),
+            password: "secret".to_owned(),
+            facebook: false,
+        };
+        assert!(ui_state.begin_auth(auth_request.clone()));
+        let _ = ui_state.cancel_auth_attempt();
+        // Barrier released (logout confirmation) while the earlier
+        // attempt still runs in core; an identical retry begins.
+        ui_state.finish_cancelled_auth(&auth_request);
+        assert!(ui_state.begin_auth(auth_request.clone()));
+
+        // The earlier attempt's delayed failure arrives first: it must
+        // not surface as the retry's error nor clear the retry.
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::Env(EnvError::Fetch("timed out".to_owned())),
+                source: Box::new(Event::UserAuthenticated {
+                    auth_request: auth_request.clone(),
+                }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+        assert_eq!(ui_state.pending_auth_request(), Some(auth_request.clone()));
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(recorded.is_empty());
+        }
+
+        // The retry's own success completes it.
+        handle_core_event(
+            &Event::UserAuthenticated { auth_request },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+        assert_eq!(ui_state.pending_auth_request(), None);
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(recorded.is_empty());
+    }
+
+    #[test]
+    fn deferred_logout_dispatches_only_after_cancelled_attempt_settles() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        let runtime = test_runtime();
+        let auth_request = AuthRequest::Login {
+            email: "viewer@example.com".to_owned(),
+            password: "secret".to_owned(),
+            facebook: false,
+        };
+        assert!(ui_state.begin_auth(auth_request.clone()));
+        let _ = ui_state.cancel_auth_attempt();
+        ui_state.request_logout_on_auth_settle();
+
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::Env(EnvError::Fetch("timed out".to_owned())),
+                source: Box::new(Event::UserAuthenticated {
+                    auth_request: auth_request.clone(),
+                }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+
+        // The cancelled failure consumed the deferred logout request and
+        // settled the barrier; an identical retry may now begin safely.
+        assert!(!ui_state.take_logout_on_auth_settle());
+        assert!(ui_state.begin_auth(auth_request));
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(recorded.is_empty());
+    }
+
+    #[test]
+    fn auth_projection_not_cached_under_new_generation_during_switch() {
+        use stremio_core::types::profile::UserId;
+
+        let ui_state = AppUiState::new();
+        let projection = (
+            "viewer@example.com".to_owned(),
+            Some("https://example.com/avatar.png".to_owned()),
+        );
+        let mut last_auth_projection = None;
+
+        assert_eq!(
+            super::auth_update_for_projection(
+                ui_state.profile_generation(),
+                Some(projection.clone()),
+                &ui_state,
+                &mut last_auth_projection,
+            ),
+            Some(projection.clone())
+        );
+
+        // Profile switch with no auth attempt pending: the barrier is
+        // armed before the generation advances, so a queued pre-switch
+        // update showing the outgoing profile (identical email/avatar)
+        // is neither emitted nor cached under the new generation.
+        ui_state.begin_auth_projection_barrier();
+        let generation = ui_state.advance_profile_generation();
+        assert_eq!(
+            super::auth_update_for_projection(
+                generation,
+                Some(projection.clone()),
+                &ui_state,
+                &mut last_auth_projection,
+            ),
+            None
+        );
+        assert_eq!(
+            last_auth_projection,
+            Some((0, projection.0.clone(), projection.1.clone()))
+        );
+
+        // The switch resolves; the target profile's identical projection
+        // is emitted instead of being suppressed by the stale cache.
+        let target_uid = Some(UserId("target-user".to_owned()));
+        ui_state.begin_post_user_pull_sync(generation, target_uid.clone(), None);
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("switch-token".to_owned()),
+            generation,
+            "target-profile"
+        ));
+        let _ = ui_state.consume_user_pull_success(&target_uid);
+        assert_eq!(
+            super::auth_update_for_projection(
+                generation,
+                Some(projection.clone()),
+                &ui_state,
+                &mut last_auth_projection,
+            ),
+            Some(projection.clone())
+        );
+        assert_eq!(
+            super::auth_update_for_projection(
+                generation,
+                Some(projection),
+                &ui_state,
+                &mut last_auth_projection,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn late_outgoing_addon_completion_after_claim_replacement_does_not_settle_sync() {
+        let _board_guard = BOARD_SYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::models::board::clear_sync_state();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        let runtime = test_runtime_with_selected_board();
+        let uid = runtime.model().expect("model read").ctx.profile.uid();
+
+        // Outgoing standalone pull in flight (guest: no auth key). The
+        // switch's own sync begins behind it.
+        assert!(ui_state.try_claim_standalone_addon_pull(None));
+        ui_state.begin_profile_addons_sync();
+        assert!(!ui_state.arm_profile_addons_pull(None));
+
+        let generation = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(
+            generation,
+            uid.clone(),
+            Some("previous-profile".to_owned()),
+        );
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("switch-token".to_owned()),
+            generation,
+            "target-profile"
+        ));
+
+        handle_core_event(&Event::UserPulledFromAPI { uid }, &runtime, &ui, &ui_state);
+        // Same key (guest), so core still emits the outgoing pull's
+        // completion: the profile pull is queued behind it, not settled.
+        assert!(ui_state.profile_addons_sync_pending());
+
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::Env(EnvError::Fetch("offline".to_owned())),
+                source: Box::new(Event::AddonsPulledFromAPI {
+                    transport_urls: vec![],
+                }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+        assert!(ui_state.profile_addons_sync_pending());
+        assert!(!ui_state.profile_addons_pull_completed());
+
+        handle_core_event(
+            &Event::AddonsPulledFromAPI {
+                transport_urls: vec![],
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+        );
+        // The replacement pull's success completes through the board
+        // sync, which settles the profile sync.
+        assert!(!ui_state.profile_addons_sync_pending());
     }
 
     #[test]

@@ -514,7 +514,7 @@ mod tests {
 
         // The pull completed, but the old empty plan must not complete
         // until it reflects the refreshed add-ons.
-        assert!(ui_state.arm_profile_addons_pull());
+        assert!(ui_state.arm_profile_addons_pull(None));
         let outcome = ui_state.consume_addon_pull_completion(true);
         assert!(outcome.board_sync_needed);
         assert!(!first_sync_complete(&board, &ui_state, false));
