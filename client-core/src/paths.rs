@@ -126,6 +126,11 @@ pub fn initialize() -> Result<&'static AppPaths> {
         .ok_or_else(|| anyhow!("application path registry could not be initialized"))
 }
 
+#[cfg(test)]
+pub fn initialize_for_test(root: PathBuf) {
+    let _ = APP_PATHS.set(AppPaths::from_root(root));
+}
+
 pub fn get() -> &'static AppPaths {
     APP_PATHS
         .get()

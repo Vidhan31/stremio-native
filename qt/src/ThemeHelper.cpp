@@ -1,6 +1,9 @@
 #include "ThemeHelper.h"
 
 #include <QByteArray>
+#include <QtMath>
+
+#include <algorithm>
 
 using namespace Qt::StringLiterals;
 
@@ -31,6 +34,14 @@ QString encodeMediaImageUrl(const QString& rawUrl) {
 QUrl ThemeHelper::mediaImageUrl(const QString& rawUrl) const {
     const QString url = encodeMediaImageUrl(rawUrl);
     return url.isEmpty() ? QUrl {} : QUrl(url);
+}
+
+int ThemeHelper::cappedLogicalSize(int logicalSize, qreal dpr, int maxPhysicalPixels) const {
+    qreal logical = logicalSize;
+    if (maxPhysicalPixels > 0) {
+        logical = std::min(logical, maxPhysicalPixels / std::clamp(dpr, qreal(1.0), qreal(3.0)));
+    }
+    return std::max(1, qFloor(logical));
 }
 
 } // namespace stremio::qt

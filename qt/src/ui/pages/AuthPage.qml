@@ -57,7 +57,9 @@ Rectangle {
         source: "qrc:/qt/qml/Stremio/assets/images/intro-background.png"
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
-        cache: true
+        cache: false
+        sourceSize.width: 1920
+        sourceSize.height: 1080
         opacity: status === Image.Ready ? 0.35 : 0.0
     }
 

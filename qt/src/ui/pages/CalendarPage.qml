@@ -383,6 +383,12 @@ Item {
                                             fillMode: Image.PreserveAspectCrop
                                             asynchronous: true
                                             cache: true
+                                            mipmap: false
+                                            sourceSize.width: ThemeHelper.cappedLogicalSize(80, Screen.devicePixelRatio,
+                                                                                            256)
+                                            sourceSize.height: ThemeHelper.cappedLogicalSize(120,
+                                                                                             Screen.devicePixelRatio,
+                                                                                             256)
                                         }
                                     }
                                 }
@@ -532,6 +538,9 @@ Item {
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
                                     cache: true
+                                    mipmap: false
+                                    sourceSize.width: ThemeHelper.cappedLogicalSize(46, Screen.devicePixelRatio, 256)
+                                    sourceSize.height: ThemeHelper.cappedLogicalSize(68, Screen.devicePixelRatio, 256)
                                 }
                             }
 

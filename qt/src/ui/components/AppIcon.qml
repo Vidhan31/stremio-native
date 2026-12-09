@@ -16,11 +16,12 @@ Item {
 
     Image {
         anchors.fill: parent
-        sourceSize.width: appIconRoot.iconSize * 2
-        sourceSize.height: appIconRoot.iconSize * 2
+        sourceSize.width: ThemeHelper.cappedLogicalSize(appIconRoot.iconSize, Screen.devicePixelRatio, 128)
+        sourceSize.height: ThemeHelper.cappedLogicalSize(appIconRoot.iconSize, Screen.devicePixelRatio, 128)
         fillMode: Image.PreserveAspectFit
         asynchronous: false
         cache: true
+        mipmap: false
         smooth: true
         source: appIconRoot.iconName.length > 0 ? ThemeHelper.iconUrl(appIconRoot.iconName, appIconRoot.tintColor) : ""
         Accessible.ignored: true

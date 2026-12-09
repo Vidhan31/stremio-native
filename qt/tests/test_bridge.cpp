@@ -14,18 +14,23 @@
 #include "ThemeHelper.h"
 #include "qt_bridge_cxx/lib.h"
 
+#include <QBuffer>
 #include <QColor>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QMutexLocker>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQmlExtensionPlugin>
 #include <QQuickItem>
+#include <QQuickTextureFactory>
 #include <QQuickWindow>
 #include <QScopedPointer>
 #include <QSignalSpy>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QtTest/QTest>
@@ -34,6 +39,7 @@
 #include <cstdio>
 #include <exception>
 #include <limits>
+#include <memory>
 
 Q_IMPORT_QML_PLUGIN(StremioPlugin)
 
@@ -56,6 +62,218 @@ class BridgeSmokeTest final : public QObject {
 
 private slots:
     void initTestCase() { std::setlocale(LC_NUMERIC, "C"); }
+
+    void themeHelperCappedLogicalSizeCapsPhysicalRequest() {
+        stremio::qt::ThemeHelper helper;
+        // Qt multiplies sourceSize by the device pixel ratio once for
+        // image:// URLs, so the helper returns logical sizes and only
+        // shrinks them when logical * dpr would exceed the physical cap.
+        QCOMPARE(helper.cappedLogicalSize(100, 1.0), 100);
+        QCOMPARE(helper.cappedLogicalSize(100, 2.0), 100);
+        QCOMPARE(helper.cappedLogicalSize(100, 2.0, 512), 100);
+        // 400 logical at 2x would request 800 physical; cap holds it to 512.
+        QCOMPARE(helper.cappedLogicalSize(400, 2.0, 512), 256);
+        // Ratio clamped to 3.0 for the cap computation.
+        QCOMPARE(helper.cappedLogicalSize(400, 3.0, 512), 170);
+        QCOMPARE(helper.cappedLogicalSize(400, 4.0, 512), 170);
+        // Ratio clamped to 1.0 at the low end.
+        QCOMPARE(helper.cappedLogicalSize(400, 0.5, 512), 400);
+        // Degenerate sizes still yield a usable 1px request.
+        QCOMPARE(helper.cappedLogicalSize(0, 2.0, 512), 1);
+    }
+
+    void imageProviderDecodesScalesAndCancelsSafely() {
+        using namespace stremio::qt;
+
+        const auto encodePng = [](const QImage& image) {
+            QBuffer buffer;
+            if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+                return QByteArray {};
+            }
+            return buffer.data();
+        };
+
+        // Opaque PNG -> Format_RGB32 (QQuickDefaultTextureFactory fast path,
+        // no alpha channel so the scene graph can batch it as opaque).
+        {
+            QImage opaque(16, 16, QImage::Format_RGBA8888);
+            opaque.fill(QColor(200, 30, 30, 255));
+            QString error;
+            const QImage decoded = decodeDeliveredImage(true, true, 0, 0, encodePng(opaque), QSize(16, 16), error);
+            QVERIFY2(!decoded.isNull(), qPrintable(error));
+            QVERIFY(decoded.format() == QImage::Format_RGB32);
+            QCOMPARE(decoded.size(), QSize(16, 16));
+        }
+
+        // PNG with real transparency -> Format_ARGB32_Premultiplied.
+        {
+            QImage translucent(16, 16, QImage::Format_RGBA8888);
+            translucent.fill(QColor(30, 200, 30, 128));
+            QString error;
+            const QImage decoded = decodeDeliveredImage(true, true, 0, 0, encodePng(translucent), QSize(16, 16), error);
+            QVERIFY2(!decoded.isNull(), qPrintable(error));
+            QVERIFY(decoded.format() == QImage::Format_ARGB32_Premultiplied);
+        }
+
+        // Decode-time scaling shrinks to the requested size but never upscales.
+        {
+            QImage poster(64, 64, QImage::Format_RGBA8888);
+            poster.fill(QColor(30, 30, 200, 255));
+            const QByteArray png = encodePng(poster);
+
+            QString error;
+            const QImage shrunk = decodeDeliveredImage(true, true, 0, 0, png, QSize(16, 16), error);
+            QVERIFY2(!shrunk.isNull(), qPrintable(error));
+            QCOMPARE(shrunk.size(), QSize(16, 16));
+
+            const QImage unscaled = decodeDeliveredImage(true, true, 0, 0, png, QSize(512, 512), error);
+            QVERIFY2(!unscaled.isNull(), qPrintable(error));
+            QCOMPARE(unscaled.size(), QSize(64, 64));
+        }
+
+        // EXIF orientation that swaps axes: the requested bounds must be
+        // transposed before computing the pre-transform scaled size, so a
+        // width-only request scales the displayed (rotated) image.
+        {
+            const auto encodeJpegWithOrientation = [](const QImage& image, int orientation) {
+                QBuffer buffer;
+                if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "JPEG")) {
+                    return QByteArray {};
+                }
+                const QByteArray jpeg = buffer.data();
+                if (jpeg.size() < 2) {
+                    return QByteArray {};
+                }
+                QByteArray exifPayload;
+                exifPayload.append("Exif\0\0", 6);
+                const int tiffBytes[] = {0x49, 0x49, 0x2A, 0x00, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0};
+                for (const int byte : tiffBytes) {
+                    exifPayload.append(static_cast<char>(byte));
+                }
+                exifPayload.append(static_cast<char>(orientation & 0xFF));
+                exifPayload.append(static_cast<char>((orientation >> 8) & 0xFF));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                const int segmentLength = 2 + exifPayload.size();
+                QByteArray segment;
+                segment.append(static_cast<char>(0xFF));
+                segment.append(static_cast<char>(0xE1));
+                segment.append(static_cast<char>((segmentLength >> 8) & 0xFF));
+                segment.append(static_cast<char>(segmentLength & 0xFF));
+                segment.append(exifPayload);
+                QByteArray result = jpeg.left(2);
+                result.append(segment);
+                result.append(jpeg.mid(2));
+                return result;
+            };
+
+            // Stored 8x4, EXIF orientation 6 (rotate 90 CW): displayed 4x8.
+            QImage stored(8, 4, QImage::Format_RGBA8888);
+            stored.fill(QColor(200, 30, 30, 255));
+            const QByteArray jpeg = encodeJpegWithOrientation(stored, 6);
+            QVERIFY(!jpeg.isEmpty());
+
+            QString error;
+            const QImage widthOnly = decodeDeliveredImage(true, true, 0, 0, jpeg, QSize(2, 0), error);
+            QVERIFY2(!widthOnly.isNull(), qPrintable(error));
+            QCOMPARE(widthOnly.size(), QSize(2, 4));
+
+            // Larger than the displayed size: never upscale, full frame.
+            const QImage unscaled = decodeDeliveredImage(true, true, 0, 0, jpeg, QSize(6, 0), error);
+            QVERIFY2(!unscaled.isNull(), qPrintable(error));
+            QCOMPARE(unscaled.size(), QSize(4, 8));
+        }
+
+        // Extreme aspect ratios must not round a scaled edge down to zero.
+        {
+            QImage wide(64, 1, QImage::Format_RGBA8888);
+            wide.fill(QColor(30, 30, 200, 255));
+            QString error;
+            const QImage shrunk = decodeDeliveredImage(true, true, 0, 0, encodePng(wide), QSize(2, 2), error);
+            QVERIFY2(!shrunk.isNull(), qPrintable(error));
+            QCOMPARE(shrunk.size(), QSize(2, 1));
+        }
+
+        // Raw RGBA fallback (e.g. WebP decoded in Rust): opaque -> RGB32,
+        // transparent -> ARGB32_Premultiplied.
+        {
+            QByteArray rgba;
+            rgba.resize(2 * 2 * 4);
+            for (int i = 0; i < 4; ++i) {
+                rgba[i * 4 + 0] = static_cast<char>(200);
+                rgba[i * 4 + 1] = static_cast<char>(10);
+                rgba[i * 4 + 2] = static_cast<char>(10);
+                rgba[i * 4 + 3] = static_cast<char>(255);
+            }
+            QString error;
+            const QImage opaque = decodeDeliveredImage(true, false, 2, 2, rgba, QSize(2, 2), error);
+            QVERIFY2(!opaque.isNull(), qPrintable(error));
+            QVERIFY(opaque.format() == QImage::Format_RGB32);
+
+            rgba[3] = static_cast<char>(0);
+            const QImage transparent = decodeDeliveredImage(true, false, 2, 2, rgba, QSize(2, 2), error);
+            QVERIFY2(!transparent.isNull(), qPrintable(error));
+            QVERIFY(transparent.format() == QImage::Format_ARGB32_Premultiplied);
+        }
+
+        // Invalid encoded payloads fail cleanly instead of crashing.
+        {
+            QString error;
+            const QImage decoded = decodeDeliveredImage(true, true, 0, 0, QByteArrayLiteral("not an image"), {}, error);
+            QVERIFY(decoded.isNull());
+            QVERIFY(!error.isEmpty());
+        }
+
+        // cancel() emits finished() exactly once, and a late
+        // finishWithImage() after cancel cannot emit a second time.
+        {
+            auto registry = std::make_shared<ImageRequestRegistry>();
+            auto* response = new StremioImageResponse(registry, 4242, QSize(10, 10),
+                                                      QStringLiteral("https://example.com/poster.jpg"));
+            {
+                const QMutexLocker lock(&registry->mutex);
+                registry->pending.insert(4242, response);
+            }
+            QSignalSpy finishedSpy(response, &QQuickImageResponse::finished);
+
+            response->cancel();
+            QCOMPARE(finishedSpy.count(), 1);
+            QCOMPARE(response->errorString(), QStringLiteral("Cancelled"));
+            QVERIFY(response->isCancelled());
+
+            response->cancel();
+            response->finishWithImage(QImage(10, 10, QImage::Format_RGB32), {});
+            QCOMPARE(finishedSpy.count(), 1);
+
+            // Destruction nulls the delivery slot so a worker finishing
+            // after this point cannot dereference the freed response.
+            const auto slot = response->responseSlot();
+            delete response;
+            const QMutexLocker slotLock(&slot->mutex);
+            QVERIFY(slot->response == nullptr);
+        }
+
+        // finishWithImage() winning the race keeps its result: a later
+        // cancel() must not emit finished() again or overwrite the error.
+        {
+            auto registry = std::make_shared<ImageRequestRegistry>();
+            auto* response =
+                new StremioImageResponse(registry, 4343, QSize(10, 10), QStringLiteral("https://example.com/a.jpg"));
+            QSignalSpy finishedSpy(response, &QQuickImageResponse::finished);
+
+            response->finishWithImage(QImage(10, 10, QImage::Format_RGB32), {});
+            QCOMPARE(finishedSpy.count(), 1);
+
+            response->cancel();
+            QCOMPARE(finishedSpy.count(), 1);
+            QVERIFY(response->errorString().isEmpty());
+            delete response;
+        }
+    }
 
     void connectsToRustAndRoundTripsPing() {
         stremio::qt::BridgeClient client;
@@ -107,6 +325,65 @@ private slots:
             QVERIFY2(client->globalError().isEmpty(), qPrintable(client->globalError()));
             QVERIFY(!auth->authenticated());
             QVERIFY(!auth->guest());
+
+            // Regression: startSession() replaces the callback gate, which used to lose
+            // the image provider registered on the previous gate. Every fetched image
+            // result was then silently dropped and QML Images stayed in Loading forever
+            // ("images are not loading") even though the Rust fetch succeeded. The
+            // session is ready here, so the fresh gate is active and a provider request
+            // must complete end-to-end against a loopback-served poster.
+            {
+                QImage poster(64, 64, QImage::Format_RGBA8888);
+                poster.fill(Qt::red);
+                QBuffer pngBuffer;
+                QVERIFY(pngBuffer.open(QIODevice::WriteOnly));
+                QVERIFY(poster.save(&pngBuffer, "PNG"));
+                const QByteArray pngBytes = pngBuffer.data();
+
+                QTcpServer server;
+                QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+                connect(&server, &QTcpServer::newConnection, &server, [&server, pngBytes]() {
+                    auto* socket = server.nextPendingConnection();
+                    if (socket == nullptr) {
+                        return;
+                    }
+                    auto responded = std::make_shared<bool>(false);
+                    const auto respond = [socket, pngBytes, responded]() {
+                        if (*responded) {
+                            return;
+                        }
+                        *responded = true;
+                        socket->readAll();
+                        const QByteArray response =
+                            QByteArrayLiteral("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ") +
+                            QByteArray::number(pngBytes.size()) + QByteArrayLiteral("\r\nConnection: close\r\n\r\n") +
+                            pngBytes;
+                        socket->write(response);
+                        socket->disconnectFromHost();
+                    };
+                    connect(socket, &QTcpSocket::readyRead, socket, respond);
+                    // The request may already be buffered before the slot was connected,
+                    // in which case readyRead will not fire again for it.
+                    if (socket->bytesAvailable() > 0) {
+                        respond();
+                    }
+                    connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                });
+
+                const QString posterUrl = QStringLiteral("http://127.0.0.1:%1/poster.png").arg(server.serverPort());
+                const QString encoded = stremio::qt::encodeMediaImageUrl(posterUrl);
+                QVERIFY(encoded.startsWith(QStringLiteral("image://stremio/")));
+                const QString providerId = encoded.mid(QStringLiteral("image://stremio/").size());
+                auto* response = imageProvider->requestImageResponse(providerId, QSize(64, 64));
+                QVERIFY(response != nullptr);
+                QSignalSpy finishedSpy(response, &QQuickImageResponse::finished);
+                QTRY_VERIFY_WITH_TIMEOUT(finishedSpy.count() >= 1, 15000);
+                QVERIFY2(response->errorString().isEmpty(), qPrintable(response->errorString()));
+                QQuickTextureFactory* factory = response->textureFactory();
+                QVERIFY(factory != nullptr);
+                delete factory;
+                delete response;
+            }
 
             QQuickItem* contentItem = window->contentItem();
             QVERIFY(contentItem != nullptr);

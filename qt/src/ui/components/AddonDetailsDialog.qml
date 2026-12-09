@@ -166,6 +166,10 @@ T.Popup {
                             source: AddonsController.detailsLogoSource
                             fillMode: Image.PreserveAspectFit
                             asynchronous: true
+                            cache: true
+                            mipmap: false
+                            sourceSize.width: ThemeHelper.cappedLogicalSize(52, Screen.devicePixelRatio, 128)
+                            sourceSize.height: ThemeHelper.cappedLogicalSize(52, Screen.devicePixelRatio, 128)
                         }
 
                         AppIcon {

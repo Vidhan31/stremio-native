@@ -129,7 +129,7 @@ impl AuthController {
         let avatar_image = avatar_url
             .as_deref()
             .and_then(|raw| url::Url::parse(raw).ok())
-            .and_then(|parsed| crate::image_cache::get_poster_image(Some(&parsed)));
+            .and_then(|parsed| crate::image_cache::get_avatar_image(Some(&parsed)));
         (
             AuthSnapshot {
                 authenticated,

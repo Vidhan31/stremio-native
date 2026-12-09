@@ -188,8 +188,9 @@ Rectangle {
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
                                     cache: true
-                                    sourceSize.width: 64
-                                    sourceSize.height: 88
+                                    mipmap: false
+                                    sourceSize.width: ThemeHelper.cappedLogicalSize(32, Screen.devicePixelRatio, 128)
+                                    sourceSize.height: ThemeHelper.cappedLogicalSize(44, Screen.devicePixelRatio, 128)
                                     visible: status === Image.Ready
                                 }
                             }

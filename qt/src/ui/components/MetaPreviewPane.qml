@@ -21,10 +21,11 @@ Rectangle {
                                                                 DetailsController.posterSource
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
-        cache: true
-        sourceSize.width: 680
-        sourceSize.height: 960
-        opacity: status === Image.Ready ? 0.24 : 0.0
+        cache: false
+        retainWhileLoading: true
+        sourceSize.width: ThemeHelper.cappedLogicalSize(360, Screen.devicePixelRatio, 720)
+        sourceSize.height: ThemeHelper.cappedLogicalSize(540, Screen.devicePixelRatio, 1080)
+        opacity: (status === Image.Ready || (status === Image.Loading && paintedWidth > 0)) ? 0.24 : 0.0
     }
 
     Rectangle {
@@ -102,8 +103,9 @@ Rectangle {
                         fillMode: Image.PreserveAspectFit
                         asynchronous: true
                         cache: true
-                        sourceSize.width: 520
-                        sourceSize.height: 152
+                        retainWhileLoading: false
+                        sourceSize.width: ThemeHelper.cappedLogicalSize(260, Screen.devicePixelRatio, 520)
+                        sourceSize.height: ThemeHelper.cappedLogicalSize(76, Screen.devicePixelRatio, 152)
                         visible: DetailsController.logoSource.length > 0 && status === Image.Ready
                     }
 
