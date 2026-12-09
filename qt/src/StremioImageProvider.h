@@ -74,6 +74,16 @@ QImage toSceneGraphFormat(QImage image);
 QImage decodeDeliveredImage(bool ok, bool encoded, std::uint32_t width, std::uint32_t height, const QByteArray& data,
                             const QSize& requestedSize, QString& error);
 
+/// Hand-off cell between decode workers and a response. The response
+/// lives on Qt's QQuickPixmapReader thread while workers run on the
+/// pool, so delivery goes through this slot: the destructor nulls
+/// `response` under `mutex`, and the delivery lambda re-checks it under
+/// the same mutex on the response's own thread before finishing.
+struct ResponseSlot {
+    QMutex mutex;
+    StremioImageResponse* response = nullptr;
+};
+
 class StremioImageResponse final : public QQuickImageResponse {
     Q_OBJECT
 
@@ -90,9 +100,11 @@ public:
     QString url() const;
     bool isCancelled() const;
     void finishWithImage(QImage image, QString error);
+    std::shared_ptr<ResponseSlot> responseSlot() const;
 
 private:
     std::shared_ptr<ImageRequestRegistry> m_registry;
+    std::shared_ptr<ResponseSlot> m_slot = std::make_shared<ResponseSlot>();
     std::uint64_t m_requestId = 0;
     QSize m_requestedSize;
     QString m_url;

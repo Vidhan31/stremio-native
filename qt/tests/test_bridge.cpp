@@ -248,7 +248,13 @@ private slots:
             response->cancel();
             response->finishWithImage(QImage(10, 10, QImage::Format_RGB32), {});
             QCOMPARE(finishedSpy.count(), 1);
+
+            // Destruction nulls the delivery slot so a worker finishing
+            // after this point cannot dereference the freed response.
+            const auto slot = response->responseSlot();
             delete response;
+            const QMutexLocker slotLock(&slot->mutex);
+            QVERIFY(slot->response == nullptr);
         }
 
         // finishWithImage() winning the race keeps its result: a later

@@ -64,17 +64,18 @@ bool hasTransparentPixel(const QImage& image) {
 }
 
 /// Worker runnable: decodes one delivered payload on the pool, then posts
-/// the result back to the provider by request id. The provider resolves
-/// the pending response on its own thread, so no response pointer ever
-/// crosses the handoff; only the registry (shared) and a guarded provider
-/// pointer travel with the work.
+/// the result through the response's slot. The slot's mutex serialises
+/// the post with response destruction on the reader thread: the worker
+/// holds it while queueing delivery, and the queued lambda re-checks the
+/// slot on the response's own thread before finishing. No lock is held
+/// across `finishWithImage()`/`emit finished()`.
 class DecodeRunnable final : public QRunnable {
 public:
-    DecodeRunnable(std::shared_ptr<ImageRequestRegistry> registry, QPointer<StremioImageProvider> provider,
+    DecodeRunnable(std::shared_ptr<ImageRequestRegistry> registry, std::shared_ptr<ResponseSlot> slot,
                    std::uint64_t requestId, QSize requestedSize, bool ok, bool encoded, std::uint32_t width,
                    std::uint32_t height, QByteArray data, QString error)
         : m_registry(std::move(registry))
-        , m_provider(std::move(provider))
+        , m_slot(std::move(slot))
         , m_requestId(requestId)
         , m_requestedSize(requestedSize)
         , m_ok(ok)
@@ -106,35 +107,39 @@ public:
             error = QStringLiteral("Invalid image data");
         }
 
-        if (m_provider.isNull()) {
-            return;
+        const auto slot = m_slot;
+        {
+            // Holding the slot mutex across invokeMethod guarantees the
+            // response cannot be destroyed mid-post: its destructor
+            // nulls the slot under the same mutex. QueuedConnection only
+            // schedules the lambda, so no lock is held across delivery.
+            const QMutexLocker lock(&slot->mutex);
+            if (slot->response == nullptr) {
+                return;
+            }
+            QMetaObject::invokeMethod(
+                slot->response,
+                [slot, image = std::move(image), error]() mutable {
+                    StremioImageResponse* response = nullptr;
+                    {
+                        const QMutexLocker slotLock(&slot->mutex);
+                        response = slot->response;
+                    }
+                    if (response != nullptr) {
+                        response->finishWithImage(std::move(image), error);
+                    }
+                },
+                Qt::QueuedConnection);
         }
-        const auto registry = m_registry;
-        const std::uint64_t requestId = m_requestId;
-        QMetaObject::invokeMethod(
-            m_provider.data(),
-            [registry, requestId, image = std::move(image), error]() mutable {
-                StremioImageResponse* response = nullptr;
-                {
-                    const QMutexLocker lock(&registry->mutex);
-                    if (registry->cancelled.erase(requestId) > 0 || registry->detached) {
-                        return;
-                    }
-                    const auto it = registry->pending.find(requestId);
-                    if (it == registry->pending.end()) {
-                        return;
-                    }
-                    response = it.value();
-                    registry->pending.erase(it);
-                }
-                response->finishWithImage(std::move(image), error);
-            },
-            Qt::QueuedConnection);
+        {
+            const QMutexLocker lock(&m_registry->mutex);
+            m_registry->pending.remove(m_requestId);
+        }
     }
 
 private:
     std::shared_ptr<ImageRequestRegistry> m_registry;
-    QPointer<StremioImageProvider> m_provider;
+    std::shared_ptr<ResponseSlot> m_slot;
     std::uint64_t m_requestId = 0;
     QSize m_requestedSize;
     bool m_ok = false;
@@ -245,9 +250,15 @@ StremioImageResponse::StremioImageResponse(std::shared_ptr<ImageRequestRegistry>
     : m_registry(std::move(registry))
     , m_requestId(requestId)
     , m_requestedSize(requestedSize)
-    , m_url(std::move(url)) { }
+    , m_url(std::move(url)) {
+    m_slot->response = this;
+}
 
 StremioImageResponse::~StremioImageResponse() {
+    {
+        const QMutexLocker lock(&m_slot->mutex);
+        m_slot->response = nullptr;
+    }
     if (m_registry && m_requestId != 0) {
         const QMutexLocker lock(&m_registry->mutex);
         m_registry->pending.remove(m_requestId);
@@ -308,6 +319,10 @@ bool StremioImageResponse::isCancelled() const {
     return m_cancelled.load(std::memory_order_acquire);
 }
 
+std::shared_ptr<ResponseSlot> StremioImageResponse::responseSlot() const {
+    return m_slot;
+}
+
 void StremioImageResponse::finishWithImage(QImage image, QString error) {
     if (m_cancelled.load(std::memory_order_acquire)) {
         return;
@@ -366,6 +381,7 @@ void StremioImageProvider::detach() {
     {
         const QMutexLocker lock(&m_registry->mutex);
         m_registry->detached = true;
+        m_registry->bridge = nullptr;
         remaining.swap(m_registry->pending);
     }
     for (auto* response : remaining) {
@@ -465,11 +481,12 @@ void StremioImageProvider::deliverResult(std::uint64_t requestId, bool ok, bool 
                                          std::uint32_t height, const QByteArray& data, const QString& error) {
     const auto registry = m_registry;
     QSize requestedSize;
+    std::shared_ptr<ResponseSlot> slot;
     {
         // Only the pending lookup happens under the registry lock; all
         // decoding/scaling/conversion runs on the worker pool below. The
-        // pending entry stays until the worker posts the result back and
-        // the provider resolves it by request id on its own thread, so
+        // worker hands the result back through the response's slot, and
+        // the pending entry is dropped once the delivery is posted, so
         // cancel/detach/destruction in between simply drop the result.
         const QMutexLocker lock(&registry->mutex);
         const auto it = registry->pending.find(requestId);
@@ -482,10 +499,11 @@ void StremioImageProvider::deliverResult(std::uint64_t requestId, bool ok, bool 
             return;
         }
         requestedSize = it.value()->requestedSize();
+        slot = it.value()->responseSlot();
     }
 
-    auto* runnable = new DecodeRunnable(registry, QPointer<StremioImageProvider>(this), requestId, requestedSize, ok,
-                                        encoded, width, height, data, error);
+    auto* runnable =
+        new DecodeRunnable(registry, slot, requestId, requestedSize, ok, encoded, width, height, data, error);
     m_threadPool->start(runnable);
 }
 
