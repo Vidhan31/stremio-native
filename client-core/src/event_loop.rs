@@ -966,6 +966,28 @@ fn auth_update_for_projection(
     })
 }
 
+/// Dispatches a tokenless (guest) selection's logout as a
+/// local-only transition: core's Logout resets its in-memory
+/// profile to the guest default, but the previously selected
+/// profile's server session must not be deleted (that account
+/// stays saved locally and may be switched back to), so the
+/// session deletion for the currently installed key is suppressed
+/// in the env layer. Explicit sign-out keeps the plain remote
+/// `ActionCtx::Logout` dispatch.
+pub(crate) fn dispatch_local_guest_logout(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
+    let installed_key = runtime
+        .model()
+        .ok()
+        .and_then(|model| model.ctx.profile.auth_key().cloned());
+    if let Some(auth_key) = installed_key {
+        core_env::suppress_session_deletion_for_guest_logout(&auth_key.0);
+    }
+    runtime.dispatch(RuntimeAction {
+        field: None,
+        action: Action::Ctx(ActionCtx::Logout),
+    });
+}
+
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "logout_on_settle distinguishes a cancelled success from a cancelled error"
@@ -985,35 +1007,56 @@ fn handle_cancelled_auth_completion(
         // retry be completed by this attempt's late result.
         let deferred_logout = ui_state.take_logout_on_auth_settle();
         let logout_dispatched = logout_on_settle || deferred_logout;
+        // A deferred logout owed by a tokenless selection is its
+        // local-only guest transition; a deferred explicit sign-out
+        // (no pending guest logout) keeps remote session deletion.
+        let guest_generation = if deferred_logout {
+            ui_state.pending_guest_logout_generation()
+        } else {
+            None
+        };
+        let deferred_guest_logout = guest_generation.is_some();
         if logout_dispatched {
-            runtime.dispatch(RuntimeAction {
-                field: None,
-                action: Action::Ctx(ActionCtx::Logout),
-            });
+            if deferred_guest_logout {
+                dispatch_local_guest_logout(runtime);
+            } else {
+                runtime.dispatch(RuntimeAction {
+                    field: None,
+                    action: Action::Ctx(ActionCtx::Logout),
+                });
+            }
             // A caller racing this settlement (profile switch, manual
             // logout) must be able to tell the logout was already
-            // dispatched from a settlement that dispatched none.
-            ui_state.note_logout_dispatched_on_auth_settle();
-            if deferred_logout {
+            // dispatched from a settlement that dispatched none —
+            // keyed to the generation that owned it, so a later
+            // selection/account cannot consume it.
+            let dispatched_generation =
+                guest_generation.unwrap_or_else(|| ui_state.profile_generation());
+            ui_state.note_logout_dispatched_on_auth_settle(dispatched_generation);
+            if let Some(generation) = guest_generation {
                 // This dispatch is also the tokenless selection's
                 // owed guest logout; it no longer needs dispatching.
-                ui_state.clear_pending_guest_logout();
+                ui_state.clear_pending_guest_logout_for(generation);
             }
         }
         ui_state.settle_cancelled_auth(auth_request);
         let mut guest_logout_dispatched = false;
-        if !logout_dispatched && ui_state.take_pending_guest_logout_if_ready() {
-            runtime.dispatch(RuntimeAction {
-                field: None,
-                action: Action::Ctx(ActionCtx::Logout),
+        if !logout_dispatched {
+            let dispatch_runtime = Arc::clone(runtime);
+            let generation = ui_state.profile_generation();
+            guest_logout_dispatched = ui_state.dispatch_pending_guest_logout_if_ready(move || {
+                dispatch_local_guest_logout(&dispatch_runtime);
+                ui_state.note_logout_dispatched_on_auth_settle(generation);
             });
-            ui_state.note_logout_dispatched_on_auth_settle();
-            guest_logout_dispatched = true;
         }
-        // Guest profile pull claimed behind the deferred logout: core
-        // processes the logout first, so the pull reads the default
-        // profile exactly as an immediate dispatch would have.
-        if (deferred_logout || guest_logout_dispatched) && ui_state.armed_addon_pull_in_flight() {
+        // Guest add-on pull behind the guest logout: claim it only
+        // now that the logout is dispatched (never before, while
+        // the outgoing account may still be installed in core);
+        // core processes the logout first, so the pull reads the
+        // default profile exactly as an immediate dispatch would.
+        if (deferred_guest_logout || guest_logout_dispatched)
+            && ui_state.arm_profile_addons_pull(None)
+        {
             runtime.dispatch(RuntimeAction {
                 field: Some(crate::app_model::AppModelField::Ctx),
                 action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -1041,7 +1084,7 @@ fn handle_cancelled_auth_completion(
 ///
 /// Returns `false` when a newer selection already superseded this
 /// rollback (nothing was kicked off).
-fn restore_previous_profile_scope(
+pub(crate) fn restore_previous_profile_scope(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui: &UiHandle,
     ui_state: &Arc<AppUiState>,
@@ -1064,13 +1107,22 @@ fn restore_previous_profile_scope(
         let switch_lock = ui_state.profile_switch_lock();
         let _switch_guard = switch_lock.lock().await;
         let mut restore_ok = true;
-        if ui_state.profile_generation() == generation
-            && let Ok(previous) = crate::profiles::ProfileId::parse(previous_profile_id.clone())
-            && let Err(error) = crate::profiles::set_active_profile(&previous).await
-        {
-            tracing::warn!(%error, "could not restore previous active profile");
-            if ui_state.profile_generation() == generation {
-                restore_ok = false;
+        if ui_state.profile_generation() == generation {
+            match crate::profiles::ProfileId::parse(previous_profile_id.clone()) {
+                Ok(previous) => {
+                    if let Err(error) = crate::profiles::set_active_profile(&previous).await {
+                        tracing::warn!(%error, "could not restore previous active profile");
+                        if ui_state.profile_generation() == generation {
+                            restore_ok = false;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not parse previous profile for restore");
+                    if ui_state.profile_generation() == generation {
+                        restore_ok = false;
+                    }
+                }
             }
         }
         if ui_state.profile_generation() == generation {
@@ -1093,26 +1145,30 @@ fn restore_previous_profile_scope(
                 }
             }
         }
-        ui_state.end_profile_restore(generation);
         if ui_state.profile_generation() != generation {
             // A newer switch owns the barrier and any retained
             // refresh now.
+            ui_state.end_profile_restore(generation);
             return;
         }
         if !restore_ok {
-            // Report the partial restore and release the barrier
-            // without dispatching: the persisted selection and/or
-            // cached secrets may still point at the failed switch's
-            // target. The retained refresh stays pending for the
-            // next manual sync (`sync_now` replays it once the
-            // barrier is gone), and re-selecting the profile retries
-            // the restore through the normal switch path.
+            // Report the partial restore without releasing the
+            // barrier or dispatching account work: the persisted
+            // selection and/or cached secrets may still point at the
+            // failed switch's target. The restore marker stays and
+            // the retry target stays owed, so manual Refresh retains
+            // its request and retries this restoration (`sync_now`)
+            // instead of dispatching against mismatched state;
+            // re-selecting the profile retries through the normal
+            // switch path.
+            ui_state.store_failed_profile_restore(previous_profile_id.clone(), generation);
             ui.emit(UiEvent::CoreError(
                 "The previous profile could not be fully restored. Refresh or switch profiles to retry."
                     .to_owned(),
             ));
             return;
         }
+        ui_state.end_profile_restore(generation);
         // Replay a refresh retained while restoration ran, unless a
         // newer switch has taken over (its own ticket owns the flag).
         if !ui_state.switch_barrier_active() && ui_state.take_pending_sync() {
@@ -1124,25 +1180,25 @@ fn restore_previous_profile_scope(
 
 /// Dispatches a tokenless selection's owed guest logout when it
 /// became ready with this user-pull completion (no switch pull in
-/// flight, no cancelled login running), followed by the guest
-/// add-on pull claimed behind it at selection time. Core processes
-/// the logout first, so the pull reads the guest profile.
+/// flight, no cancelled login running), as one operation ordered
+/// against profile selection and switch-pull admission, followed
+/// by claiming/dispatching the guest add-on pull behind it. Core
+/// processes the logout first, so the pull reads the guest profile.
 fn dispatch_pending_guest_logout_if_ready(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: &AppUiState,
 ) {
-    if ui_state.take_pending_guest_logout_if_ready() {
+    let dispatch_runtime = Arc::clone(runtime);
+    let generation = ui_state.profile_generation();
+    let dispatched = ui_state.dispatch_pending_guest_logout_if_ready(move || {
+        dispatch_local_guest_logout(&dispatch_runtime);
+        ui_state.note_logout_dispatched_on_auth_settle(generation);
+    });
+    if dispatched && ui_state.arm_profile_addons_pull(None) {
         runtime.dispatch(RuntimeAction {
-            field: None,
-            action: Action::Ctx(ActionCtx::Logout),
+            field: Some(crate::app_model::AppModelField::Ctx),
+            action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
         });
-        ui_state.note_logout_dispatched_on_auth_settle();
-        if ui_state.armed_addon_pull_in_flight() {
-            runtime.dispatch(RuntimeAction {
-                field: Some(crate::app_model::AppModelField::Ctx),
-                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
-            });
-        }
     }
 }
 
@@ -1403,21 +1459,32 @@ fn handle_core_event(
                         let Some(token) = previous_scope.auth_key().cloned() else {
                             return;
                         };
-                        if ui_state.try_claim_switch_user_pull(
-                            token.clone(),
+                        // Bind claim and dispatch to the current
+                        // transition: ownership is revalidated at
+                        // claim (after the await above, and including
+                        // when the slot is free), so a newer selection
+                        // that took ownership meanwhile rejects this
+                        // stale ticket instead of receiving the
+                        // previous profile's explicit token.
+                        let dispatch_runtime = Arc::clone(&runtime);
+                        let dispatch_token = token.clone();
+                        ui_state.claim_switch_user_pull_and_dispatch(
+                            token,
                             generation,
                             &previous_id,
-                        ) {
-                            runtime.dispatch(RuntimeAction {
-                                field: None,
-                                action: Action::Ctx(ActionCtx::PullUserFromAPI {
-                                    token: Some(token),
-                                }),
-                            });
-                        }
-                        // Not claimed: the token is queued behind the
-                        // in-flight pull and handed off (generation
-                        // checked) on its completion.
+                            move || {
+                                dispatch_runtime.dispatch(RuntimeAction {
+                                    field: None,
+                                    action: Action::Ctx(ActionCtx::PullUserFromAPI {
+                                        token: Some(dispatch_token),
+                                    }),
+                                });
+                            },
+                        );
+                        // Not claimed: either queued behind the
+                        // in-flight pull (handed off, generation
+                        // checked, on its completion) or rejected as
+                        // stale.
                     });
                 }
                 // The pulled account was not installed, so no deferred sync may follow.

@@ -250,15 +250,27 @@ pub fn build_sync(
         && runtime.model().is_ok_and(|model| {
             board_plan_matches(board, &model.ctx.profile, &model.ctx.content_settings)
         });
-    let mut first_sync_complete = first_sync_complete(board, ui_state, plan_matches);
-    if first_sync_complete && let Some(sync_id) = completed_sync_id {
-        // Settle only the sync whose completion this plan was checked
-        // against; a newer sync begun meanwhile keeps its own state.
-        // If settlement is rejected because a newer sync superseded
-        // this projection, do not publish "complete": the newer sync
-        // is still loading and an empty board would read as loaded.
-        if !ui_state.finish_profile_addons_sync_for(sync_id) {
-            first_sync_complete = false;
+    let first_sync_complete = first_sync_complete(board, ui_state, plan_matches);
+    if let Some(sync_id) = completed_sync_id {
+        // A newer sync superseded the sync whose completion this
+        // projection was checked against: discard the stale
+        // projection before it updates the fingerprint or reaches
+        // the UI, and let the newer sync's own projection publish
+        // instead.
+        if ui_state.profile_addons_sync_superseded(sync_id) {
+            return None;
+        }
+        if first_sync_complete {
+            // Settle only the sync whose completion this plan was
+            // checked against, distinguishing a concurrent
+            // projector's settlement of that same sync (projection
+            // stays valid) from a superseding sync begun meanwhile
+            // (discard as above).
+            match ui_state.settle_profile_addons_sync_for(sync_id) {
+                crate::ui_state::ProfileAddonsSyncSettlement::Superseded => return None,
+                crate::ui_state::ProfileAddonsSyncSettlement::Settled
+                | crate::ui_state::ProfileAddonsSyncSettlement::AlreadySettled => {}
+            }
         }
     }
     let mut fingerprint = Fingerprint::new();

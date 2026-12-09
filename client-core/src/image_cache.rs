@@ -263,7 +263,19 @@ fn schedule_fetch(url: String) {
         workers_to_start
     };
     for _ in 0..workers_to_start {
-        tokio::spawn(fetch_worker());
+        // Create the abandon guard before spawning and move it into
+        // the worker future: if shutdown drops the worker before
+        // its first poll, the guard still fails every queued job
+        // and frees the reserved worker slot.
+        let accounted = Arc::new(AtomicBool::new(false));
+        let mut _worker_guard = FetchWorkerAbandonGuard {
+            settled: false,
+            accounted: Arc::clone(&accounted),
+        };
+        tokio::spawn(async move {
+            fetch_worker(accounted).await;
+            _worker_guard.settled = true;
+        });
     }
 }
 
@@ -271,7 +283,7 @@ fn fetch_queue() -> &'static Mutex<FetchQueue> {
     FETCH_QUEUE.get_or_init(|| Mutex::new(FetchQueue::default()))
 }
 
-async fn fetch_worker() {
+async fn fetch_worker(accounted: Arc<AtomicBool>) {
     loop {
         let job = {
             let mut queue = fetch_queue()
@@ -291,6 +303,7 @@ async fn fetch_worker() {
             url: job.url.clone(),
             previous_attempts: job.previous_attempts,
             settled: false,
+            accounted: Some(Arc::clone(&accounted)),
         };
         process_fetch(job).await;
         guard.settled = true;
@@ -337,6 +350,11 @@ struct FetchAbandonGuard {
     url: String,
     previous_attempts: u32,
     settled: bool,
+    /// Shared with the owning worker's guard: whoever frees the
+    /// worker slot first (this per-job guard on a mid-fetch drop, or
+    /// the worker guard when the worker never started) marks it
+    /// accounted so the slot is freed exactly once.
+    accounted: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for FetchAbandonGuard {
@@ -346,10 +364,42 @@ impl Drop for FetchAbandonGuard {
         }
         fail_abandoned_fetch(&self.url, self.previous_attempts);
         abandon_queued_fetches();
-        let mut queue = fetch_queue()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queue.active_workers = queue.active_workers.saturating_sub(1);
+        if self
+            .accounted
+            .as_ref()
+            .is_none_or(|accounted| !accounted.swap(true, Ordering::SeqCst))
+        {
+            let mut queue = fetch_queue()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.active_workers = queue.active_workers.saturating_sub(1);
+        }
+    }
+}
+
+/// Worker-scoped abandon guard, created before the worker is
+/// spawned and moved into its future. If the future is dropped
+/// before its first poll, no per-job guard was ever created, so
+/// this guard fails every queued job and frees the reserved
+/// worker slot; a mid-fetch drop is accounted by the per-job guard
+/// instead (exactly once, via the shared flag).
+struct FetchWorkerAbandonGuard {
+    settled: bool,
+    accounted: Arc<AtomicBool>,
+}
+
+impl Drop for FetchWorkerAbandonGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        abandon_queued_fetches();
+        if !self.accounted.swap(true, Ordering::SeqCst) {
+            let mut queue = fetch_queue()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.active_workers = queue.active_workers.saturating_sub(1);
+        }
     }
 }
 
@@ -914,6 +964,10 @@ mod tests {
         assert_eq!(decoded.pixels.as_ref(), [255, 0, 0, 255, 0, 128, 255, 255]);
     }
 
+    // The abandon-guard tests manipulate the global fetch queue's
+    // worker count; serialize them against each other.
+    static FETCH_GUARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn dropped_fetch_worker_fails_url_and_resolves_waiters() {
         use super::{
@@ -922,6 +976,10 @@ mod tests {
         };
         use std::sync::Mutex as StdMutex;
         use tokio::sync::oneshot;
+
+        let _lock = FETCH_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let url = "https://example.com/abandoned-worker-drop.jpg";
         download_state().invalidate(url);
@@ -942,6 +1000,7 @@ mod tests {
             url: url.to_owned(),
             previous_attempts: 0,
             settled: false,
+            accounted: None,
         });
 
         // The URL must not stay InProgress (which would block every
@@ -968,6 +1027,109 @@ mod tests {
             "dropped worker must free its slot"
         );
         let _ = FETCH_QUEUE.get();
+    }
+
+    #[test]
+    fn dropped_unpolled_fetch_worker_fails_queued_url_and_frees_slot() {
+        use super::{
+            DownloadState, FetchJob, FetchWorkerAbandonGuard, PENDING_IMAGE_WAITERS,
+            download_state, fetch_queue,
+        };
+        use std::sync::{Arc, Mutex as StdMutex, atomic::AtomicBool};
+        use tokio::sync::oneshot;
+
+        let _lock = FETCH_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let url = "https://example.com/unpolled-worker-drop.jpg";
+        download_state().invalidate(url);
+        download_state().insert(url.to_owned(), DownloadState::InProgress);
+        let (tx, rx) = oneshot::channel();
+        PENDING_IMAGE_WAITERS
+            .get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(url.to_owned())
+            .or_default()
+            .push(tx);
+
+        let workers_before = {
+            let mut queue = fetch_queue()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.jobs.push_back(FetchJob {
+                url: url.to_owned(),
+                previous_attempts: 0,
+            });
+            queue.active_workers += 1;
+            queue.active_workers
+        };
+
+        // The worker future is dropped before its first poll: the
+        // pre-spawn worker guard fails the queued job and frees
+        // the reserved slot.
+        drop(FetchWorkerAbandonGuard {
+            settled: false,
+            accounted: Arc::new(AtomicBool::new(false)),
+        });
+
+        assert!(
+            matches!(
+                download_state().get(url),
+                Some(DownloadState::Failed { .. })
+            ),
+            "queued URL must not stay InProgress"
+        );
+        let resolved = rx.blocking_recv();
+        assert!(
+            matches!(resolved, Ok(Err(ref error)) if error.contains("worker stopped")),
+            "waiter must receive the abandonment error, got {resolved:?}"
+        );
+        let workers_after = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_workers;
+        assert_eq!(workers_after, workers_before - 1, "slot freed exactly once");
+    }
+
+    #[test]
+    fn dropped_mid_fetch_worker_frees_slot_exactly_once() {
+        use super::{FetchAbandonGuard, FetchWorkerAbandonGuard, fetch_queue};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let _lock = FETCH_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let url = "https://example.com/mid-fetch-drop.jpg";
+        let accounted = Arc::new(AtomicBool::new(false));
+        let workers_before = {
+            let mut queue = fetch_queue()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.active_workers += 1;
+            queue.active_workers
+        };
+
+        // Mid-fetch drop: the per-job guard accounts the slot; the
+        // worker guard dropping afterwards must not free it again.
+        drop(FetchAbandonGuard {
+            url: url.to_owned(),
+            previous_attempts: 0,
+            settled: false,
+            accounted: Some(Arc::clone(&accounted)),
+        });
+        drop(FetchWorkerAbandonGuard {
+            settled: false,
+            accounted,
+        });
+
+        let workers_after = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_workers;
+        assert_eq!(workers_after, workers_before - 1, "slot freed exactly once");
     }
 
     #[test]

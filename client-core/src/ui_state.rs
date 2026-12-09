@@ -69,6 +69,12 @@ pub struct AppUiState {
     /// Restoring the previous scope earlier would let that logout's
     /// guest-profile write overwrite the restored profile.
     pending_deferred_restore: Mutex<Option<(String, u64)>>,
+    /// Failed-switch rollback that could not finish reconciling the
+    /// persisted selection/secrets with the restored scope, by
+    /// generation. Kept (with the switch barrier's restore marker)
+    /// until a recovery retry succeeds, so account work stays gated
+    /// against the mismatched state meanwhile.
+    failed_profile_restore: Mutex<Option<(String, u64)>>,
     /// Serializes whole profile selections against rollback
     /// persisted-selection writes. Shared with `ProfileController`.
     profile_switch_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -160,6 +166,21 @@ pub struct AddonPullCompletion {
     pub board_sync_needed: bool,
     /// A pull deferred behind this one, now claimed; the caller dispatches it.
     pub queued_pull: Option<QueuedAddonPull>,
+}
+
+/// Outcome of settling a profile add-on sync by the ID whose
+/// completed pull the caller checked (see
+/// [`AppUiState::settle_profile_addons_sync_for`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileAddonsSyncSettlement {
+    /// This caller settled the sync now.
+    Settled,
+    /// The same sync was already settled (e.g. by a concurrent
+    /// projector); the caller's projection remains valid.
+    AlreadySettled,
+    /// A newer sync superseded the caller's sync; its projection is
+    /// stale and must be discarded before it reaches the UI.
+    Superseded,
 }
 
 /// Takes the queued pull (if any) and claims it as the next in-flight pull.
@@ -280,11 +301,15 @@ struct AuthState {
     /// core: dispatch the logout only once that attempt settles, so core
     /// cannot consume its late result as an identical retry's.
     logout_on_settle: bool,
-    /// A logout was already dispatched by the cancelled attempt's
-    /// settle handler. Lets a caller racing that settlement tell
-    /// "already logged out" apart from "settled without a logout", so
-    /// it neither dispatches a second logout nor strands its request.
-    logout_dispatched_on_settle: bool,
+    /// Generation for which a logout was already dispatched by the
+    /// cancelled attempt's settle handler. Keyed by generation (which
+    /// advances on every profile selection) so a logout dispatched
+    /// for an earlier selection/account can never satisfy a later
+    /// selection's guest logout or a later account's explicit
+    /// sign-out. Lets a caller racing that settlement tell "already
+    /// logged out for my generation" apart from "settled without a
+    /// logout for me".
+    logout_dispatched_on_settle: Option<u64>,
     next_attempt_id: u64,
 }
 
@@ -316,11 +341,28 @@ struct SwitchBarrierState {
     /// Generation whose failed-switch scope restoration is still
     /// running; manual refreshes stay retained until it finishes.
     restore: Option<u64>,
+    /// Predecessor state captured when the current `pending`
+    /// generation was armed, so a successor whose persisted-selection
+    /// write fails before committing can hand ownership back to the
+    /// predecessor switch (whose ticket/pending marker it displaced)
+    /// instead of orphaning it.
+    arm_rollback: Option<SwitchArmRollback>,
+}
+
+#[derive(Debug)]
+struct SwitchArmRollback {
+    generation: u64,
+    predecessor_generation: u64,
+    predecessor_pending: Option<u64>,
+    predecessor_auth_barrier: Option<u64>,
 }
 
 impl SwitchBarrierState {
-    fn is_active(&self) -> bool {
-        self.ticket.is_some() || self.pending.is_some() || self.restore.is_some()
+    fn is_active(&self, current_generation: u64) -> bool {
+        // A restore marker from a superseded generation no longer
+        // owns the barrier (a newer selection armed since); the
+        // newer pending marker/ticket keeps it active on its own.
+        self.ticket.is_some() || self.pending.is_some() || self.restore == Some(current_generation)
     }
 }
 
@@ -424,6 +466,7 @@ impl AppUiState {
             pending_guest_install: Mutex::new(None),
             pending_guest_logout: Mutex::new(None),
             pending_deferred_restore: Mutex::new(None),
+            failed_profile_restore: Mutex::new(None),
             profile_switch_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             user_pull: Mutex::new(UserPullState::default()),
             last_sync_started: Mutex::new(None),
@@ -737,7 +780,7 @@ impl AppUiState {
 
     /// The ID of the pending sync whose pull already completed, if any.
     /// Callers that check the board plan against this completion carry
-    /// the ID into [`Self::finish_profile_addons_sync_for`], so an older
+    /// the ID into [`Self::settle_profile_addons_sync_for`], so an older
     /// projector finishing late cannot settle a newer sync that began
     /// (and armed its own pull) in the meantime.
     #[must_use]
@@ -751,21 +794,40 @@ impl AppUiState {
 
     /// Settles the pending sync only when it is still the sync whose
     /// completed pull the caller checked (`sync_id`) and that pull is
-    /// complete. A newer sync that superseded it is left untouched.
+    /// complete. Distinguishes that settlement from an already-settled
+    /// sync with the same ID (a concurrent projector settled it first;
+    /// the caller's projection is still valid) and from a superseded
+    /// sync (a newer sync owns the state now; the caller's projection
+    /// is stale and must be discarded). All under the one state lock.
     #[must_use]
-    pub fn finish_profile_addons_sync_for(&self, sync_id: u64) -> bool {
+    pub fn settle_profile_addons_sync_for(&self, sync_id: u64) -> ProfileAddonsSyncSettlement {
         let mut state = self
             .profile_addons_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.sync_id == sync_id && state.pending && state.pull_completed {
+        if state.sync_id != sync_id {
+            ProfileAddonsSyncSettlement::Superseded
+        } else if !state.pending {
+            ProfileAddonsSyncSettlement::AlreadySettled
+        } else if state.pull_completed {
             state.pending = false;
             state.armed = false;
             state.pull_completed = false;
-            true
+            ProfileAddonsSyncSettlement::Settled
         } else {
-            false
+            ProfileAddonsSyncSettlement::Superseded
         }
+    }
+
+    /// Whether `sync_id` has been superseded by a newer sync (peek
+    /// only; settling is [`Self::settle_profile_addons_sync_for`]'s).
+    #[must_use]
+    pub fn profile_addons_sync_superseded(&self, sync_id: u64) -> bool {
+        let state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sync_id != sync_id
     }
 
     /// Settles the pending sync without a pull, for a switch whose account
@@ -823,13 +885,90 @@ impl AppUiState {
     /// failure release, or rollback finishing). Returns the new
     /// generation, which the switch ticket must reuse.
     pub fn arm_switch_barrier(&self) -> u64 {
+        let predecessor_generation = self.profile_generation();
+        let predecessor_auth_barrier = *self
+            .auth_projection_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.begin_auth_projection_barrier();
         let generation = self.advance_profile_generation();
-        self.switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending = Some(generation);
+        {
+            let mut barrier = self
+                .switch_barrier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            barrier.arm_rollback = Some(SwitchArmRollback {
+                generation,
+                predecessor_generation,
+                predecessor_pending: barrier.pending,
+                predecessor_auth_barrier,
+            });
+            barrier.pending = Some(generation);
+        }
+        // A failed-switch restore owed by an older generation is
+        // superseded by this selection: its retry target must not be
+        // replayed against the new profile.
+        self.clear_failed_profile_restore_for_other_generation(generation);
         generation
+    }
+
+    /// Commits an armed switch barrier once its persisted selection
+    /// succeeded: the predecessor state captured at arm time is no
+    /// longer restorable (the successor now owns the barrier).
+    pub fn commit_switch_arm(&self, generation: u64) {
+        let mut barrier = self
+            .switch_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if barrier
+            .arm_rollback
+            .as_ref()
+            .is_some_and(|rollback| rollback.generation == generation)
+        {
+            barrier.arm_rollback = None;
+        }
+    }
+
+    /// Rolls back an armed-but-uncommitted switch barrier after its
+    /// persisted-selection write failed, handing ownership back to
+    /// the predecessor switch: generation, pending marker, and auth
+    /// projection barrier return to their pre-arm values so the
+    /// predecessor's ticket can still complete (or fail and roll
+    /// back) normally. Returns `false` when the arm already
+    /// committed (or a newer selection superseded it), in which case
+    /// nothing was restored. Selections are serialized by the switch
+    /// lock, so no newer arm can interleave with this rollback.
+    pub fn rollback_failed_switch_arm(&self, generation: u64) -> bool {
+        let snapshot = {
+            let mut barrier = self
+                .switch_barrier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(rollback) = barrier.arm_rollback.as_ref() else {
+                return false;
+            };
+            if rollback.generation != generation || barrier.pending != Some(generation) {
+                return false;
+            }
+            if self.profile_generation() != generation {
+                return false;
+            }
+            let snapshot = barrier.arm_rollback.take().expect("checked above");
+            barrier.pending = snapshot.predecessor_pending;
+            snapshot
+        };
+        self.profile_generation
+            .store(snapshot.predecessor_generation, Ordering::SeqCst);
+        {
+            let mut barrier = self
+                .auth_projection_barrier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *barrier == Some(generation) {
+                *barrier = snapshot.predecessor_auth_barrier;
+            }
+        }
+        true
     }
 
     /// Releases the switch-pending marker without a ticket (failed
@@ -1094,6 +1233,19 @@ impl AppUiState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
+    /// Drops the pending guest logout only when it still belongs to
+    /// `generation`: a delayed clear for an older selection must not
+    /// erase a newer selection's pending logout.
+    pub fn clear_pending_guest_logout_for(&self, generation: u64) {
+        let mut pending = self
+            .pending_guest_logout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *pending == Some(generation) {
+            *pending = None;
+        }
+    }
+
     #[must_use]
     pub fn guest_logout_pending(&self) -> bool {
         self.pending_guest_logout
@@ -1102,50 +1254,59 @@ impl AppUiState {
             .is_some()
     }
 
-    /// Takes the pending guest logout when it may dispatch now: it
-    /// belongs to the current generation, no switch pull is in
-    /// flight, and no cancelled auth attempt is running. A
-    /// superseded pending logout is dropped.
-    pub fn take_pending_guest_logout_if_ready(&self) -> bool {
+    /// The generation owning the pending guest logout, if any.
+    #[must_use]
+    pub fn pending_guest_logout_generation(&self) -> Option<u64> {
+        *self
+            .pending_guest_logout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Dispatches the pending guest logout when it may dispatch now,
+    /// as one operation ordered against profile selection and
+    /// switch-pull admission: the pending generation, the current
+    /// generation, the switch-pull slot, and the cancelled-auth
+    /// state are all validated while holding the pending-logout and
+    /// user-pull locks, and `dispatch` runs under those same locks,
+    /// so a newer selection cannot store its own pending logout or
+    /// claim the pull slot between validation and dispatch. (Lock
+    /// order: pending guest logout, then user pull, then auth.)
+    /// A superseded pending logout is dropped under the same guard
+    /// that observed it.
+    pub fn dispatch_pending_guest_logout_if_ready(&self, dispatch: impl FnOnce()) -> bool {
+        let mut pending = self
+            .pending_guest_logout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.profile_generation();
-        {
-            let pending = self
-                .pending_guest_logout
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match *pending {
-                Some(generation) if generation == current => {}
-                Some(_) => {
-                    drop(pending);
-                    self.clear_pending_guest_logout();
-                    return false;
-                }
-                None => return false,
+        match *pending {
+            Some(generation) if generation == current => {}
+            Some(_) => {
+                *pending = None;
+                return false;
             }
+            None => return false,
         }
-        let switch_in_flight = {
-            let state = self
-                .user_pull
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            matches!(state.in_flight, Some(UserPullKind::Switch { .. }))
-        };
-        if switch_in_flight {
+        let state = self
+            .user_pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(state.in_flight, Some(UserPullKind::Switch { .. })) {
             return false;
         }
         if self.has_cancelled_auth() {
             return false;
         }
-        let mut pending = self
-            .pending_guest_logout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *pending == Some(current) {
-            *pending = None;
-            true
-        } else {
-            false
-        }
+        dispatch();
+        *pending = None;
+        true
+    }
+
+    /// Takes the pending guest logout when it may dispatch now (see
+    /// [`Self::dispatch_pending_guest_logout_if_ready`]).
+    pub fn take_pending_guest_logout_if_ready(&self) -> bool {
+        self.dispatch_pending_guest_logout_if_ready(|| {})
     }
 
     /// Defers a failed switch's rollback until core's logout lands.
@@ -1162,6 +1323,53 @@ impl AppUiState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// Records a failed-switch rollback that did not finish
+    /// reconciling: its retry target stays owed until a recovery
+    /// retry succeeds (see [`Self::take_failed_profile_restore`]).
+    pub fn store_failed_profile_restore(&self, profile_id: String, generation: u64) {
+        *self
+            .failed_profile_restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((profile_id, generation));
+    }
+
+    /// Takes the failed-restore retry target, if any, for a recovery
+    /// retry (manual Refresh). A target from a superseded generation
+    /// is discarded: a newer selection owns reconciliation now.
+    pub fn take_failed_profile_restore(&self) -> Option<(String, u64)> {
+        let taken = self
+            .failed_profile_restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        taken.filter(|(_, generation)| *generation == self.profile_generation())
+    }
+
+    /// Whether a failed restore for `profile_id` is still owed under
+    /// `generation` (re-selecting the already-persisted profile must
+    /// retry reconciliation instead of taking the no-op branch).
+    #[must_use]
+    pub fn failed_profile_restore_matches(&self, profile_id: &str, generation: u64) -> bool {
+        self.failed_profile_restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(id, stored_gen)| id == profile_id && *stored_gen == generation)
+    }
+
+    fn clear_failed_profile_restore_for_other_generation(&self, generation: u64) {
+        let mut failed = self
+            .failed_profile_restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failed
+            .as_ref()
+            .is_some_and(|(_, stored_gen)| *stored_gen != generation)
+        {
+            *failed = None;
+        }
     }
 
     /// Commits a freshly selected profile's prepared secrets and
@@ -1258,7 +1466,7 @@ impl AppUiState {
         self.switch_barrier
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_active()
+            .is_active(self.profile_generation())
     }
 
     /// Returns true exactly once for the pending profile switch's pull.
@@ -1356,10 +1564,32 @@ impl AppUiState {
         generation: u64,
         profile_id: &str,
     ) -> bool {
+        self.claim_switch_user_pull_and_dispatch(token, generation, profile_id, || {})
+    }
+
+    /// Claims the switch pull and runs `dispatch` under the user-pull
+    /// lock, binding claim and dispatch to the same profile
+    /// transition: ownership (`generation` still current) is
+    /// revalidated at claim time — including when the slot is free,
+    /// so a delayed task racing a newer selection cannot send a
+    /// stale profile's token under the newer scope — and dispatch
+    /// happens before any newer selection can claim the slot.
+    /// Returns `true` when the pull was claimed and dispatched; a
+    /// stale generation is rejected without claiming or queuing.
+    pub fn claim_switch_user_pull_and_dispatch(
+        &self,
+        token: AuthKey,
+        generation: u64,
+        profile_id: &str,
+        dispatch: impl FnOnce(),
+    ) -> bool {
         let mut state = self
             .user_pull
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if generation != self.profile_generation() {
+            return false;
+        }
         if state.in_flight.is_some() {
             state.queued_switch = Some(QueuedSwitchUserPull {
                 token,
@@ -1372,6 +1602,7 @@ impl AppUiState {
             generation,
             profile_id: profile_id.to_owned(),
         });
+        dispatch();
         true
     }
 
@@ -1613,7 +1844,7 @@ impl AppUiState {
         state.next_attempt_id += 1;
         let id = state.next_attempt_id;
         state.pending = Some(PendingAuth { id, request });
-        state.logout_dispatched_on_settle = false;
+        state.logout_dispatched_on_settle = None;
         true
     }
 
@@ -1688,22 +1919,33 @@ impl AppUiState {
     }
 
     /// Records that the cancelled attempt's settle handler already
-    /// dispatched a logout for it.
-    pub fn note_logout_dispatched_on_auth_settle(&self) {
+    /// dispatched a logout for `generation` (the profile generation
+    /// owning the logout when it was dispatched).
+    pub fn note_logout_dispatched_on_auth_settle(&self, generation: u64) {
         self.auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .logout_dispatched_on_settle = true;
+            .logout_dispatched_on_settle = Some(generation);
     }
 
     /// Consumes the record that a settle handler already dispatched
-    /// its logout, if any.
-    pub fn take_logout_dispatched_on_auth_settle(&self) -> bool {
+    /// its logout, but only when that dispatch belongs to
+    /// `generation`: a dispatch made for an earlier selection (or
+    /// account) never satisfies a later generation's guest logout
+    /// or sign-out, and is left untouched for its own generation's
+    /// caller. Generations only advance, so a stale record simply
+    /// never matches again.
+    pub fn take_logout_dispatched_on_auth_settle(&self, generation: u64) -> bool {
         let mut state = self
             .auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::take(&mut state.logout_dispatched_on_settle)
+        if state.logout_dispatched_on_settle == Some(generation) {
+            state.logout_dispatched_on_settle = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Consumes a deferred-logout request, if any.
@@ -2539,10 +2781,13 @@ mod tests {
         assert!(!ui_state.defer_logout_until_auth_settles());
 
         // The settle handler's dispatched logout is recorded exactly
-        // once for a racing caller.
-        ui_state.note_logout_dispatched_on_auth_settle();
-        assert!(ui_state.take_logout_dispatched_on_auth_settle());
-        assert!(!ui_state.take_logout_dispatched_on_auth_settle());
+        // once for a racing caller of the same generation, and never
+        // satisfies a different generation.
+        let generation = ui_state.profile_generation();
+        ui_state.note_logout_dispatched_on_auth_settle(generation);
+        assert!(!ui_state.take_logout_dispatched_on_auth_settle(generation + 1));
+        assert!(ui_state.take_logout_dispatched_on_auth_settle(generation));
+        assert!(!ui_state.take_logout_dispatched_on_auth_settle(generation));
     }
 
     #[test]
@@ -2738,7 +2983,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_for_sync_id_settles_only_the_checked_sync() {
+    fn settle_for_sync_id_settles_only_the_checked_sync() {
         let ui_state = AppUiState::new();
 
         ui_state.begin_profile_addons_sync();
@@ -2752,7 +2997,10 @@ mod tests {
         // arms its own pull and must not be settled by the old ID.
         ui_state.begin_profile_addons_sync();
         assert!(ui_state.arm_profile_addons_pull(None));
-        assert!(!ui_state.finish_profile_addons_sync_for(checked_id));
+        assert_eq!(
+            ui_state.settle_profile_addons_sync_for(checked_id),
+            ProfileAddonsSyncSettlement::Superseded
+        );
         assert!(ui_state.profile_addons_sync_pending());
 
         let _ = ui_state.consume_addon_pull_completion(true);
@@ -2760,8 +3008,17 @@ mod tests {
             .profile_addons_pull_completed_sync_id()
             .expect("current sync id");
         assert_ne!(current_id, checked_id);
-        assert!(ui_state.finish_profile_addons_sync_for(current_id));
+        assert_eq!(
+            ui_state.settle_profile_addons_sync_for(current_id),
+            ProfileAddonsSyncSettlement::Settled
+        );
         assert!(!ui_state.profile_addons_sync_pending());
+        // A second projector settling the same (now settled) sync
+        // sees AlreadySettled, not Superseded.
+        assert_eq!(
+            ui_state.settle_profile_addons_sync_for(current_id),
+            ProfileAddonsSyncSettlement::AlreadySettled
+        );
     }
 
     #[test]
@@ -2849,5 +3106,82 @@ mod tests {
         ui_state.mark_sync_started();
         assert!(!ui_state.focus_sync_elapsed(Duration::from_secs(5)));
         assert!(ui_state.focus_sync_elapsed(Duration::from_secs(0)));
+    }
+
+    #[test]
+    fn failed_successor_arm_rollback_preserves_predecessor_ticket() {
+        use stremio_core::types::profile::UserId;
+
+        let ui_state = AppUiState::new();
+        // Predecessor switch A owns a ticket.
+        let first = ui_state.arm_switch_barrier();
+        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("a-token".to_owned()),
+            first,
+            "b-profile"
+        ));
+
+        // Successor B arms, then its persisted-selection write fails
+        // before commit: rolling back the arm restores A's ownership.
+        let second = ui_state.arm_switch_barrier();
+        assert!(ui_state.rollback_failed_switch_arm(second));
+        assert_eq!(ui_state.profile_generation(), first);
+        assert!(ui_state.auth_projection_barrier_active());
+        assert!(ui_state.post_user_pull_sync_pending());
+
+        // A's pull can now complete normally and consume its ticket.
+        let outcome = ui_state.consume_user_pull_success(&Some(UserId("b-user".to_owned())));
+        assert!(outcome.resolved_switch_uid.is_some());
+        assert!(!ui_state.switch_barrier_active());
+    }
+
+    #[test]
+    fn stale_switch_pull_claim_is_rejected_without_queueing() {
+        let ui_state = AppUiState::new();
+        let first = ui_state.advance_profile_generation();
+        let _second = ui_state.advance_profile_generation();
+
+        // Slot is free, but the claim belongs to a superseded
+        // generation: it must not claim (or queue) the slot.
+        assert!(!ui_state.try_claim_switch_user_pull(
+            AuthKey("stale-token".to_owned()),
+            first,
+            "b-profile"
+        ));
+        assert!(ui_state.try_claim_refresh_user_pull());
+    }
+
+    #[test]
+    fn pending_guest_logout_dispatch_is_atomic_and_generation_scoped() {
+        let ui_state = AppUiState::new();
+        let generation = ui_state.arm_switch_barrier();
+        ui_state.store_pending_guest_logout(generation);
+
+        // A switch pull in flight blocks dispatch (and keeps the
+        // pending logout for its completion).
+        ui_state.begin_post_user_pull_sync(generation, None, Some("a-profile".to_owned()));
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("b-token".to_owned()),
+            generation,
+            "b-profile"
+        ));
+        let mut dispatched = false;
+        assert!(!ui_state.dispatch_pending_guest_logout_if_ready(|| dispatched = true));
+        assert!(!dispatched);
+        assert!(ui_state.guest_logout_pending());
+
+        // Once no switch pull is in flight, dispatch runs it once.
+        let _ = ui_state.consume_user_pull_failure();
+        assert!(ui_state.dispatch_pending_guest_logout_if_ready(|| dispatched = true));
+        assert!(dispatched);
+        assert!(!ui_state.guest_logout_pending());
+
+        // A stale pending logout is dropped under the same guard,
+        // and clearing for an old generation cannot erase a newer's.
+        let newer = ui_state.arm_switch_barrier();
+        ui_state.store_pending_guest_logout(newer);
+        ui_state.clear_pending_guest_logout_for(generation);
+        assert_eq!(ui_state.pending_guest_logout_generation(), Some(newer));
     }
 }

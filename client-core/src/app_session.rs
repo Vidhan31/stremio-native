@@ -241,9 +241,18 @@ impl ProfileController {
             let mut armed_generation: Option<u64> = None;
             let result = async {
                 let previous_id = profiles::active_profile_id().await?;
-                if previous_id == target_id {
+                if previous_id == target_id
+                    && !ui_state.failed_profile_restore_matches(
+                        target_id.as_str(),
+                        ui_state.profile_generation(),
+                    )
+                {
                     return Ok::<_, anyhow::Error>((previous_id, None, None, 0, false));
                 }
+                // (When a failed restore for this already-persisted
+                // profile is still owed, fall through: the normal
+                // switch path re-prepares its secrets/scope and
+                // reconciles instead of no-oping.)
                 let all_profiles = profiles::list_profiles().await?;
                 let target = all_profiles
                     .iter()
@@ -268,6 +277,10 @@ impl ProfileController {
                 let generation = ui_state.arm_switch_barrier();
                 armed_generation = Some(generation);
                 profiles::set_active_profile(&target_id).await?;
+                // The persisted selection committed: this successor
+                // now owns the switch barrier and the predecessor
+                // arm snapshot is no longer restorable.
+                ui_state.commit_switch_arm(generation);
                 // Secrets commit + scope write under the transition
                 // lock, serialized against failed-switch rollback.
                 ui_state.commit_prepared_profile_scope(prepared_secure, target_id.as_str());
@@ -355,18 +368,21 @@ impl ProfileController {
                             // no request identity on completion, so the queued
                             // pull is dispatched by the event loop only once
                             // the in-flight completion has been consumed.
-                            if ui_state.try_claim_switch_user_pull(
-                                token.clone(),
+                            let dispatch_runtime = Arc::clone(&runtime);
+                            let dispatch_token = token.clone();
+                            ui_state.claim_switch_user_pull_and_dispatch(
+                                token,
                                 generation,
                                 target_id.as_str(),
-                            ) {
-                                runtime.dispatch(RuntimeAction {
-                                    field: None,
-                                    action: Action::Ctx(ActionCtx::PullUserFromAPI {
-                                        token: Some(token),
-                                    }),
-                                });
-                            }
+                                move || {
+                                    dispatch_runtime.dispatch(RuntimeAction {
+                                        field: None,
+                                        action: Action::Ctx(ActionCtx::PullUserFromAPI {
+                                            token: Some(dispatch_token),
+                                        }),
+                                    });
+                                },
+                            );
                         }
                         None => {
                             // Retire the superseded switch ticket as this
@@ -399,27 +415,39 @@ impl ProfileController {
                                 && ui_state.defer_logout_until_auth_settles();
                             if tokenless_logout_deferred {
                                 // The settle handler dispatches the
-                                // logout (and the armed add-on pull).
-                            } else if ui_state.take_logout_dispatched_on_auth_settle() {
-                                ui_state.clear_pending_guest_logout();
+                                // (local-only) guest logout and then
+                                // claims/dispatches the add-on pull.
+                            } else if ui_state.take_logout_dispatched_on_auth_settle(generation) {
+                                // Only a logout dispatched for this
+                                // selection's generation satisfies it.
+                                ui_state.clear_pending_guest_logout_for(generation);
                                 tokenless_addon_ready = true;
-                            } else if ui_state.take_pending_guest_logout_if_ready() {
-                                runtime.dispatch(RuntimeAction {
-                                    field: None,
-                                    action: Action::Ctx(ActionCtx::Logout),
-                                });
-                                tokenless_addon_ready = true;
+                            } else {
+                                let dispatch_runtime = Arc::clone(&runtime);
+                                let dispatch_ui_state = Arc::clone(&ui_state);
+                                tokenless_addon_ready = ui_state
+                                    .dispatch_pending_guest_logout_if_ready(move || {
+                                        crate::event_loop::dispatch_local_guest_logout(
+                                            &dispatch_runtime,
+                                        );
+                                        dispatch_ui_state
+                                            .note_logout_dispatched_on_auth_settle(generation);
+                                    });
                             }
                         }
                     }
-                    if !has_token {
-                        // Logout was dispatched first (by this branch or by
-                        // the cancelled attempt's settle handler) or is
-                        // deferred until that attempt settles, so core
-                        // installs the default profile before processing
-                        // this pull; its completion settles the add-on
-                        // loading state.
-                        if ui_state.arm_profile_addons_pull(None) && tokenless_addon_ready {
+                    if !has_token && tokenless_addon_ready {
+                        // The guest logout was dispatched first (here
+                        // or by the cancelled attempt's settle
+                        // handler), so core installs the default
+                        // profile before processing this pull; its
+                        // completion settles the add-on loading state.
+                        // When the logout is not ready yet, the pull
+                        // is neither claimed nor queued here: the
+                        // obligation stays with the pending guest
+                        // logout, whose dispatch sites claim/dispatch
+                        // it once the guest profile is installed.
+                        if ui_state.arm_profile_addons_pull(None) {
                             runtime.dispatch(RuntimeAction {
                                 field: Some(AppModelField::Ctx),
                                 action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -441,7 +469,11 @@ impl ProfileController {
                     // and only if it armed one: failing before arming
                     // (e.g. a wrong PIN for a later profile) must not
                     // clear an earlier switch's still-active barrier.
-                    if let Some(generation) = armed_generation {
+                    if let Some(generation) = armed_generation
+                        && !ui_state.rollback_failed_switch_arm(generation)
+                    {
+                        // Already committed (or superseded): fall back
+                        // to releasing only this generation's marker.
                         ui_state.release_switch_pending_for(generation);
                         ui_state.end_auth_projection_barrier_for(generation);
                     }
@@ -516,9 +548,23 @@ impl ProfileController {
                 // not leave a newly enrolled PIN behind.
                 let authorization =
                     profiles::authorize_owner_pin_deferred(&owner_pin, &limiter).await?;
-                profiles::update_profile_with_pin(&profile_id, &name, role, None, pin_update)
-                    .await?;
-                authorization.commit(&owner_pin).await?;
+                // The edit and any first-time owner PIN enrollment
+                // commit in one transaction: success is reported only
+                // after both writes commit, and a failure of either
+                // leaves both unchanged.
+                let enroll_pin = match &authorization {
+                    profiles::OwnerPinAuthorization::Enroll(_) => Some(owner_pin.as_str()),
+                    profiles::OwnerPinAuthorization::Verified(_) => None,
+                };
+                profiles::update_profile_with_pin_and_owner_enrollment(
+                    &profile_id,
+                    &name,
+                    role,
+                    None,
+                    pin_update,
+                    enroll_pin,
+                )
+                .await?;
                 Ok(())
             }
             .await;
@@ -1696,6 +1742,7 @@ const FOCUS_SYNC_DEBOUNCE: Duration = Duration::from_secs(5);
 pub struct WindowController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: Arc<AppUiState>,
+    ui: UiHandle,
 }
 
 impl WindowController {
@@ -1709,6 +1756,28 @@ impl WindowController {
 
     /// Immediately synchronizes library, addons, profile, and notifications with the Stremio API.
     pub fn sync_now(&self) {
+        // A failed-switch rollback that could not finish reconciling
+        // (persisted selection/cached secrets still disagree with
+        // the restored scope) gates all account work: Refresh
+        // retries the restoration itself first — reloading the
+        // previous profile's cached secrets and persisted-selection
+        // write — and only replays the retained sync once it
+        // succeeds. It must never dispatch API sync actions against
+        // the mismatched state.
+        if let Some((profile_id, generation)) = self.ui_state.take_failed_profile_restore() {
+            self.ui_state.request_pending_sync();
+            if crate::event_loop::restore_previous_profile_scope(
+                &self.runtime,
+                &self.ui,
+                &self.ui_state,
+                profile_id,
+                generation,
+            ) {
+                return;
+            }
+            // Superseded meanwhile: fall through to the retained
+            // request handling below.
+        }
         // Serialize refresh pulls behind a pending profile-switch pull: core
         // reports only an account UID on completion, which cannot separate a
         // refresh (tokenless) pull from the switch pull when local profiles
@@ -2214,6 +2283,7 @@ impl AppSession {
         let window_controller = WindowController {
             runtime: Arc::clone(&runtime),
             ui_state: Arc::clone(&ui_state),
+            ui: ui.clone(),
         };
 
         let mut download_progress = download_manager.subscribe();

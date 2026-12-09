@@ -432,9 +432,16 @@ impl AuthController {
             self.ui.emit(UiEvent::LoggedOut);
             return;
         }
-        if self.ui_state.take_logout_dispatched_on_auth_settle() {
+        if self
+            .ui_state
+            .take_logout_dispatched_on_auth_settle(self.ui_state.profile_generation())
+        {
             // The attempt settled successfully in the meantime and
-            // its handler already dispatched the logout.
+            // its handler already dispatched the logout for the
+            // currently selected account. A logout dispatched for
+            // an earlier generation (e.g. while a cancelled login
+            // settled, before another saved profile was installed)
+            // never satisfies this sign-out.
             self.ui.emit(UiEvent::LoggedOut);
             return;
         }

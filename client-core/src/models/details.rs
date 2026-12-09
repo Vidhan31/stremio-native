@@ -103,12 +103,44 @@ fn bump_filter_revision() -> u64 {
 /// owning the current revision may dispatch its stream request.
 static EPISODE_REQUEST_REVISION: AtomicU64 = AtomicU64::new(0);
 
+/// Serializes episode-reload dispatch with revision claims: claiming
+/// a newer revision and dispatching a reload are one shared path,
+/// so an older reload whose task passed its ownership check cannot
+/// dispatch after a newer selection claimed ownership.
+static EPISODE_RELOAD_DISPATCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn episode_reload_dispatch_lock() -> &'static Mutex<()> {
+    EPISODE_RELOAD_DISPATCH_LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn next_episode_request_revision() -> u64 {
+    let _guard = episode_reload_dispatch_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     EPISODE_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 fn episode_request_revision_is_current(revision: u64) -> bool {
     EPISODE_REQUEST_REVISION.load(Ordering::Acquire) == revision
+}
+
+/// Dispatches an episode stream reload only if `revision` still
+/// owns episode selection at dispatch time, checked under the same
+/// lock that claims new revisions.
+fn dispatch_episode_reload(
+    rt: &Arc<Runtime<DesktopEnv, AppModel>>,
+    video_id: String,
+    meta_path: ResourcePath,
+    revision: u64,
+) -> bool {
+    let _guard = episode_reload_dispatch_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !episode_request_revision_is_current(revision) {
+        return false;
+    }
+    reload_stream_for_video_with_path(rt, video_id, meta_path);
+    true
 }
 static ACTIVE_EPISODE_IDX: OnceLock<Mutex<usize>> = OnceLock::new();
 static EPISODE_SEARCH_QUERY: OnceLock<Mutex<String>> = OnceLock::new();
@@ -485,8 +517,10 @@ impl DetailsController {
                     .as_ref()
                     .is_some_and(|selected| selected.meta_path.id == selected_id)
             });
-            if still_selected && episode_request_revision_is_current(revision) {
-                reload_stream_for_video_with_path(&rt, video_id, meta_path);
+            if still_selected {
+                // Ownership is rechecked at dispatch under the
+                // reload-dispatch lock, not just here.
+                dispatch_episode_reload(&rt, video_id, meta_path, revision);
             }
         });
     }
@@ -498,7 +532,7 @@ impl DetailsController {
         }
         // Supersede any queued episode-click reload so it cannot
         // dispatch its (older) episode after this manual selection.
-        let _revision = next_episode_request_revision();
+        let revision = next_episode_request_revision();
         let resolution = self.runtime.model().ok().and_then(|model| {
             let selected = model.meta_details.selected.as_ref()?;
             let meta_path = selected.meta_path.clone();
@@ -525,7 +559,7 @@ impl DetailsController {
             Some((video_id, meta_path))
         });
         if let Some((video_id, meta_path)) = resolution {
-            reload_stream_for_video_with_path(&self.runtime, video_id, meta_path);
+            dispatch_episode_reload(&self.runtime, video_id, meta_path, revision);
         }
     }
 
@@ -596,12 +630,32 @@ impl DetailsController {
                         .as_ref()
                         .is_some_and(|info| i32::try_from(info.season).ok() == Some(season))
                 };
-                let has_videos = meta.videos.iter().any(|video| is_target_season(&video));
+                let season_videos: Vec<&Video> =
+                    meta.videos.iter().filter(is_target_season).collect();
+                let has_videos = !season_videos.is_empty();
                 has_videos.then(|| {
-                    model.meta_details.watched.as_ref().is_some_and(|watched| {
-                        meta.videos
+                    // Seed the toggle direction from the saved record
+                    // under the resolved preview ID when it differs
+                    // from the selected ID: `meta_details.watched`
+                    // derives from core's temporary item for the
+                    // selected ID and would misreport this season.
+                    let library_id = resolved_library_item_id(
+                        &model.meta_details.meta_items,
+                        &selected.meta_path.id,
+                    );
+                    if library_id != selected.meta_path.id
+                        && let Some(saved) = model.ctx.library.items.get(&library_id)
+                    {
+                        let owned_videos: Vec<Video> =
+                            season_videos.iter().map(|video| (*video).clone()).collect();
+                        let bitfield = saved.state.watched_bitfield(&owned_videos);
+                        return season_videos
                             .iter()
-                            .filter(is_target_season)
+                            .all(|video| bitfield.get_video(&video.id));
+                    }
+                    model.meta_details.watched.as_ref().is_some_and(|watched| {
+                        season_videos
+                            .iter()
                             .all(|video| watched.get_video(&video.id))
                     })
                 })
@@ -1233,19 +1287,28 @@ pub fn build_sync(
         // active episode; the saved resume position is only the
         // fallback when no stream episode was explicitly selected.
         let stream_video_id = selected.stream_path.as_ref().map(|path| path.id.as_str());
-        let resumed_season = stream_video_id
+        let explicit_season = stream_video_id
             .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
             .and_then(|video| video.series_info.as_ref())
-            .and_then(|info| i32::try_from(info.season).ok())
-            .or_else(|| {
-                membership
-                    .resume_video_id()
-                    .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
-                    .and_then(|video| video.series_info.as_ref())
-                    .and_then(|info| i32::try_from(info.season).ok())
-            });
+            .and_then(|info| i32::try_from(info.season).ok());
+        let resumed_season = explicit_season.or_else(|| {
+            membership
+                .resume_video_id()
+                .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
+                .and_then(|video| video.series_info.as_ref())
+                .and_then(|info| i32::try_from(info.season).ok())
+        });
+        let ordered_seasons = ordered_series_seasons(meta_item);
+        // An explicitly selected episode's season is honored even
+        // when it is season 0 (specials); the default-season policy
+        // (first non-zero season) applies only when no explicit
+        // episode resolves.
         let preferred_season = is_series
-            .then(|| preferred_series_season(&ordered_series_seasons(meta_item), resumed_season))
+            .then(|| {
+                explicit_season
+                    .filter(|season| ordered_seasons.contains(season))
+                    .or_else(|| preferred_series_season(&ordered_seasons, resumed_season))
+            })
             .flatten()
             .unwrap_or(1);
         *get_active_season()

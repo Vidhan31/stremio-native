@@ -12,6 +12,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError},
 };
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -1229,12 +1230,95 @@ pub async fn maintain_http_cache() -> Result<(), EnvError> {
     http_cache::maintain().await.map_err(EnvError::Other)
 }
 
+/// One-shot suppressions of core's remote session deletion, keyed by
+/// auth key: a local profile switch to a guest profile resets core's
+/// in-memory profile through its Logout action, but must not delete
+/// the previously selected profile's server session (that account
+/// stays saved locally and may be switched back to). Entries expire
+/// quickly so a suppression whose logout request never ran cannot
+/// swallow a later explicit sign-out for the same account.
+static SUPPRESSED_SESSION_DELETIONS: LazyLock<std::sync::Mutex<Vec<(String, Instant)>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+const SUPPRESSED_SESSION_DELETION_TTL: Duration = Duration::from_secs(30);
+
+/// Registers a one-shot suppression of the remote session deletion
+/// for `auth_key`'s next core Logout request.
+pub fn suppress_session_deletion_for_guest_logout(auth_key: &str) {
+    let mut entries = SUPPRESSED_SESSION_DELETIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    entries.retain(|(_, registered_at)| {
+        now.duration_since(*registered_at) < SUPPRESSED_SESSION_DELETION_TTL
+    });
+    if !entries.iter().any(|(key, _)| key == auth_key) {
+        entries.push((auth_key.to_owned(), now));
+    }
+}
+
+fn take_suppressed_session_deletion(auth_key: &str) -> bool {
+    let mut entries = SUPPRESSED_SESSION_DELETIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    entries.retain(|(_, registered_at)| {
+        now.duration_since(*registered_at) < SUPPRESSED_SESSION_DELETION_TTL
+    });
+    if let Some(position) = entries.iter().position(|(key, _)| key == auth_key) {
+        entries.remove(position);
+        true
+    } else {
+        false
+    }
+}
+
+/// Extracts the auth key from a core `Logout` API request (path
+/// ending in `/logout` with a `{"type":"Logout","authKey":…}` body),
+/// or `None` for any other request.
+fn suppressed_logout_auth_key(path: &str, body: &serde_json::Value) -> Option<String> {
+    if !path.ends_with("/logout")
+        || body.get("type").and_then(|value| value.as_str()) != Some("Logout")
+    {
+        return None;
+    }
+    body.get("authKey")
+        .and_then(|value| value.as_str())
+        .map(ToOwned::to_owned)
+}
+
 impl Env for DesktopEnv {
     fn fetch<IN, OUT>(request: Request<IN>) -> TryEnvFuture<OUT>
     where
         IN: Serialize + Send + 'static,
         for<'de> OUT: Deserialize<'de> + Send + 'static,
     {
+        // A guest profile switch resets core locally through its
+        // Logout action; honor a registered one-shot suppression by
+        // answering the session-deletion request locally instead of
+        // deleting the previously selected profile's server session.
+        // Explicit sign-out never registers a suppression, so its
+        // remote deletion is preserved.
+        let logout_auth_key = request
+            .uri()
+            .path()
+            .ends_with("/logout")
+            .then(|| {
+                suppressed_logout_auth_key(
+                    request.uri().path(),
+                    &serde_json::to_value(request.body()).unwrap_or_default(),
+                )
+            })
+            .flatten();
+        if let Some(auth_key) = logout_auth_key
+            && take_suppressed_session_deletion(&auth_key)
+        {
+            return async {
+                serde_json::from_slice::<OUT>(br#"{"success":true}"#)
+                    .map_err(|error| EnvError::Serde(error.to_string()))
+            }
+            .boxed();
+        }
+
         #[cfg(feature = "in-process")]
         {
             let uri = request.uri().clone();
@@ -1564,6 +1648,33 @@ mod tests {
 
         assert_eq!(logged, "https://example.com/<redacted>");
         assert!(!logged.contains("secret") && !logged.contains("private"));
+    }
+
+    #[test]
+    fn suppressed_logout_matches_only_logout_requests_and_is_one_shot() {
+        use super::{
+            suppress_session_deletion_for_guest_logout, suppressed_logout_auth_key,
+            take_suppressed_session_deletion,
+        };
+
+        let logout_body = serde_json::json!({"type": "Logout", "authKey": "guest-switch-key"});
+        assert_eq!(
+            suppressed_logout_auth_key("/api/logout", &logout_body).as_deref(),
+            Some("guest-switch-key")
+        );
+        assert_eq!(
+            suppressed_logout_auth_key("/api/logout", &serde_json::json!({"type": "Auth"})),
+            None
+        );
+        assert_eq!(
+            suppressed_logout_auth_key("/api/loginWithToken", &logout_body),
+            None
+        );
+
+        suppress_session_deletion_for_guest_logout("guest-switch-key");
+        assert!(take_suppressed_session_deletion("guest-switch-key"));
+        assert!(!take_suppressed_session_deletion("guest-switch-key"));
+        assert!(!take_suppressed_session_deletion("other-key"));
     }
 
     #[test]

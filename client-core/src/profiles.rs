@@ -397,6 +397,30 @@ pub async fn update_profile_with_pin(
     avatar: Option<&str>,
     pin_update: ProfilePinUpdate<'_>,
 ) -> Result<LocalProfile, ProfileError> {
+    update_profile_with_pin_and_owner_enrollment(profile_id, name, role, avatar, pin_update, None)
+        .await
+}
+
+/// Like [`update_profile_with_pin`], plus an optional first-time
+/// owner PIN enrollment (`enroll_owner_pin`) committed in the same
+/// transaction: either both writes commit or neither does, so a
+/// failed enrollment can never leave a role/PIN edit durable without
+/// the protection the save was expected to establish (and a rejected
+/// edit never enrolls). Enrollment follows the deferred-authorization
+/// semantics: it targets the first current owner (by creation order)
+/// only when no owner has a PIN after the edit is applied.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the edit guard, update, and same-transaction enrollment are one atomic save"
+)]
+pub async fn update_profile_with_pin_and_owner_enrollment(
+    profile_id: &ProfileId,
+    name: &str,
+    role: ProfileRole,
+    avatar: Option<&str>,
+    pin_update: ProfilePinUpdate<'_>,
+    enroll_owner_pin: Option<&str>,
+) -> Result<LocalProfile, ProfileError> {
     let name = validated_name(name)?;
     let replacement_pin_hash = match pin_update {
         ProfilePinUpdate::Keep => None,
@@ -442,7 +466,7 @@ pub async fn update_profile_with_pin(
     }
 
     let updated_pin_hash = replacement_pin_hash.unwrap_or(current_pin_hash);
-    let has_pin = updated_pin_hash.is_some();
+    let mut has_pin = updated_pin_hash.is_some();
     transaction
         .execute(
             "UPDATE local_profiles SET name = ?, role = ?, avatar = ?, pin_hash = ?, updated_at = ? WHERE id = ?",
@@ -456,6 +480,47 @@ pub async fn update_profile_with_pin(
             ),
         )
         .await?;
+
+    if let Some(enroll_pin) = enroll_owner_pin {
+        // Same transaction, after the edit: if any owner now has a
+        // PIN there is nothing to enroll (mirrors the deferred
+        // commit semantics); otherwise enroll on the first owner.
+        // Any failure aborts the transaction, leaving the edit
+        // uncommitted too.
+        let enroll_hash = hash_pin(enroll_pin)?;
+        let mut owner_rows = transaction
+            .query(
+                "SELECT id, pin_hash IS NOT NULL FROM local_profiles WHERE role = 'owner' ORDER BY created_at, id",
+                (),
+            )
+            .await?;
+        let mut first_owner: Option<ProfileId> = None;
+        let mut any_owner_has_pin = false;
+        while let Some(row) = owner_rows.next().await? {
+            let owner_id: String = row.get(0)?;
+            if row.get::<i64>(1)? != 0 {
+                any_owner_has_pin = true;
+            }
+            if first_owner.is_none() {
+                first_owner = Some(ProfileId::parse(owner_id)?);
+            }
+        }
+        drop(owner_rows);
+        if !any_owner_has_pin {
+            let owner = first_owner.ok_or(ProfileError::LastOwner)?;
+            transaction
+                .execute(
+                    "UPDATE local_profiles SET pin_hash = ?, updated_at = ? WHERE id = ?",
+                    (enroll_hash, now, owner.as_str()),
+                )
+                .await?;
+            // The edited profile may itself be the enrolled owner:
+            // its returned `has_pin` reflects the enrollment.
+            if owner == *profile_id {
+                has_pin = true;
+            }
+        }
+    }
     transaction.commit().await?;
 
     Ok(LocalProfile {

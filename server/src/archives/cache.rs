@@ -243,26 +243,24 @@ impl AsyncRead for ProgressiveReader {
                     return Poll::Ready(Ok(()));
                 }
 
-                // Read from file
-                // We must be careful: if we read more than is flushed to disk, we might get 0 bytes or blocking?
-                // But `written_bytes` is updated after write success.
-                // However, internal buffering of `File` might mean it's not on disk yet?
-                // `File` (tokio) is usually unbuffered direct syscalls (mostly).
-                // Let's assume it's safe.
-
-                let mut sub_buf = buf.take(needed);
-                let start_filled = sub_buf.filled().len();
-                let poll = Pin::new(&mut self.file).poll_read(cx, &mut sub_buf);
+                // Read into a scratch buffer bounded by `needed`,
+                // then copy the filled bytes into the caller's
+                // buffer: the file must never be polled with a
+                // borrowed view of the caller's uninitialized
+                // capacity beyond what this read actually filled.
+                let mut scratch = vec![0u8; needed];
+                let mut scratch_buf = tokio::io::ReadBuf::new(&mut scratch);
+                let poll = Pin::new(&mut self.file).poll_read(cx, &mut scratch_buf);
 
                 match poll {
                     Poll::Ready(Ok(())) => {
-                        let bytes_read = sub_buf.filled().len() - start_filled;
+                        let bytes_read = scratch_buf.filled().len();
                         if bytes_read == 0 && needed > 0 {
                             // Should theoretically not happen if written_bytes > pos
                             // But could happen if seek pointer is messed up?
-                            // Or filesystem lag?
-                            // Return pending to wait for more?
+                            // Or filesystem lag? Fall through to wait.
                         } else {
+                            buf.put_slice(scratch_buf.filled());
                             self.pos += u64::try_from(bytes_read).unwrap_or(u64::MAX);
                             return Poll::Ready(Ok(()));
                         }
