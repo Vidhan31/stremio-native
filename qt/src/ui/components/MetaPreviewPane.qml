@@ -25,7 +25,7 @@ Rectangle {
         retainWhileLoading: true
         sourceSize.width: ThemeHelper.scaledPixels(360, Screen.devicePixelRatio, 720)
         sourceSize.height: ThemeHelper.scaledPixels(540, Screen.devicePixelRatio, 1080)
-        opacity: status === Image.Ready ? 0.24 : 0.0
+        opacity: (status === Image.Ready || (status === Image.Loading && paintedWidth > 0)) ? 0.24 : 0.0
     }
 
     Rectangle {
@@ -106,7 +106,10 @@ Rectangle {
                         retainWhileLoading: true
                         sourceSize.width: ThemeHelper.scaledPixels(260, Screen.devicePixelRatio, 520)
                         sourceSize.height: ThemeHelper.scaledPixels(76, Screen.devicePixelRatio, 152)
-                        visible: DetailsController.logoSource.length > 0 && status === Image.Ready
+                        visible: DetailsController.logoSource.length > 0 && (status === Image.Ready || (status
+                                                                                                        === Image.Loading
+                                                                                                        && paintedWidth
+                                                                                                        > 0))
                     }
 
                     Text {

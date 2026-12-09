@@ -44,7 +44,7 @@ Item {
         retainWhileLoading: true
         sourceSize.width: 1920
         sourceSize.height: 1080
-        opacity: status === Image.Ready ? 0.62 : 0.0
+        opacity: (status === Image.Ready || (status === Image.Loading && paintedWidth > 0)) ? 0.62 : 0.0
 
         Behavior on opacity {
             enabled: !Theme.reducedMotion
@@ -139,7 +139,10 @@ Item {
                             retainWhileLoading: true
                             sourceSize.width: ThemeHelper.scaledPixels(400, Screen.devicePixelRatio, 800)
                             sourceSize.height: ThemeHelper.scaledPixels(120, Screen.devicePixelRatio, 240)
-                            visible: DetailsController.logoSource.length > 0 && status === Image.Ready
+                            visible: DetailsController.logoSource.length > 0 && (status === Image.Ready || (status
+                                                                                                            === Image.Loading
+                                                                                                            && paintedWidth
+                                                                                                            > 0))
                         }
 
                         Text {
