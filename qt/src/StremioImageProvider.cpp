@@ -30,7 +30,9 @@ QImage scaleIfRequested(const QImage& source, const QSize& requestedSize) {
     if (targetW <= 0 || targetH <= 0) {
         return source;
     }
-    const QSize scaledSize = source.size().scaled(targetW, targetH, Qt::KeepAspectRatio);
+    QSize scaledSize = source.size().scaled(targetW, targetH, Qt::KeepAspectRatio);
+    scaledSize.setWidth(std::max(1, scaledSize.width()));
+    scaledSize.setHeight(std::max(1, scaledSize.height()));
     if (!scaledSize.isValid() || (scaledSize.width() >= source.width() && scaledSize.height() >= source.height())) {
         return source;
     }
@@ -180,14 +182,26 @@ QImage decodeDeliveredImage(bool ok, bool encoded, std::uint32_t width, std::uin
         reader.setAutoTransform(true);
         const QSize originalSize = reader.size();
         if (originalSize.isValid() && (requestedSize.width() > 0 || requestedSize.height() > 0)) {
+            // Auto-transforms that swap axes (EXIF rotations/transposes)
+            // flip width and height after decoding, so transpose the
+            // requested bounds before computing the pre-transform scaled
+            // size. Non-swapping transforms keep the requested bounds.
+            // Every axis-swapping transform carries the Rotate90 bit
+            // (Rotate90/270 and the mirrored/flipped rotate-90 variants).
+            const bool transposed = reader.transformation().testFlag(QImageIOHandler::TransformationRotate90);
+            const QSize bounds = transposed ? QSize(requestedSize.height(), requestedSize.width()) : requestedSize;
             QSize scaledSize;
-            if (requestedSize.width() > 0 && requestedSize.height() > 0) {
-                scaledSize = originalSize.scaled(requestedSize.width(), requestedSize.height(), Qt::KeepAspectRatio);
-            } else if (requestedSize.width() > 0) {
-                scaledSize = originalSize.scaled(requestedSize.width(), originalSize.height(), Qt::KeepAspectRatio);
+            if (bounds.width() > 0 && bounds.height() > 0) {
+                scaledSize = originalSize.scaled(bounds.width(), bounds.height(), Qt::KeepAspectRatio);
+            } else if (bounds.width() > 0) {
+                scaledSize = originalSize.scaled(bounds.width(), originalSize.height(), Qt::KeepAspectRatio);
             } else {
-                scaledSize = originalSize.scaled(originalSize.width(), requestedSize.height(), Qt::KeepAspectRatio);
+                scaledSize = originalSize.scaled(originalSize.width(), bounds.height(), Qt::KeepAspectRatio);
             }
+            // Extreme aspect ratios can round an edge to zero; keep both
+            // dimensions at least one pixel before handing them to Qt.
+            scaledSize.setWidth(std::max(1, scaledSize.width()));
+            scaledSize.setHeight(std::max(1, scaledSize.height()));
             // Decode-time scaling only: never ask the reader to upscale.
             if (scaledSize.isValid() &&
                 (scaledSize.width() < originalSize.width() || scaledSize.height() < originalSize.height())) {

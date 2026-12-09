@@ -126,6 +126,73 @@ private slots:
             QCOMPARE(unscaled.size(), QSize(64, 64));
         }
 
+        // EXIF orientation that swaps axes: the requested bounds must be
+        // transposed before computing the pre-transform scaled size, so a
+        // width-only request scales the displayed (rotated) image.
+        {
+            const auto encodeJpegWithOrientation = [](const QImage& image, int orientation) {
+                QBuffer buffer;
+                if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "JPEG")) {
+                    return QByteArray {};
+                }
+                const QByteArray jpeg = buffer.data();
+                if (jpeg.size() < 2) {
+                    return QByteArray {};
+                }
+                QByteArray exifPayload;
+                exifPayload.append("Exif\0\0", 6);
+                const int tiffBytes[] = {0x49, 0x49, 0x2A, 0x00, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0};
+                for (const int byte : tiffBytes) {
+                    exifPayload.append(static_cast<char>(byte));
+                }
+                exifPayload.append(static_cast<char>(orientation & 0xFF));
+                exifPayload.append(static_cast<char>((orientation >> 8) & 0xFF));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                exifPayload.append(static_cast<char>(0));
+                const int segmentLength = 2 + exifPayload.size();
+                QByteArray segment;
+                segment.append(static_cast<char>(0xFF));
+                segment.append(static_cast<char>(0xE1));
+                segment.append(static_cast<char>((segmentLength >> 8) & 0xFF));
+                segment.append(static_cast<char>(segmentLength & 0xFF));
+                segment.append(exifPayload);
+                QByteArray result = jpeg.left(2);
+                result.append(segment);
+                result.append(jpeg.mid(2));
+                return result;
+            };
+
+            // Stored 8x4, EXIF orientation 6 (rotate 90 CW): displayed 4x8.
+            QImage stored(8, 4, QImage::Format_RGBA8888);
+            stored.fill(QColor(200, 30, 30, 255));
+            const QByteArray jpeg = encodeJpegWithOrientation(stored, 6);
+            QVERIFY(!jpeg.isEmpty());
+
+            QString error;
+            const QImage widthOnly = decodeDeliveredImage(true, true, 0, 0, jpeg, QSize(2, 0), error);
+            QVERIFY2(!widthOnly.isNull(), qPrintable(error));
+            QCOMPARE(widthOnly.size(), QSize(2, 4));
+
+            // Larger than the displayed size: never upscale, full frame.
+            const QImage unscaled = decodeDeliveredImage(true, true, 0, 0, jpeg, QSize(6, 0), error);
+            QVERIFY2(!unscaled.isNull(), qPrintable(error));
+            QCOMPARE(unscaled.size(), QSize(4, 8));
+        }
+
+        // Extreme aspect ratios must not round a scaled edge down to zero.
+        {
+            QImage wide(64, 1, QImage::Format_RGBA8888);
+            wide.fill(QColor(30, 30, 200, 255));
+            QString error;
+            const QImage shrunk = decodeDeliveredImage(true, true, 0, 0, encodePng(wide), QSize(2, 2), error);
+            QVERIFY2(!shrunk.isNull(), qPrintable(error));
+            QCOMPARE(shrunk.size(), QSize(2, 1));
+        }
+
         // Raw RGBA fallback (e.g. WebP decoded in Rust): opaque -> RGB32,
         // transparent -> ARGB32_Premultiplied.
         {
