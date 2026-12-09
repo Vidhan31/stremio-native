@@ -312,6 +312,9 @@ pub async fn request_image_bytes_async(url: String) -> Result<Arc<[u8]>, String>
 /// Leader fetch for [`request_image_bytes_async`]: disk hit first, then a
 /// semaphore-bounded download that is written back to the disk cache.
 async fn fetch_image_bytes(url: &str) -> Result<Arc<[u8]>, String> {
+    // Encoded-only traffic never goes through `schedule_fetch`, so trigger
+    // the once-only disk eviction maintenance from here as well.
+    start_disk_maintenance_once();
     if let Some(bytes) = load_bytes_from_disk(url).await {
         crate::performance::counters().record_image_disk_hit();
         return Ok(Arc::from(bytes));
