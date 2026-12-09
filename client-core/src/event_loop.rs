@@ -659,7 +659,7 @@ pub fn start_event_loop(
                                 .and_then(|url_str| url::Url::parse(url_str).ok());
                             let avatar_image = parsed_url
                                 .as_ref()
-                                .and_then(|u| image_cache::get_poster_image(Some(u)));
+                                .and_then(|u| image_cache::get_avatar_image(Some(u)));
                             ui.emit(UiEvent::AuthUpdated {
                                 email: email.clone(),
                                 avatar_letter,

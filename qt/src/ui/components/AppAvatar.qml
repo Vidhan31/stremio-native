@@ -32,8 +32,9 @@ Rectangle {
         fillMode: Image.PreserveAspectCrop
         asynchronous: true
         cache: true
-        sourceSize.width: appAvatarRoot.avatarSize * 2
-        sourceSize.height: appAvatarRoot.avatarSize * 2
+        mipmap: false
+        sourceSize.width: ThemeHelper.scaledPixels(appAvatarRoot.avatarSize, Screen.devicePixelRatio, 256)
+        sourceSize.height: ThemeHelper.scaledPixels(appAvatarRoot.avatarSize, Screen.devicePixelRatio, 256)
     }
 
     Text {

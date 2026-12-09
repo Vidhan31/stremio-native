@@ -266,6 +266,10 @@ Item {
                                 source: addonCard.logoSource
                                 fillMode: Image.PreserveAspectFit
                                 asynchronous: true
+                                cache: true
+                                mipmap: false
+                                sourceSize.width: ThemeHelper.scaledPixels(44, Screen.devicePixelRatio, 128)
+                                sourceSize.height: ThemeHelper.scaledPixels(44, Screen.devicePixelRatio, 128)
                             }
 
                             AppIcon {

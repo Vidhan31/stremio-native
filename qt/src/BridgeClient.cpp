@@ -7,6 +7,7 @@
 #include <QByteArray>
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QDebug>
 #include <QGuiApplication>
 #include <QMetaObject>
 #include <QMutex>
@@ -422,21 +423,27 @@ struct CallbackAccess {
         postToReceiver(receiver, [](BridgeClient* client) { client->handleRustCommunityAdultUnlocked(); });
     }
 
-    static void onImageFetched(std::size_t receiver, std::uint64_t requestId, bool ok, std::uint32_t width,
-                               std::uint32_t height, const QByteArray& rgba, const QString& error) {
+    static void onImageFetched(std::size_t receiver, std::uint64_t requestId, bool ok, bool encoded,
+                               std::uint32_t width, std::uint32_t height, const QByteArray& data,
+                               const QString& error) {
         const auto gate = fromReceiverToken(receiver);
         if (!gate || !gate->alive.load(std::memory_order_acquire)) {
             return;
         }
+        StremioImageProvider* provider = nullptr;
         {
+            // Copy the provider pointer, then release the gate mutex
+            // before delivering: delivery enqueues decode work and must
+            // never run heavy work under this lock.
             const QMutexLocker lock(&gate->imageProviderMutex);
-            if (gate->imageProvider != nullptr) {
-                gate->imageProvider->deliverResult(requestId, ok, width, height, rgba, error);
-                return;
-            }
+            provider = gate->imageProvider;
         }
-        postToReceiver(receiver, [requestId, ok, width, height, rgba, error](BridgeClient* client) {
-            client->handleRustImageFetched(requestId, ok, width, height, rgba, error);
+        if (provider != nullptr) {
+            provider->deliverResult(requestId, ok, encoded, width, height, data, error);
+            return;
+        }
+        postToReceiver(receiver, [requestId, ok, encoded, width, height, data, error](BridgeClient* client) {
+            client->handleRustImageFetched(requestId, ok, encoded, width, height, data, error);
         });
     }
 };
@@ -592,9 +599,9 @@ void BridgeClient::startSession() {
             // of the previous session.
             const QMutexLocker gateLock(&freshGate->imageProviderMutex);
             freshGate->imageProvider = m_imageProvider;
-            if (m_imageProvider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {
-                m_imageProvider->setAvatarImage(m_impl->lastAuth->avatarImage);
-            }
+        }
+        if (m_imageProvider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {
+            m_imageProvider->setAvatarImage(m_impl->lastAuth->avatarImage);
         }
         const auto freshToken = registerCallbackGate(freshGate);
         unregisterCallbackGate(previousToken);
@@ -740,14 +747,17 @@ void BridgeClient::setImageProvider(StremioImageProvider* provider) {
     // Retained on BridgeClient so startSession() can initialize each
     // fresh callback gate with it.
     m_imageProvider = provider;
-    const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
-    m_impl->callbackGate->imageProvider = provider;
+    {
+        const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
+        m_impl->callbackGate->imageProvider = provider;
+    }
     if (provider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {
         provider->setAvatarImage(m_impl->lastAuth->avatarImage);
     }
 }
 
-bool BridgeClient::requestImageAsync(std::uint64_t requestId, const QString& url) {
+bool BridgeClient::requestImageAsync(std::uint64_t requestId, const QString& url, int maxWidth, int maxHeight,
+                                     bool qtSupportsWebp) {
     const QMutexLocker lock(&m_impl->sessionMutex);
     if (!m_impl->session.has_value()) {
         return false;
@@ -756,10 +766,25 @@ bool BridgeClient::requestImageAsync(std::uint64_t requestId, const QString& url
         const auto receiverToken = m_impl->callbackToken;
         const QByteArray utf8 = url.toUtf8();
         (*m_impl->session)
-            ->fetch_image(receiverToken, requestId, rust::Str(utf8.constData(), static_cast<std::size_t>(utf8.size())));
+            ->fetch_image(receiverToken, requestId, rust::Str(utf8.constData(), static_cast<std::size_t>(utf8.size())),
+                          maxWidth > 0 ? static_cast<std::uint32_t>(maxWidth) : 0U,
+                          maxHeight > 0 ? static_cast<std::uint32_t>(maxHeight) : 0U, qtSupportsWebp);
         return true;
     } catch (const std::exception&) {
         return false;
+    }
+}
+
+void BridgeClient::cancelImageAsync(std::uint64_t requestId) {
+    const QMutexLocker lock(&m_impl->sessionMutex);
+    if (!m_impl->session.has_value()) {
+        return;
+    }
+    try {
+        (*m_impl->session)->cancel_image(requestId);
+    } catch (const std::exception&) {
+        // Cancellation is best-effort: the provider-side cancelled set
+        // already suppresses the pending decode/delivery.
     }
 }
 
@@ -974,11 +999,13 @@ void BridgeClient::handleRustProfileManagerMessage(const QString& message) {
 
 void BridgeClient::handleRustAuthUpdated(const AuthState& state) {
     m_impl->lastAuth = state;
+    StremioImageProvider* provider = nullptr;
     {
         const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
-        if (m_impl->callbackGate->imageProvider != nullptr) {
-            m_impl->callbackGate->imageProvider->setAvatarImage(state.avatarImage);
-        }
+        provider = m_impl->callbackGate->imageProvider;
+    }
+    if (provider != nullptr) {
+        provider->setAvatarImage(state.avatarImage);
     }
     emit authUpdated(state);
 }
@@ -1001,11 +1028,13 @@ void BridgeClient::handleRustGuestLogin() {
 
 void BridgeClient::handleRustLoggedOut() {
     m_impl->lastAuth = AuthState {};
+    StremioImageProvider* provider = nullptr;
     {
         const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
-        if (m_impl->callbackGate->imageProvider != nullptr) {
-            m_impl->callbackGate->imageProvider->setAvatarImage({});
-        }
+        provider = m_impl->callbackGate->imageProvider;
+    }
+    if (provider != nullptr) {
+        provider->setAvatarImage({});
     }
     emit loggedOut();
 }
@@ -1180,11 +1209,24 @@ void BridgeClient::handleRustCommunityAdultUnlocked() {
     emit communityAdultUnlocked();
 }
 
-void BridgeClient::handleRustImageFetched(std::uint64_t requestId, bool ok, std::uint32_t width, std::uint32_t height,
-                                          const QByteArray& rgba, const QString& error) {
-    const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
-    if (m_impl->callbackGate->imageProvider != nullptr) {
-        m_impl->callbackGate->imageProvider->deliverResult(requestId, ok, width, height, rgba, error);
+void BridgeClient::handleRustImageFetched(std::uint64_t requestId, bool ok, bool encoded, std::uint32_t width,
+                                          std::uint32_t height, const QByteArray& data, const QString& error) {
+    StremioImageProvider* provider = nullptr;
+    {
+        const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
+        // Fall back to the provider retained on BridgeClient: dropping a
+        // result here leaves the QML Image in Loading forever with no
+        // error anywhere, which is exactly how a gate that lost its
+        // provider presented as "images are not loading".
+        provider =
+            m_impl->callbackGate->imageProvider != nullptr ? m_impl->callbackGate->imageProvider : m_imageProvider;
+    }
+    // Deliver after releasing the gate mutex (see onImageFetched).
+    if (provider != nullptr) {
+        provider->deliverResult(requestId, ok, encoded, width, height, data, error);
+    } else {
+        qWarning() << "Dropping image result requestId=" << requestId << "ok=" << ok
+                   << ": no image provider registered";
     }
 }
 
@@ -1641,10 +1683,10 @@ void on_community_adult_unlocked(std::size_t receiver) {
 }
 
 void on_image_fetched(std::size_t receiver, const ImageResultData& result) {
-    const QByteArray rgba(reinterpret_cast<const char*>(result.rgba.data()),
-                          static_cast<qsizetype>(result.rgba.size()));
-    stremio::qt::CallbackAccess::onImageFetched(receiver, result.request_id, result.ok, result.width, result.height,
-                                                rgba, stremio::qt::toQString(result.error));
+    const QByteArray data(reinterpret_cast<const char*>(result.data.data()),
+                          static_cast<qsizetype>(result.data.size()));
+    stremio::qt::CallbackAccess::onImageFetched(receiver, result.request_id, result.ok, result.encoded, result.width,
+                                                result.height, data, stremio::qt::toQString(result.error));
 }
 
 } // namespace stremio::bridge

@@ -83,8 +83,10 @@ T.Button {
                 fillMode: Image.PreserveAspectCrop
                 asynchronous: true
                 cache: true
-                sourceSize.width: mediaCardRoot.cardW * 2
-                sourceSize.height: mediaCardRoot.posterH * 2
+                retainWhileLoading: false
+                mipmap: false
+                sourceSize.width: ThemeHelper.scaledPixels(mediaCardRoot.cardW, Screen.devicePixelRatio, 512)
+                sourceSize.height: ThemeHelper.scaledPixels(mediaCardRoot.posterH, Screen.devicePixelRatio, 512)
                 opacity: status === Image.Ready ? 1.0 : 0.0
 
                 Behavior on opacity {

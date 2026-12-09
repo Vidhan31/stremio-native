@@ -383,6 +383,11 @@ Item {
                                             fillMode: Image.PreserveAspectCrop
                                             asynchronous: true
                                             cache: true
+                                            mipmap: false
+                                            sourceSize.width: ThemeHelper.scaledPixels(Math.round(posterButton.width),
+                                                                                       Screen.devicePixelRatio, 256)
+                                            sourceSize.height: ThemeHelper.scaledPixels(Math.round(posterButton.height),
+                                                                                        Screen.devicePixelRatio, 256)
                                         }
                                     }
                                 }
@@ -532,6 +537,9 @@ Item {
                                     fillMode: Image.PreserveAspectCrop
                                     asynchronous: true
                                     cache: true
+                                    mipmap: false
+                                    sourceSize.width: ThemeHelper.scaledPixels(46, Screen.devicePixelRatio, 256)
+                                    sourceSize.height: ThemeHelper.scaledPixels(68, Screen.devicePixelRatio, 256)
                                 }
                             }
 

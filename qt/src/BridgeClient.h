@@ -71,7 +71,9 @@ public:
 
     // Internal C++ collaboration APIs for sibling controllers and providers.
     void setImageProvider(StremioImageProvider* provider);
-    bool requestImageAsync(std::uint64_t requestId, const QString& url);
+    bool requestImageAsync(std::uint64_t requestId, const QString& url, int maxWidth, int maxHeight,
+                           bool qtSupportsWebp);
+    void cancelImageAsync(std::uint64_t requestId);
     bool withSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
     bool withActiveSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
     bool copyTextToClipboard(const QString& text) const;
@@ -204,8 +206,8 @@ private:
                                          std::uint64_t revision);
     void handleRustCommunityAddonsUnavailable(const QString& message, std::uint64_t revision);
     void handleRustCommunityAdultUnlocked();
-    void handleRustImageFetched(std::uint64_t requestId, bool ok, std::uint32_t width, std::uint32_t height,
-                                const QByteArray& rgba, const QString& error);
+    void handleRustImageFetched(std::uint64_t requestId, bool ok, bool encoded, std::uint32_t width,
+                                std::uint32_t height, const QByteArray& data, const QString& error);
 
     struct Impl;
     std::unique_ptr<Impl> m_impl;

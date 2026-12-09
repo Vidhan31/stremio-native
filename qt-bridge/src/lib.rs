@@ -23,6 +23,7 @@ mod convert;
 )]
 mod bridge_impl {
     use std::{
+        collections::HashMap,
         sync::{Arc, Mutex, OnceLock},
         time::Duration,
     };
@@ -373,14 +374,21 @@ mod bridge_impl {
             configuration_required: bool,
         }
 
-        /// Async RGBA8 decoded image delivery payload for `StremioImageProvider`.
+        /// Async image delivery payload for `StremioImageProvider`.
+        ///
+        /// When `encoded` is true, `data` holds the raw compressed image
+        /// bytes (JPEG/PNG/WebP/...) and `width`/`height` are 0; Qt decodes
+        /// and scales it natively. When `encoded` is false, `data` holds
+        /// decoded RGBA8888 pixels at `width` x `height` (the fallback for
+        /// formats Qt cannot decode, e.g. WebP without the `qwebp` plugin).
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct ImageResultData {
             request_id: u64,
             ok: bool,
+            encoded: bool,
             width: u32,
             height: u32,
-            rgba: Vec<u8>,
+            data: Vec<u8>,
             error: String,
         }
 
@@ -508,7 +516,20 @@ mod bridge_impl {
             fn delete_profile(&self, profile_id: &str, owner_pin: &str) -> Result<()>;
 
             /// Fetches an image asynchronously through `client-core`'s image cache.
-            fn fetch_image(&self, receiver: usize, request_id: u64, url: &str) -> Result<()>;
+            ///
+            /// `max_width`/`max_height` bound the Rust-side fallback decode;
+            /// `qt_supports_webp` reports whether Qt has the `qwebp` plugin.
+            fn fetch_image(
+                &self,
+                receiver: usize,
+                request_id: u64,
+                url: &str,
+                max_width: u32,
+                max_height: u32,
+                qt_supports_webp: bool,
+            ) -> Result<()>;
+            /// Aborts the in-flight image fetch for `request_id`, if any.
+            fn cancel_image(&self, request_id: u64);
 
             // Window / navigation lifecycle
             fn select_tab(&self, tab: i32) -> Result<()>;
@@ -724,6 +745,8 @@ mod bridge_impl {
         profile_selection_tx: Option<UnboundedSender<(String, String)>>,
         ui_state: Option<Arc<AppUiState>>,
         controllers: Arc<Mutex<Option<ActiveControllers>>>,
+        /// In-flight image fetches by request id, so Qt can cancel them.
+        image_tasks: Arc<Mutex<HashMap<u64, JoinHandle<()>>>>,
     }
 
     impl std::fmt::Debug for SessionHandle {
@@ -749,6 +772,7 @@ mod bridge_impl {
         }
 
         fn shutdown_inner(&mut self) -> Result<(), String> {
+            self.abort_image_tasks();
             self.ui_state = None;
             *self
                 .controllers
@@ -872,33 +896,60 @@ mod bridge_impl {
             self.with_controllers(|c| c.profiles.delete_profile(profile_id, owner_pin))
         }
 
-        fn fetch_image(&self, receiver: usize, request_id: u64, url: &str) -> Result<(), String> {
+        fn fetch_image(
+            &self,
+            receiver: usize,
+            request_id: u64,
+            url: &str,
+            max_width: u32,
+            max_height: u32,
+            qt_supports_webp: bool,
+        ) -> Result<(), String> {
             let Some(runtime) = self.runtime.as_ref() else {
                 return Err("session runtime is not running".to_owned());
             };
             let url = url.to_owned();
-            runtime.spawn(async move {
-                let result = match client_core::image_cache::request_image_async(url).await {
-                    Ok(image) => ffi::ImageResultData {
-                        request_id,
-                        ok: true,
-                        width: image.width,
-                        height: image.height,
-                        rgba: image.pixels.to_vec(),
-                        error: String::new(),
-                    },
-                    Err(error) => ffi::ImageResultData {
-                        request_id,
-                        ok: false,
-                        width: 0,
-                        height: 0,
-                        rgba: Vec::new(),
-                        error,
-                    },
-                };
+            let image_tasks = Arc::clone(&self.image_tasks);
+            let task_image_tasks = Arc::clone(&image_tasks);
+            let handle = runtime.spawn(async move {
+                let result =
+                    fetch_image_result(request_id, url, max_width, max_height, qt_supports_webp)
+                        .await;
                 crate::convert::dispatch_image_fetched(receiver, &result);
+                task_image_tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&request_id);
             });
+            let previous = image_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(request_id, handle);
+            if let Some(previous) = previous {
+                previous.abort();
+            }
             Ok(())
+        }
+
+        fn cancel_image(&self, request_id: u64) {
+            let handle = self
+                .image_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&request_id);
+            if let Some(handle) = handle {
+                handle.abort();
+            }
+        }
+
+        fn abort_image_tasks(&self) {
+            let mut tasks = self
+                .image_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (_, handle) in tasks.drain() {
+                handle.abort();
+            }
         }
 
         fn select_tab(&self, tab: i32) -> Result<(), String> {
@@ -1348,8 +1399,88 @@ mod bridge_impl {
         }
     }
 
+    /// Whether Qt's bundled image plugins can decode `bytes` directly.
+    ///
+    /// JPEG, PNG, GIF, BMP, and TIFF are covered by the standard plugins;
+    /// WebP additionally requires the `qwebp` plugin to be installed.
+    fn qt_can_decode_bytes(bytes: &[u8], qt_supports_webp: bool) -> bool {
+        if client_core::image_cache::is_webp_bytes(bytes) {
+            return qt_supports_webp;
+        }
+        if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'] {
+            return true; // PNG
+        }
+        if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+            return true; // JPEG
+        }
+        if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+            return true; // GIF
+        }
+        if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+            return true; // BMP
+        }
+        if bytes.len() >= 4 && (&bytes[..4] == b"II\x2A\x00" || &bytes[..4] == b"MM\x00\x2A") {
+            return true; // TIFF
+        }
+        false
+    }
+
+    /// Fetches compressed bytes for `url` and shapes the FFI result: raw
+    /// encoded bytes when Qt can decode them natively, otherwise RGBA
+    /// decoded (bounded) on a blocking thread via the Rust `image` crate.
+    async fn fetch_image_result(
+        request_id: u64,
+        url: String,
+        max_width: u32,
+        max_height: u32,
+        qt_supports_webp: bool,
+    ) -> ffi::ImageResultData {
+        let failure = |error: String| ffi::ImageResultData {
+            request_id,
+            ok: false,
+            encoded: false,
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+            error,
+        };
+        let bytes = match client_core::image_cache::request_image_bytes_async(url).await {
+            Ok(bytes) => bytes,
+            Err(error) => return failure(error),
+        };
+        if qt_can_decode_bytes(&bytes, qt_supports_webp) {
+            return ffi::ImageResultData {
+                request_id,
+                ok: true,
+                encoded: true,
+                width: 0,
+                height: 0,
+                data: bytes.to_vec(),
+                error: String::new(),
+            };
+        }
+        match tokio::task::spawn_blocking(move || {
+            client_core::image_cache::decode_bytes_to_rgba(&bytes, max_width, max_height)
+        })
+        .await
+        {
+            Ok(Ok(image)) => ffi::ImageResultData {
+                request_id,
+                ok: true,
+                encoded: false,
+                width: image.width,
+                height: image.height,
+                data: image.pixels.to_vec(),
+                error: String::new(),
+            },
+            Ok(Err(error)) => failure(error),
+            Err(error) => failure(format!("image decoder stopped: {error}")),
+        }
+    }
+
     impl Drop for SessionHandle {
         fn drop(&mut self) {
+            self.abort_image_tasks();
             if self.startup_task.is_some() {
                 let _ = self.shutdown_inner();
             }
@@ -1483,6 +1614,11 @@ mod bridge_impl {
     }
 
     pub(super) fn start_session(receiver: usize) -> Result<Box<SessionHandle>, String> {
+        // Qt fetches posters/logins itself through StremioImageProvider's
+        // compressed-bytes path; stop client-core from eagerly decoding
+        // RGBA buffers onto every view struct (only the avatar, delivered
+        // through the auth state, still uses decoded images).
+        client_core::image_cache::set_eager_decoding_enabled(false);
         let runtime = build_tokio_runtime()?;
         let PrimaryInstance {
             initial_command,
@@ -1499,6 +1635,7 @@ mod bridge_impl {
                     profile_selection_tx: None,
                     ui_state: None,
                     controllers: Arc::new(Mutex::new(None)),
+                    image_tasks: Arc::new(Mutex::new(HashMap::new())),
                 }));
             }
             Err(error) => {
@@ -1584,6 +1721,7 @@ mod bridge_impl {
             profile_selection_tx: Some(profile_selection_tx),
             ui_state: Some(handle_ui_state),
             controllers,
+            image_tasks: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
 
@@ -1600,6 +1738,29 @@ mod bridge_impl {
         use super::*;
 
         #[test]
+        fn qt_can_decode_bytes_matches_plugin_coverage() {
+            // WebP is only decodable by Qt when the qwebp plugin is present.
+            let webp = [b'R', b'I', b'F', b'F', 0, 0, 0, 0, b'W', b'E', b'B', b'P'];
+            assert!(qt_can_decode_bytes(&webp, true));
+            assert!(!qt_can_decode_bytes(&webp, false));
+
+            // Standard plugin formats are always handed to Qt encoded.
+            assert!(qt_can_decode_bytes(
+                &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'],
+                false
+            ));
+            assert!(qt_can_decode_bytes(&[0xFF, 0xD8, 0xFF, 0xE0], false));
+            assert!(qt_can_decode_bytes(b"GIF89a", false));
+            assert!(qt_can_decode_bytes(b"BM....", false));
+            assert!(qt_can_decode_bytes(b"II\x2A\x00", false));
+            assert!(qt_can_decode_bytes(b"MM\x00\x2A", false));
+
+            // Unknown payloads fall back to the Rust decoder.
+            assert!(!qt_can_decode_bytes(b"not an image", true));
+            assert!(!qt_can_decode_bytes(&[], true));
+        }
+
+        #[test]
         fn set_logical_width_succeeds_before_controllers_initialize() {
             let ui_state = Arc::new(AppUiState::default());
             let handle = SessionHandle {
@@ -1608,6 +1769,7 @@ mod bridge_impl {
                 profile_selection_tx: None,
                 ui_state: Some(Arc::clone(&ui_state)),
                 controllers: Arc::new(Mutex::new(None)),
+                image_tasks: Arc::new(Mutex::new(HashMap::new())),
             };
 
             handle.set_logical_width(1320.0);
@@ -1619,6 +1781,7 @@ mod bridge_impl {
                 profile_selection_tx: None,
                 ui_state: None,
                 controllers: Arc::new(Mutex::new(None)),
+                image_tasks: Arc::new(Mutex::new(HashMap::new())),
             };
             forwarded.set_logical_width(1280.0);
         }
