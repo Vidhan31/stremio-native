@@ -31,8 +31,8 @@ static IMAGE_CACHE: OnceLock<Cache<String, ImageEntry>> = OnceLock::new();
 static REQUIRED_IMAGE_CACHE: OnceLock<Cache<String, ImageEntry>> = OnceLock::new();
 static COMPRESSED_IMAGE_CACHE: OnceLock<Cache<String, Arc<[u8]>>> = OnceLock::new();
 static PENDING_BYTES_WAITERS: OnceLock<PendingBytesWaiters> = OnceLock::new();
-/// Eager decoded-image fetching for view models. Defaults to `true` so the
-/// Slint frontend (and tests) keep working; the Qt bridge disables it so
+/// Eager decoded-image fetching for view models. Defaults to `true` so tests
+/// keep working; the Qt bridge disables it so
 /// catalog/search/calendar views never decode posters that Qt will fetch
 /// again itself through `StremioImageProvider`.
 static EAGER_DECODING_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -1028,7 +1028,7 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
     let decoder = reader.into_decoder().map_err(|error| error.to_string())?;
     let (width, height) = decoder.dimensions();
 
-    // Decode posters straight into Slint's backing allocation instead of building
+    // Decode posters straight into the final RGBA buffer instead of building
     // an intermediate `DynamicImage` and copying out of it. Posters are already
     // small, so only the oversized fallback below needs to resize.
     if width <= MAX_DECODE_WIDTH

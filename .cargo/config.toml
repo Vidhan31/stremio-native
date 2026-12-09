@@ -3,8 +3,9 @@
 # table into the Stremio GUI executable. The GUI supplies its own icon/version.
 STREAM_SERVER_SKIP_WINDOWS_RESOURCES = "1"
 # The pinned stream-server build script otherwise silently falls back to
-# x64-windows-static, whose /MT objects are ABI-incompatible with Skia's /MD
-# binaries. External CI values still take precedence over these local defaults.
+# x64-windows-static, whose /MT objects are ABI-incompatible with the /MD
+# binaries used elsewhere in this tree. External CI values still take
+# precedence over these local defaults.
 VCPKGRS_TRIPLET = "x64-windows-v3-static-md-release"
 VCPKG_INSTALLED_DIR = { value = "vcpkg_installed", relative = true }
 
@@ -15,21 +16,13 @@ rustflags = [
     "-C",
     "target-cpu=x86-64-v3",
     # rust-lld links this tree far faster than MSVC link.exe, but it enforces
-    # duplicate symbols strictly where link.exe does not. Skia bundles a static
-    # ICU (`skunicode_icu.lib`) while the `windows` crate emits a raw-dylib
-    # import library for the system `icuuc.dll`, and 20 ICU symbols are defined
-    # by both. link.exe accepts this by design (LNK4006, "second definition
-    # ignored"); lld rejects it. The duplicate cannot be removed at the source:
-    # Slint's renderer needs skia's `textlayout`, and `Win32_Globalization` is
-    # requested independently by `accesskit_windows` and `tao`.
+    # duplicate symbols strictly where link.exe does not. Tolerate duplicates
+    # (first definition wins, as link.exe does with LNK4006) instead of
+    # failing the link on them.
     "-C",
     "linker=rust-lld",
-    # Restores link.exe's behaviour of taking the first definition. Verify after
-    # a toolchain or skia bump that `icuuc.dll` is still absent from the built
-    # executable's import table -- its absence is what proves Skia's static ICU
-    # won. If it ever appears, Skia's text shaping is calling the system ICU
-    # instead, which shows up as wrong grapheme/line breaking in non-Latin
-    # scripts rather than as a crash.
+    # Restores link.exe's behaviour of taking the first definition for any
+    # duplicate symbol.
     "-C",
     "link-arg=/FORCE:MULTIPLE",
     "-C",

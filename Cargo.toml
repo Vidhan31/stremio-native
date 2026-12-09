@@ -15,7 +15,6 @@ members = [
     "bindings/libtorrent-sys",
     "bindings/async-sevenz",
 ]
-exclude = ["vendor/i-slint-renderer-skia"]
 
 [workspace.package]
 rust-version = "1.95"
@@ -52,9 +51,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 self_update = { version = "1.3.3", default-features = false, features = ["reqwest", "rustls", "archive-zip", "compression-zip-deflate", "github"] }
 zip = { version = "9.7.3", default-features = false, features = ["deflate"] }
-slint = { version = "=1.19.0", default-features = false }
-# Keep the compiler aligned with the runtime and local renderer patch.
-slint-build = "=1.19.0"
 stremio-core = { git = "https://github.com/Stremio/stremio-core.git", rev = "feff147bc1be9585ecde5a902065704b8d7414d7", features = ["derive", "analytics", "env-future-send"] }
 stream-server = { path = "server", package = "server", default-features = false, features = ["libtorrent"] }
 sys-locale = "0.3.2"
@@ -81,11 +77,6 @@ mlua = { version = "0.12.2", features = ["lua54", "vendored", "serialize"] }
 minidumper = "0.11.0"
 turso = { version = "0.8.3", default-features = false }
 
-[patch.crates-io]
-# Slint's unversioned OpenGL request maps to exactly 3.3 in glutin. Try newer
-# desktop contexts first so drivers can use their highest supported version.
-i-slint-renderer-skia = { path = "vendor/i-slint-renderer-skia" }
-
 [profile.release]
 opt-level = 3
 # ThinLTO instead of `true` (fat). Fat LTO merges the whole program into one
@@ -101,9 +92,9 @@ strip = true
 
 # Build scripts, proc macros and their dependencies never ship in the binary,
 # so optimizing them cannot affect the app's runtime. They are not left at
-# opt-level 0 either: this tree runs real work at build time -- the Slint
-# compiler over ui/app.slint and the cxx bridge -- and an unoptimized compiler
-# is slow enough to cost more than the build saves. opt-level 1 is the point
+# opt-level 0 either: this tree runs real work at build time -- the cxx
+# bridge -- and an unoptimized compiler is slow enough to cost more than the
+# build saves. opt-level 1 is the point
 # where that work is close to full speed while compiling far faster than 3.
 [profile.release.build-override]
 opt-level = 1

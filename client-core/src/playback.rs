@@ -62,7 +62,7 @@ fn stream_selection_id(resource_index: usize, stream_index: usize) -> String {
     format!("stream:{resource_index}:{stream_index}")
 }
 
-/// Keeps full core stream selections out of the Slint presentation model.
+/// Keeps full core stream selections out of the frontend presentation model.
 #[derive(Default)]
 pub struct PlaybackSelections {
     entries: RwLock<HashMap<String, RegisteredSelection>>,
@@ -178,7 +178,7 @@ impl PlaybackSelections {
 
             for (stream_index, stream) in streams.iter().enumerate() {
                 // Stable IDs let the event loop skip replacing an unchanged
-                // Slint stream model when an unrelated core field updates.
+                // stream model in the frontend when an unrelated core field updates.
                 let id = stream_selection_id(resource_index, stream_index);
                 let name = stream.name.clone().unwrap_or_else(|| "Stream".to_owned());
                 let description = stream.description.clone().unwrap_or_default();

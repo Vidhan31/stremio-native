@@ -13,8 +13,8 @@ Commands:
   create       Create or update the distrobox container from distrobox.ini
   enter        Enter the interactive container terminal
   build-server Build libtorrent via vcpkg and compile stream-server
-  build-app    Compile stremio-native
-  run          Run the stremio-native GUI application from inside the container
+  build-app    Compile the Qt QML frontend
+  run          Run the Qt QML GUI application from inside the container
   rm           Remove the container
   help         Show this message
 EOF
@@ -55,8 +55,10 @@ case "$cmd" in
             export VCPKGRS_TRIPLET=x64-linux-release
             export STREMIO_MPV_DIR=/opt/stremio-mpv
             export PKG_CONFIG_PATH=/opt/stremio-mpv/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
-            cd "'"$PROJECT_DIR"'"
-            cargo build --package stremio-native
+            export QT_DIR=/opt/qt/6.12.1/gcc_64
+            cd "'"$PROJECT_DIR"'/qt"
+            cmake --preset linux-qt6-debug
+            cmake --build --preset build-debug
         '
         ;;
     run)
@@ -67,8 +69,11 @@ case "$cmd" in
             export VCPKGRS_TRIPLET=x64-linux-release
             export STREMIO_MPV_DIR=/opt/stremio-mpv
             export PKG_CONFIG_PATH=/opt/stremio-mpv/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
-            cd "'"$PROJECT_DIR"'"
-            cargo run --package stremio-native
+            export QT_DIR=/opt/qt/6.12.1/gcc_64
+            cd "'"$PROJECT_DIR"'/qt"
+            cmake --preset linux-qt6-debug
+            cmake --build --preset build-debug
+            ./build/stremio-qt
         '
         ;;
     rm)

@@ -18,7 +18,6 @@ reviews:
     auto_incremental_review: false
 
   path_filters:
-    - "!app/**"
     - "!vendor/**"
     - "!vcpkg-overlays/**"
     - "!triplets/**"
@@ -53,7 +52,7 @@ reviews:
     - path: "client-core/**"
       instructions: |
         - Upstream `Stremio/stremio-core` is pinned as-is (do not suggest forking it). Its events (`UserAuthenticated`, `AddonsPulledFromAPI`, `UserPulledFromAPI`) carry no request IDs or account keys, and `ActionCtx::Logout` does not abort in-flight futures. Do not flag races that only exist due to these upstream boundaries.
-        - Keep `client-core` free of Qt, Slint, and FFI types. Never retain raw passwords in retired/history auth structs.
+        - Keep `client-core` free of Qt and FFI types. Never retain raw passwords in retired/history auth structs.
         - Selected metadata IDs (e.g., `tmdb:...`) can differ from `MetaItem.preview.id` (`tt...`); library projections and mutations must resolve through the same strict preview-ID helper.
 
     - path: "core-env/**"
