@@ -347,7 +347,7 @@ impl ProfileController {
                             Some(previous_id.as_str().to_owned()),
                         );
                     }
-                    let mut tokenless_logout_deferred = false;
+                    let mut tokenless_addon_ready = false;
                     match token {
                         Some(token) => {
                             // Serialize behind any in-flight user pull (e.g. a
@@ -384,15 +384,31 @@ impl ProfileController {
                             // a flag no completion consumes, so dispatch the
                             // guest logout immediately instead, unless the
                             // settle handler already dispatched one.
-                            tokenless_logout_deferred = cancelled_auth.is_some()
+                            // The guest logout is owned as pending
+                            // state, dispatched only when no switch
+                            // pull is in flight and no cancelled login
+                            // is running: core would otherwise accept
+                            // a superseded explicit-token pull's result
+                            // after the logout and install that account
+                            // under the guest scope. The pull-completion
+                            // and auth-settle handlers dispatch it (and
+                            // the add-on pull below) when it becomes
+                            // ready.
+                            ui_state.store_pending_guest_logout(generation);
+                            let tokenless_logout_deferred = cancelled_auth.is_some()
                                 && ui_state.defer_logout_until_auth_settles();
-                            if !tokenless_logout_deferred
-                                && !ui_state.take_logout_dispatched_on_auth_settle()
-                            {
+                            if tokenless_logout_deferred {
+                                // The settle handler dispatches the
+                                // logout (and the armed add-on pull).
+                            } else if ui_state.take_logout_dispatched_on_auth_settle() {
+                                ui_state.clear_pending_guest_logout();
+                                tokenless_addon_ready = true;
+                            } else if ui_state.take_pending_guest_logout_if_ready() {
                                 runtime.dispatch(RuntimeAction {
                                     field: None,
                                     action: Action::Ctx(ActionCtx::Logout),
                                 });
+                                tokenless_addon_ready = true;
                             }
                         }
                     }
@@ -403,7 +419,7 @@ impl ProfileController {
                         // installs the default profile before processing
                         // this pull; its completion settles the add-on
                         // loading state.
-                        if ui_state.arm_profile_addons_pull(None) && !tokenless_logout_deferred {
+                        if ui_state.arm_profile_addons_pull(None) && tokenless_addon_ready {
                             runtime.dispatch(RuntimeAction {
                                 field: Some(AppModelField::Ctx),
                                 action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -1769,6 +1785,13 @@ pub(crate) fn dispatch_sync_now_actions(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: &AppUiState,
 ) {
+    // Serialize admission + dispatch against profile scope/secrets
+    // commits (which take the same transition lock): a switch that
+    // wins the lock first makes the refresh claim below fail its
+    // barrier check and retain the request; a refresh that wins
+    // dispatches while the outgoing scope is still the one its
+    // actions were admitted under.
+    let _transition_guard = ui_state.profile_transition_lock();
     let (has_auth, auth_key) = runtime.model().map_or((false, None), |model| {
         (
             model.ctx.profile.auth.is_some(),
@@ -2126,7 +2149,7 @@ impl AppSession {
             ui.clone(),
             Arc::clone(&ui_state),
         );
-        let switch_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let switch_lock = ui_state.profile_switch_lock();
         let addons = AddonsController::new(
             Arc::clone(&runtime),
             navigation.clone(),

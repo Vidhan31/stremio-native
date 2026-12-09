@@ -250,11 +250,16 @@ pub fn build_sync(
         && runtime.model().is_ok_and(|model| {
             board_plan_matches(board, &model.ctx.profile, &model.ctx.content_settings)
         });
-    let first_sync_complete = first_sync_complete(board, ui_state, plan_matches);
+    let mut first_sync_complete = first_sync_complete(board, ui_state, plan_matches);
     if first_sync_complete && let Some(sync_id) = completed_sync_id {
         // Settle only the sync whose completion this plan was checked
         // against; a newer sync begun meanwhile keeps its own state.
-        let _ = ui_state.finish_profile_addons_sync_for(sync_id);
+        // If settlement is rejected because a newer sync superseded
+        // this projection, do not publish "complete": the newer sync
+        // is still loading and an empty board would read as loaded.
+        if !ui_state.finish_profile_addons_sync_for(sync_id) {
+            first_sync_complete = false;
+        }
     }
     let mut fingerprint = Fingerprint::new();
     fingerprint.bool(first_sync_complete);

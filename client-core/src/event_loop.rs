@@ -984,7 +984,8 @@ fn handle_cancelled_auth_completion(
         // would have suppressed its completion and let an identical
         // retry be completed by this attempt's late result.
         let deferred_logout = ui_state.take_logout_on_auth_settle();
-        if logout_on_settle || deferred_logout {
+        let logout_dispatched = logout_on_settle || deferred_logout;
+        if logout_dispatched {
             runtime.dispatch(RuntimeAction {
                 field: None,
                 action: Action::Ctx(ActionCtx::Logout),
@@ -993,12 +994,26 @@ fn handle_cancelled_auth_completion(
             // logout) must be able to tell the logout was already
             // dispatched from a settlement that dispatched none.
             ui_state.note_logout_dispatched_on_auth_settle();
+            if deferred_logout {
+                // This dispatch is also the tokenless selection's
+                // owed guest logout; it no longer needs dispatching.
+                ui_state.clear_pending_guest_logout();
+            }
         }
         ui_state.settle_cancelled_auth(auth_request);
+        let mut guest_logout_dispatched = false;
+        if !logout_dispatched && ui_state.take_pending_guest_logout_if_ready() {
+            runtime.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::Logout),
+            });
+            ui_state.note_logout_dispatched_on_auth_settle();
+            guest_logout_dispatched = true;
+        }
         // Guest profile pull claimed behind the deferred logout: core
         // processes the logout first, so the pull reads the default
         // profile exactly as an immediate dispatch would have.
-        if deferred_logout && ui_state.armed_addon_pull_in_flight() {
+        if (deferred_logout || guest_logout_dispatched) && ui_state.armed_addon_pull_in_flight() {
             runtime.dispatch(RuntimeAction {
                 field: Some(crate::app_model::AppModelField::Ctx),
                 action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
@@ -1041,6 +1056,13 @@ fn restore_previous_profile_scope(
     let ui = ui.clone();
     let ui_state = Arc::clone(ui_state);
     tokio::spawn(async move {
+        // Serialize the persisted-selection write (and secrets
+        // restore) against whole profile selections, which hold the
+        // same lock for their entire transition: rechecking the
+        // generation only after acquiring it means a SQL write here
+        // can never land after a newer selection's own write.
+        let switch_lock = ui_state.profile_switch_lock();
+        let _switch_guard = switch_lock.lock().await;
         let mut restore_ok = true;
         if ui_state.profile_generation() == generation
             && let Ok(previous) = crate::profiles::ProfileId::parse(previous_profile_id.clone())
@@ -1098,6 +1120,30 @@ fn restore_previous_profile_scope(
         }
     });
     true
+}
+
+/// Dispatches a tokenless selection's owed guest logout when it
+/// became ready with this user-pull completion (no switch pull in
+/// flight, no cancelled login running), followed by the guest
+/// add-on pull claimed behind it at selection time. Core processes
+/// the logout first, so the pull reads the guest profile.
+fn dispatch_pending_guest_logout_if_ready(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: &AppUiState,
+) {
+    if ui_state.take_pending_guest_logout_if_ready() {
+        runtime.dispatch(RuntimeAction {
+            field: None,
+            action: Action::Ctx(ActionCtx::Logout),
+        });
+        ui_state.note_logout_dispatched_on_auth_settle();
+        if ui_state.armed_addon_pull_in_flight() {
+            runtime.dispatch(RuntimeAction {
+                field: Some(crate::app_model::AppModelField::Ctx),
+                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+            });
+        }
+    }
 }
 
 #[expect(
@@ -1192,6 +1238,7 @@ fn handle_core_event(
                     action: Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) }),
                 });
             }
+            dispatch_pending_guest_logout_if_ready(runtime, ui_state);
         }
         Event::UserLoggedOut { .. } => {
             // A guest profile switch resolves here: its auth projection
@@ -1419,6 +1466,7 @@ fn handle_core_event(
                         action: Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) }),
                     });
                 }
+                dispatch_pending_guest_logout_if_ready(runtime, ui_state);
                 if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) {
                     tracing::debug!("ignored user pull while logged out");
                     return;

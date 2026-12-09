@@ -58,6 +58,20 @@ pub struct AppUiState {
     /// when the logout lands, which is when that profile's account
     /// (the guest default) becomes the installed one.
     pending_guest_install: Mutex<Option<(u64, String)>>,
+    /// Guest logout owed for a tokenless selection, by generation.
+    /// Dispatched only once no switch pull is in flight and no
+    /// cancelled auth attempt is running: core would otherwise
+    /// accept a superseded explicit-token pull's result after the
+    /// logout and install the wrong account under the guest scope.
+    pending_guest_logout: Mutex<Option<u64>>,
+    /// Rollback deferred until core's own logout (scheduled on an
+    /// expired-token switch failure) has landed, by generation.
+    /// Restoring the previous scope earlier would let that logout's
+    /// guest-profile write overwrite the restored profile.
+    pending_deferred_restore: Mutex<Option<(String, u64)>>,
+    /// Serializes whole profile selections against rollback
+    /// persisted-selection writes. Shared with `ProfileController`.
+    profile_switch_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     user_pull: Mutex<UserPullState>,
     last_sync_started: Mutex<Option<Instant>>,
     local_search: Mutex<LocalSearchQueryState>,
@@ -408,6 +422,9 @@ impl AppUiState {
             auth_projection_barrier: Mutex::new(None),
             last_installed_profile_id: Mutex::new(None),
             pending_guest_install: Mutex::new(None),
+            pending_guest_logout: Mutex::new(None),
+            pending_deferred_restore: Mutex::new(None),
+            profile_switch_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             user_pull: Mutex::new(UserPullState::default()),
             last_sync_started: Mutex::new(None),
             local_search: Mutex::new(LocalSearchQueryState::default()),
@@ -1041,6 +1058,110 @@ impl AppUiState {
         if barrier.pending == Some(guest_generation) {
             barrier.pending = None;
         }
+    }
+
+    /// The lock serializing whole profile selections (shared with
+    /// `ProfileController`).
+    #[must_use]
+    pub fn profile_switch_lock(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        std::sync::Arc::clone(&self.profile_switch_lock)
+    }
+
+    /// The transition lock guarding storage-scope/secrets commits;
+    /// refresh admission (`dispatch_sync_now_actions`) holds it
+    /// across claim + dispatch so admission and scope changes are
+    /// serialized against each other.
+    pub fn profile_transition_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.profile_transition
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records the guest logout owed for a tokenless selection.
+    pub fn store_pending_guest_logout(&self, generation: u64) {
+        *self
+            .pending_guest_logout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(generation);
+    }
+
+    /// Drops a pending guest logout (its logout was dispatched by
+    /// another path).
+    pub fn clear_pending_guest_logout(&self) {
+        *self
+            .pending_guest_logout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    #[must_use]
+    pub fn guest_logout_pending(&self) -> bool {
+        self.pending_guest_logout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Takes the pending guest logout when it may dispatch now: it
+    /// belongs to the current generation, no switch pull is in
+    /// flight, and no cancelled auth attempt is running. A
+    /// superseded pending logout is dropped.
+    pub fn take_pending_guest_logout_if_ready(&self) -> bool {
+        let current = self.profile_generation();
+        {
+            let pending = self
+                .pending_guest_logout
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match *pending {
+                Some(generation) if generation == current => {}
+                Some(_) => {
+                    drop(pending);
+                    self.clear_pending_guest_logout();
+                    return false;
+                }
+                None => return false,
+            }
+        }
+        let switch_in_flight = {
+            let state = self
+                .user_pull
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            matches!(state.in_flight, Some(UserPullKind::Switch { .. }))
+        };
+        if switch_in_flight {
+            return false;
+        }
+        if self.has_cancelled_auth() {
+            return false;
+        }
+        let mut pending = self
+            .pending_guest_logout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *pending == Some(current) {
+            *pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Defers a failed switch's rollback until core's logout lands.
+    pub fn store_pending_deferred_restore(&self, profile_id: String, generation: u64) {
+        *self
+            .pending_deferred_restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((profile_id, generation));
+    }
+
+    /// Takes a deferred rollback, if any.
+    pub fn take_pending_deferred_restore(&self) -> Option<(String, u64)> {
+        self.pending_deferred_restore
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Commits a freshly selected profile's prepared secrets and
