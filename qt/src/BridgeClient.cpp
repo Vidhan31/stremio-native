@@ -574,7 +574,18 @@ void BridgeClient::startSession() {
     m_sessionShutDown = false;
     m_sessionStatus = QStringLiteral("Starting AppSession...");
     m_sessionError.clear();
-    m_impl->callbackGate->alive.store(true, std::memory_order_release);
+    // Fresh gate for this session: the previous session's gate stays
+    // dead, so its still-queued callbacks (which capture that gate)
+    // are rejected instead of being revived by flipping `alive` back
+    // to true on a gate shared with the previous session.
+    {
+        const auto previousToken = m_impl->callbackToken;
+        auto freshGate = std::make_shared<CallbackGate>(this);
+        const auto freshToken = registerCallbackGate(freshGate);
+        unregisterCallbackGate(previousToken);
+        m_impl->callbackGate = std::move(freshGate);
+        m_impl->callbackToken = freshToken;
+    }
     emit loadingChanged();
     emit sessionStateChanged();
 
@@ -602,18 +613,28 @@ void BridgeClient::startSession() {
 
 void BridgeClient::shutdownSession() {
     std::optional<rust::Box<stremio::bridge::SessionHandle>> handleToShutdown;
+    bool notifySessionShutDown = false;
     {
         const QMutexLocker lock(&m_impl->sessionMutex);
         if (!m_impl->session.has_value()) {
             if (!m_sessionShutDown) {
                 m_sessionReady = false;
                 m_sessionShutDown = true;
-                emit sessionStateChanged();
+                notifySessionShutDown = true;
             }
-            return;
+        } else {
+            handleToShutdown = std::move(m_impl->session);
+            m_impl->session.reset();
         }
-        handleToShutdown = std::move(m_impl->session);
-        m_impl->session.reset();
+    }
+
+    if (notifySessionShutDown) {
+        // Emit only after releasing sessionMutex: a direct-connected
+        // same-thread handler may call startSession(), which locks it.
+        emit sessionStateChanged();
+    }
+    if (!handleToShutdown.has_value()) {
+        return;
     }
 
     m_sessionReady = false;

@@ -21,6 +21,7 @@ T.Popup {
     focus: true
     anchors.centerIn: T.Overlay.overlay
     width: 420
+    implicitHeight: implicitContentHeight + topPadding + bottomPadding
     padding: Theme.spaceXl
     closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutside
 

@@ -10,9 +10,14 @@ default:
     @just --list
 
 # Run a command inside `stremio-dev` (with vcpkg env) if on a Linux host, or directly otherwise.
+# Set STREMIO_IN_ENV_NATIVE=1 to run directly on a Linux host without
+# Distrobox (used by pre-commit hooks when a native toolchain is present).
 _in-env cmd:
     #!/usr/bin/env bash
     set -euo pipefail
+    if [[ -n "${STREMIO_IN_ENV_NATIVE:-}" ]]; then
+        exec bash -euo pipefail -c '{{cmd}}'
+    fi
     if [[ "$(uname -s)" != "Linux" || -f /run/.containerenv ]]; then
         if [[ "$(uname -s)" == "Linux" ]]; then
             export VCPKG_ROOT="${VCPKG_ROOT:-/opt/vcpkg}"

@@ -245,13 +245,16 @@ pub fn build_sync(
     // reflects the refreshed add-ons: core emits the pull event before
     // applying the new plan to the board, so an old (possibly empty) plan
     // must not be exposed as complete in between.
-    let plan_matches = ui_state.profile_addons_pull_completed()
+    let completed_sync_id = ui_state.profile_addons_pull_completed_sync_id();
+    let plan_matches = completed_sync_id.is_some()
         && runtime.model().is_ok_and(|model| {
             board_plan_matches(board, &model.ctx.profile, &model.ctx.content_settings)
         });
     let first_sync_complete = first_sync_complete(board, ui_state, plan_matches);
-    if first_sync_complete && ui_state.profile_addons_pull_completed() {
-        let _ = ui_state.finish_profile_addons_sync();
+    if first_sync_complete && let Some(sync_id) = completed_sync_id {
+        // Settle only the sync whose completion this plan was checked
+        // against; a newer sync begun meanwhile keeps its own state.
+        let _ = ui_state.finish_profile_addons_sync_for(sync_id);
     }
     let mut fingerprint = Fingerprint::new();
     fingerprint.bool(first_sync_complete);

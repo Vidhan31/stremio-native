@@ -434,25 +434,37 @@ impl DetailsController {
         let active_season = *get_active_season()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let episode_idx = self.runtime.model().ok().and_then(|model| {
-            let selected_id = model
-                .meta_details
-                .selected
-                .as_ref()
-                .map(|selected| selected.meta_path.id.as_str())?;
-            let meta_item = find_ready_meta_item(&model.meta_details.meta_items, selected_id)?;
+        // Reject an episode ID that does not belong to the currently
+        // selected title: reloading would combine whatever title is
+        // selected by then with this foreign video ID.
+        let Some((episode_idx, selected_id)) = self.runtime.model().ok().and_then(|model| {
+            let selected = model.meta_details.selected.as_ref()?;
+            let selected_id = selected.meta_path.id.clone();
+            let meta_item = find_ready_meta_item(&model.meta_details.meta_items, &selected_id)?;
             let videos = series_videos(meta_item, active_season);
             episode_index_by_id(videos.iter().map(|video| video.id.as_str()), &video_id)
-        });
-        if let Some(idx) = episode_idx {
-            *get_active_episode_idx()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = idx;
-            bump_filter_revision();
-        }
+                .map(|idx| (idx, selected_id))
+        }) else {
+            return;
+        };
+        *get_active_episode_idx()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = episode_idx;
+        bump_filter_revision();
         let rt = Arc::clone(&self.runtime);
         tokio::spawn(async move {
-            reload_stream_for_video(&rt, video_id);
+            // The title must still be the one the episode was picked
+            // from; a navigation meanwhile retargets the load.
+            let still_selected = rt.model().is_ok_and(|model| {
+                model
+                    .meta_details
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.meta_path.id == selected_id)
+            });
+            if still_selected {
+                reload_stream_for_video(&rt, video_id);
+            }
         });
     }
 

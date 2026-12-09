@@ -1844,7 +1844,7 @@ mod tests {
     }
 
     #[test]
-    fn delayed_retired_failure_does_not_complete_identical_retry() {
+    fn retired_completion_with_identical_retry_pending_settles_retry() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
         let ui_state = Arc::new(AppUiState::new());
@@ -1861,8 +1861,12 @@ mod tests {
         ui_state.finish_cancelled_auth(&auth_request);
         assert!(ui_state.begin_auth(auth_request.clone()));
 
-        // The earlier attempt's delayed failure arrives first: it must
-        // not surface as the retry's error nor clear the retry.
+        // Core tracks one loading request by value, so whichever
+        // identical future finishes first produces the single emitted
+        // completion and the other is suppressed in core. That event
+        // therefore settles the live retry (its error surfaces and
+        // pending clears) rather than being consumed as the retired
+        // attempt's and leaving the retry blocked forever.
         handle_core_event(
             &Event::Error {
                 error: CtxError::Env(EnvError::Fetch("timed out".to_owned())),
@@ -1874,15 +1878,18 @@ mod tests {
             &ui,
             &ui_state,
         );
-        assert_eq!(ui_state.pending_auth_request(), Some(auth_request.clone()));
+        assert_eq!(ui_state.pending_auth_request(), None);
         {
             let recorded = events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(recorded.is_empty());
+            assert_eq!(recorded.len(), 1);
+            assert!(matches!(recorded[0], UiEvent::AuthError(_)));
         }
 
-        // The retry's own success completes it.
+        // Login is not blocked: a fresh attempt begins and its own
+        // success completes it.
+        assert!(ui_state.begin_auth(auth_request.clone()));
         handle_core_event(
             &Event::UserAuthenticated { auth_request },
             &runtime,
@@ -1890,10 +1897,6 @@ mod tests {
             &ui_state,
         );
         assert_eq!(ui_state.pending_auth_request(), None);
-        let recorded = events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(recorded.is_empty());
     }
 
     #[test]

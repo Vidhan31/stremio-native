@@ -238,7 +238,7 @@ impl ProfileController {
             let result = async {
                 let previous_id = profiles::active_profile_id().await?;
                 if previous_id == target_id {
-                    return Ok::<_, anyhow::Error>((previous_id, None, None, false));
+                    return Ok::<_, anyhow::Error>((previous_id, None, None, 0, false));
                 }
                 let all_profiles = profiles::list_profiles().await?;
                 let target = all_profiles
@@ -255,6 +255,13 @@ impl ProfileController {
                 let prepared_secure = secure_settings::prepare_profile(target_id.as_str(), None)
                     .await
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                // Arm the refresh barrier before the persisted
+                // selection and storage scope change: from here until
+                // the target account is installed (or rollback
+                // finishes) a manual refresh must not dispatch against
+                // the still-installed outgoing account, because its
+                // storage writes would resolve under the target scope.
+                let generation = ui_state.arm_switch_barrier();
                 profiles::set_active_profile(&target_id).await?;
                 secure_settings::commit_prepared_profile(prepared_secure);
                 core_env::set_active_profile_scope(target_id.as_str());
@@ -263,18 +270,18 @@ impl ProfileController {
                 }
                 let token = target_core_profile.auth_key().cloned();
                 let switch_uid = target_core_profile.uid();
-                Ok((previous_id, token, switch_uid, true))
+                Ok((previous_id, token, switch_uid, generation, true))
             }
             .await;
 
             match result {
-                Ok((_previous_id, _token, _target_uid, false)) => {
+                Ok((_previous_id, _token, _target_uid, _generation, false)) => {
                     ui.emit(UiEvent::ProfilePickerState {
                         open: false,
                         error: String::new(),
                     });
                 }
-                Ok((previous_id, token, switch_uid, true)) => {
+                Ok((previous_id, token, switch_uid, generation, true)) => {
                     playback_selections.clear();
                     metadata_enrichment::clear();
                     community_addons.reset_for_profile_switch();
@@ -304,17 +311,14 @@ impl ProfileController {
                     models::calendar::clear_sync_state();
                     models::board::clear_sync_state();
                     ui_state.set_guest_mode(false);
-                    // Cancel before advancing the generation so a queued pre-switch
-                    // model cannot cache the old profile's auth under the new
-                    // generation (the projection is suppressed while cancelled).
-                    // The projection barrier is armed unconditionally: with no
-                    // auth attempt pending there is no cancelled barrier, and a
-                    // queued update could otherwise cache the outgoing
-                    // profile's identical email/avatar under the new generation
-                    // and suppress the target profile's projection.
+                    // The generation was already advanced and the
+                    // projection barrier armed before the persisted
+                    // selection/scope change (see `arm_switch_barrier`
+                    // above), so a queued pre-switch model update in
+                    // between cannot cache the old profile's auth under
+                    // the new generation. Cancelling the auth attempt
+                    // now keeps its barrier held until it settles.
                     let cancelled_auth = ui_state.cancel_auth_attempt();
-                    ui_state.begin_auth_projection_barrier();
-                    ui_state.advance_profile_generation();
                     ui_state.begin_profile_addons_sync();
                     ui.emit(UiEvent::ProfileSwitchedCleanup);
                     let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
@@ -325,7 +329,6 @@ impl ProfileController {
                         error: String::new(),
                     });
                     let has_token = token.is_some();
-                    let generation = ui_state.profile_generation();
                     if has_token {
                         // The previous account is still installed until the pull
                         // finishes; defer library/notification sync and the
@@ -403,6 +406,13 @@ impl ProfileController {
                     maybe_flush_pending_credential_deletes();
                 }
                 Err(error) => {
+                    // Release a barrier armed before the failure point
+                    // (selection/scope persistence); a no-op when the
+                    // failure happened before arming. Profile
+                    // selection is serialized, so this releases only
+                    // this switch's marker.
+                    ui_state.release_switch_pending();
+                    ui_state.end_auth_projection_barrier_current();
                     ui.emit(UiEvent::ProfilePickerState {
                         open: true,
                         error: error.to_string(),

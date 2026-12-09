@@ -37,6 +37,13 @@ pub struct AppUiState {
     /// Generation whose failed-switch scope restoration is still
     /// running; manual refreshes stay retained until it finishes.
     profile_restore_pending: Mutex<Option<u64>>,
+    /// Generation of a profile switch that started (persisted
+    /// selection and storage scope already changing) but whose
+    /// post-pull ticket has not been created yet. Covers the window
+    /// between activating the target scope and arming the ticket, in
+    /// which manual refreshes must not dispatch against the outgoing
+    /// account under the target scope.
+    switch_pending: Mutex<Option<u64>>,
     /// Local profile whose account core last successfully installed.
     /// This is the rollback target for a failed switch: the persisted
     /// active profile can already point at a profile whose pull is
@@ -60,6 +67,11 @@ pub struct AppUiState {
     reason = "each flag is a distinct phase of the serialized add-on pull lifecycle"
 )]
 struct ProfileAddonsSyncState {
+    /// Monotonic ID of the current pending sync, incremented on every
+    /// `begin_profile_addons_sync`. Settlement carries the ID observed
+    /// when the board plan was checked, so a projector working from an
+    /// older sync cannot settle a newer one that began meanwhile.
+    sync_id: u64,
     pending: bool,
     /// True only once the pull belonging to this sync has been dispatched.
     /// Completions arriving while unarmed belong to an earlier pull and
@@ -81,6 +93,11 @@ struct ProfileAddonsSyncState {
     /// account key as the replacement pull). The replacement pull stays
     /// queued until this completion is consumed as retired.
     retired_in_flight: bool,
+    /// Account key the retired pull was dispatched under. If a later
+    /// account change installs a different key, core suppresses the
+    /// retired pull's completion too, so the claim must be dropped
+    /// instead of waiting for a completion that will never arrive.
+    retired_key: PullAccountKey,
     /// A pull requested while another was in flight, dispatched by the
     /// event loop once the in-flight completion is consumed.
     queued_pull: Option<QueuedAddonPull>,
@@ -275,6 +292,7 @@ impl AppUiState {
             post_user_pull_sync: Mutex::new(None),
             auth_projection_barrier: Mutex::new(None),
             profile_restore_pending: Mutex::new(None),
+            switch_pending: Mutex::new(None),
             last_installed_profile_id: Mutex::new(None),
             pending_guest_install: Mutex::new(None),
             user_pull: Mutex::new(UserPullState::default()),
@@ -353,6 +371,7 @@ impl AppUiState {
             .profile_addons_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sync_id = state.sync_id.wrapping_add(1);
         state.pending = true;
         state.armed = false;
         state.pull_completed = false;
@@ -419,11 +438,22 @@ impl AppUiState {
             return false;
         }
         if state.retired_in_flight {
-            state.queued_pull = Some(QueuedAddonPull::Profile);
-            return false;
+            // A retired pull under a different account key will have
+            // its completion suppressed by core once this key is
+            // installed: drop the stale claim and claim below instead
+            // of queueing behind a completion that never arrives.
+            let target = PullAccountKey::from(target_key.clone());
+            if state.retired_key != PullAccountKey::Unknown && state.retired_key != target {
+                state.retired_in_flight = false;
+                state.retired_key = PullAccountKey::Unknown;
+            } else {
+                state.queued_pull = Some(QueuedAddonPull::Profile);
+                return false;
+            }
         }
         if state.in_flight && state.in_flight_key == PullAccountKey::from(target_key.clone()) {
             state.retired_in_flight = true;
+            state.retired_key = state.in_flight_key.clone();
             state.in_flight = false;
             state.in_flight_key = PullAccountKey::Unknown;
             state.armed = false;
@@ -480,6 +510,7 @@ impl AppUiState {
         // queued replacement pull to the caller.
         if state.retired_in_flight && !state.in_flight {
             state.retired_in_flight = false;
+            state.retired_key = PullAccountKey::Unknown;
             let queued_pull = take_queued_pull(&mut state);
             return AddonPullCompletion {
                 board_sync_needed: false,
@@ -528,11 +559,25 @@ impl AppUiState {
             .profile_addons_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.armed || state.retired_in_flight {
+        if state.armed {
             return None;
+        }
+        if state.retired_in_flight {
+            // Same key: core still emits the retired completion, so
+            // the queued pull waits for it. Different (known) key:
+            // core suppresses that completion, so drop the stale
+            // retired claim and hand the queued pull over now.
+            let current = PullAccountKey::from(current_key);
+            if state.retired_key == PullAccountKey::Unknown || state.retired_key == current {
+                return None;
+            }
+            state.retired_in_flight = false;
+            state.retired_key = PullAccountKey::Unknown;
+            return take_queued_pull(&mut state);
         }
         if state.in_flight && state.in_flight_key == PullAccountKey::from(current_key) {
             state.retired_in_flight = true;
+            state.retired_key = state.in_flight_key.clone();
             state.in_flight = false;
             state.in_flight_key = PullAccountKey::Unknown;
             return None;
@@ -551,6 +596,39 @@ impl AppUiState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.pending && (state.armed || state.pull_completed) {
+            state.pending = false;
+            state.armed = false;
+            state.pull_completed = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The ID of the pending sync whose pull already completed, if any.
+    /// Callers that check the board plan against this completion carry
+    /// the ID into [`Self::finish_profile_addons_sync_for`], so an older
+    /// projector finishing late cannot settle a newer sync that began
+    /// (and armed its own pull) in the meantime.
+    #[must_use]
+    pub fn profile_addons_pull_completed_sync_id(&self) -> Option<u64> {
+        let state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.pending && state.pull_completed).then_some(state.sync_id)
+    }
+
+    /// Settles the pending sync only when it is still the sync whose
+    /// completed pull the caller checked (`sync_id`) and that pull is
+    /// complete. A newer sync that superseded it is left untouched.
+    #[must_use]
+    pub fn finish_profile_addons_sync_for(&self, sync_id: u64) -> bool {
+        let mut state = self
+            .profile_addons_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.sync_id == sync_id && state.pending && state.pull_completed {
             state.pending = false;
             state.armed = false;
             state.pull_completed = false;
@@ -605,6 +683,43 @@ impl AppUiState {
 
     pub fn advance_profile_generation(&self) -> u64 {
         self.profile_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Starts a profile switch's barrier before the persisted
+    /// selection or storage scope changes: arms the auth-projection
+    /// barrier, advances the generation, and marks the switch pending
+    /// so manual refreshes stay retained from this moment until the
+    /// switch resolves (ticket created/consumed, tokenless selection,
+    /// failure release, or rollback finishing). Returns the new
+    /// generation, which the switch ticket must reuse.
+    pub fn arm_switch_barrier(&self) -> u64 {
+        self.begin_auth_projection_barrier();
+        let generation = self.advance_profile_generation();
+        *self
+            .switch_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(generation);
+        generation
+    }
+
+    /// Releases the switch-pending marker without a ticket (failed
+    /// switch startup before the ticket existed). Serialized profile
+    /// selection makes the pending marker this switch's own.
+    pub fn release_switch_pending(&self) {
+        *self
+            .switch_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn clear_switch_pending_for(&self, generation: u64) {
+        let mut pending = self
+            .switch_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *pending == Some(generation) {
+            *pending = None;
+        }
     }
 
     /// Arms the auth-projection barrier for the next generation. Must be
@@ -719,6 +834,8 @@ impl AppUiState {
                 *tracker = Some(seeded);
             }
         }
+        // The ticket now owns the switch barrier for this generation.
+        self.clear_switch_pending_for(generation);
     }
 
     /// Retires the pending switch ticket when a newer selection has
@@ -748,6 +865,9 @@ impl AppUiState {
     /// [`Self::note_guest_profile_installed`]).
     pub fn begin_tokenless_profile_selection(&self, profile_id: &str) {
         self.retire_superseded_post_user_pull_sync();
+        // No ticket will be created for this selection; the pending
+        // marker armed at its start is released here.
+        self.clear_switch_pending_for(self.profile_generation());
         *self
             .pending_guest_install
             .lock()
@@ -816,6 +936,11 @@ impl AppUiState {
     #[must_use]
     pub fn switch_barrier_active(&self) -> bool {
         self.post_user_pull_sync_pending()
+            || self
+                .switch_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
             || self
                 .profile_restore_pending
                 .lock()
@@ -1203,14 +1328,22 @@ impl AppUiState {
     ///
     /// Core identifies completions only by request value and does not
     /// abort a cancelled attempt's future on logout, so a retired
-    /// attempt may still complete after an identical retry begins. The
-    /// first matching completion therefore belongs to the retired
-    /// attempt queued ahead of the live one: it is consumed as
-    /// `Cancelled` (never completing the retry), and the retry's own
-    /// completion arrives as `Active`. Logout dispatch paths defer the
-    /// core logout until the cancelled attempt settles so this overlap
-    /// cannot happen in core itself; the retired queue covers logout
-    /// confirmations arriving from elsewhere.
+    /// attempt may still complete after an identical retry begins.
+    /// Core tracks a single loading request by value: whichever of
+    /// the identical futures finishes first is applied to that live
+    /// loading state and emitted, and the other is suppressed with no
+    /// event at all. So when a retired record and an identical live
+    /// pending attempt both match, this one event is the live
+    /// attempt's completion in core: settle the pending attempt as
+    /// `Active` and drop the retired record (and older ones) instead
+    /// of consuming the event as the retired attempt's and leaving
+    /// the pending attempt blocked forever. With no live pending
+    /// attempt, a retired match is the retired attempt's own late
+    /// completion and is consumed as `Cancelled`. Logout dispatch
+    /// paths defer the core logout until the cancelled attempt
+    /// settles so this overlap cannot happen in core itself; the
+    /// retired queue covers logout confirmations arriving from
+    /// elsewhere.
     #[must_use]
     pub fn take_auth_completion(&self, request: &AuthRequest) -> AuthCompletion {
         let mut state = self
@@ -1230,6 +1363,19 @@ impl AppUiState {
             .position(|retired| &retired.request == request)
         {
             state.retired.remove(position);
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| &pending.request == request)
+            {
+                // Core applied this single emitted completion to the
+                // live loading attempt (the other identical future is
+                // suppressed there), so it settles the retry too.
+                let attempt_id = state.pending.as_ref().expect("pending checked above").id;
+                state.pending = None;
+                state.retired.retain(|retired| retired.id >= attempt_id);
+                return AuthCompletion::Active;
+            }
             return AuthCompletion::Cancelled;
         }
         if state
@@ -1427,7 +1573,7 @@ mod tests {
     }
 
     #[test]
-    fn delayed_earlier_failure_does_not_complete_identical_retry() {
+    fn retired_and_identical_pending_settle_together_on_single_completion() {
         let ui_state = AppUiState::new();
         let request = login_request();
 
@@ -1436,16 +1582,13 @@ mod tests {
         assert_eq!(cancelled.as_ref(), Some(&request));
         // The barrier is released (logout confirmation) while the earlier
         // attempt's core future is still running, and an identical retry
-        // begins before that attempt fails. The earlier failure arrives
-        // first and must be consumed as the retired attempt's, leaving
-        // the retry pending for its own success.
+        // begins. Core tracks one loading request by value, so only one
+        // completion is ever emitted for the two identical futures (the
+        // other is suppressed in core): that event settles the live
+        // pending attempt as Active and drops the retired record,
+        // instead of leaving the retry pending (blocked) forever.
         ui_state.finish_cancelled_auth(&request);
         assert!(ui_state.begin_auth(request.clone()));
-        assert_eq!(
-            ui_state.take_auth_completion(&request),
-            AuthCompletion::Cancelled
-        );
-        assert_eq!(ui_state.pending_auth_request(), Some(request.clone()));
         assert_eq!(
             ui_state.take_auth_completion(&request),
             AuthCompletion::Active
@@ -1455,6 +1598,8 @@ mod tests {
             ui_state.take_auth_completion(&request),
             AuthCompletion::Stale
         );
+        // A fresh attempt may begin immediately.
+        assert!(ui_state.begin_auth(request));
     }
 
     #[test]
@@ -2142,6 +2287,98 @@ mod tests {
         // directly and queues nothing.
         assert!(ui_state.try_claim_refresh_user_pull());
         assert!(!ui_state.take_pending_sync());
+    }
+
+    #[test]
+    fn finish_for_sync_id_settles_only_the_checked_sync() {
+        let ui_state = AppUiState::new();
+
+        ui_state.begin_profile_addons_sync();
+        assert!(ui_state.arm_profile_addons_pull(None));
+        let _ = ui_state.consume_addon_pull_completion(true);
+        let checked_id = ui_state
+            .profile_addons_pull_completed_sync_id()
+            .expect("completed sync id");
+
+        // A newer sync begins before the older projector settles: it
+        // arms its own pull and must not be settled by the old ID.
+        ui_state.begin_profile_addons_sync();
+        assert!(ui_state.arm_profile_addons_pull(None));
+        assert!(!ui_state.finish_profile_addons_sync_for(checked_id));
+        assert!(ui_state.profile_addons_sync_pending());
+
+        let _ = ui_state.consume_addon_pull_completion(true);
+        let current_id = ui_state
+            .profile_addons_pull_completed_sync_id()
+            .expect("current sync id");
+        assert_ne!(current_id, checked_id);
+        assert!(ui_state.finish_profile_addons_sync_for(current_id));
+        assert!(!ui_state.profile_addons_sync_pending());
+    }
+
+    #[test]
+    fn retired_pull_is_cleared_when_a_third_account_key_is_installed() {
+        let shared_key = Some(AuthKey("shared-key".to_owned()));
+        let third_key = Some(AuthKey("third-key".to_owned()));
+
+        // Via the account-change invalidation handoff.
+        let ui_state = AppUiState::new();
+        assert!(ui_state.try_claim_standalone_addon_pull(shared_key.clone()));
+        ui_state.begin_profile_addons_sync();
+        assert!(!ui_state.arm_profile_addons_pull(shared_key.clone()));
+        assert!(!ui_state.replace_inflight_addon_pull_with_profile(shared_key.clone()));
+
+        // Installing a third account key suppresses the retired
+        // pull's completion in core, so the queued profile pull is
+        // handed over now instead of waiting forever.
+        assert_eq!(
+            ui_state.invalidate_inflight_addon_pull(third_key.clone()),
+            Some(QueuedAddonPull::Profile)
+        );
+        assert!(ui_state.armed_addon_pull_in_flight());
+
+        // Via replacement with the profile pull directly.
+        let ui_state = AppUiState::new();
+        assert!(ui_state.try_claim_standalone_addon_pull(shared_key.clone()));
+        ui_state.begin_profile_addons_sync();
+        assert!(!ui_state.arm_profile_addons_pull(shared_key.clone()));
+        assert!(!ui_state.replace_inflight_addon_pull_with_profile(shared_key));
+        assert!(ui_state.replace_inflight_addon_pull_with_profile(third_key));
+        assert!(ui_state.armed_addon_pull_in_flight());
+    }
+
+    #[test]
+    fn switch_barrier_covers_window_before_ticket_creation() {
+        let ui_state = AppUiState::new();
+
+        // Armed at switch start (before scope change): refreshes are
+        // retained even though no ticket exists yet.
+        let generation = ui_state.arm_switch_barrier();
+        assert!(ui_state.switch_barrier_active());
+        assert!(ui_state.auth_projection_barrier_active());
+
+        // Creating the ticket hands the barrier over to it.
+        ui_state.begin_post_user_pull_sync(generation, None, Some("a-profile".to_owned()));
+        assert!(ui_state.switch_barrier_active());
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("b-token".to_owned()),
+            generation,
+            "b-profile"
+        ));
+        let _ = ui_state.consume_user_pull_failure();
+        assert!(!ui_state.switch_barrier_active());
+
+        // Failure before any ticket: explicit release lifts it.
+        let _generation = ui_state.arm_switch_barrier();
+        ui_state.release_switch_pending();
+        ui_state.end_auth_projection_barrier_current();
+        assert!(!ui_state.switch_barrier_active());
+        assert!(!ui_state.auth_projection_barrier_active());
+
+        // Tokenless selection releases the pending marker at start.
+        let _generation = ui_state.arm_switch_barrier();
+        ui_state.begin_tokenless_profile_selection("guest-profile");
+        assert!(!ui_state.switch_barrier_active());
     }
 
     #[test]
