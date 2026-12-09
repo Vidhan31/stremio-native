@@ -12,16 +12,6 @@ if [[ -z "$STREAM_SERVER_GIT_URL" || -z "$STREAM_SERVER_REV" ]]; then
     exit 1
 fi
 
-GENERATED_SLINT_IMPORTS="$PROJECT_DIR/app/ui/imported_fonts.slint"
-if ! printf '%s\n' \
-    '// Generated automatically by build.rs. DO NOT EDIT.' \
-    'export component Fonts {}' \
-    | cmp -s - "$GENERATED_SLINT_IMPORTS"; then
-    printf '%s\n' \
-        '// Generated automatically by build.rs. DO NOT EDIT.' \
-        'export component Fonts {}' > "$GENERATED_SLINT_IMPORTS"
-fi
-
 docker build \
     --build-arg "DEV_UID=$(id -u)" \
     --build-arg "DEV_GID=$(id -g)" \
@@ -69,5 +59,5 @@ docker run --rm -it \
         cargo build --locked --package server
 
         cd /work/stremio-native
-        cargo build --locked --package stremio-native
+        cargo build --locked --package qt-bridge
     '

@@ -63,17 +63,9 @@ check *args="":
 test *args="":
     @just _in-env "if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run --locked {{ if args == "" { "--workspace" } else { args } }}; else cargo test --locked {{ if args == "" { "--workspace" } else { args } }}; fi"
 
-# Build the desktop app (or pass custom cargo build args, e.g. `just build --release`)
-build *args="":
-    @just _in-env "cargo build {{ if args == "" { "--package stremio-native" } else { args } }}"
-
 # Install vcpkg dependencies and build stream-server
 build-server:
     @just _in-env "mkdir -p \"\$VCPKG_INSTALLED_DIR/vcpkg\" && \"\$VCPKG_ROOT/vcpkg\" install --x-install-root=\"\$VCPKG_INSTALLED_DIR\" --x-buildtrees-root=\"\$VCPKG_ROOT/downloads/buildtrees\" --triplet=\"\$VCPKGRS_TRIPLET\" --overlay-triplets=\"\$PWD/triplets\" --overlay-ports=\"\$PWD/vcpkg-overlays\" && cargo build --package server"
-
-# Run the stremio-native GUI application
-run *args="":
-    @just _in-env "cargo run --package stremio-native {{ if args == "" { "" } else { "-- " + args } }}"
 
 # Configure the Qt QML frontend with CMake
 qt-configure preset="linux-qt6-debug":

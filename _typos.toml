@@ -3,7 +3,6 @@ extend-exclude = [
   "research/**",
   "vendor/**",
   "bindings/*/vendor/**",
-  "app/i18n/**",
   "client-core/i18n/**",
   "licenses/**",
   "vcpkg/**",

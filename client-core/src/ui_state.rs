@@ -2,7 +2,7 @@
 //!
 //! Replacing `ui.get_*()` calls with this state allows `client-core` to diff,
 //! filter, and project models completely off the UI thread with zero coupling
-//! to Slint or Qt QML.
+//! to Qt QML.
 
 use std::{
     collections::{VecDeque, hash_map::DefaultHasher},

@@ -1,7 +1,7 @@
 //! Frontend-agnostic UI bridge types and event port.
 //!
 //! `client-core` emits [`UiEvent`] values through a [`UiHandle`] without
-//! depending on any UI toolkit (`slint`, Qt/QML, etc.). Frontends implement
+//! depending on any UI toolkit (Qt/QML, etc.). Frontends implement
 //! [`UiSink`] to marshal events onto their own UI event loop.
 
 use std::{path::PathBuf, sync::Arc};
@@ -643,7 +643,7 @@ pub struct ThumbnailProjection {
     pub clear_image: bool,
 }
 
-/// Sink implemented by the active UI frontend (Slint today, Qt QML later).
+/// Sink implemented by the active UI frontend (Qt QML).
 pub trait UiSink: Send + Sync + 'static {
     /// Schedules delivery of a [`UiEvent`] onto the frontend's UI thread.
     fn send(&self, event: UiEvent);

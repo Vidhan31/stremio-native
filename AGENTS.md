@@ -7,14 +7,13 @@
   - `server/`: HTTP server, Axum routes, local addon indexing, and casting.
   - `enginefs/`: Torrent streaming engine, libtorrent alerts, piece caching, and transcoding.
   - `bindings/`: Native C++ FFI bridges for `libtorrent-sys`, `async-rar`, and `async-sevenz`.
-- The desktop client splits logic and UI across four directories:
+- The desktop client splits logic and UI across three directories:
   - `client-core/`: Application state, session lifecycle, models, playback orchestration, storage, and UI event definitions. Put all non-UI state and business logic here, free of UI toolkit and FFI glue.
   - `qt-bridge/`: Rust `cxx` FFI bridge connecting `client-core/` and `qt/` as a `staticlib` and `lib`.
   - `qt/`: Qt 6.12 QML and C++ frontend. CMake is the build authority, and Corrosion drives Cargo for `qt-bridge`. Use `QtQuick.Templates` for controls so QML keeps 100% AOT compilation under `STRICT_AOT=1` and `STREMIO_QT_WERROR=ON`.
-  - `app/`: Legacy Slint UI. Leave it untouched.
 - Follow the `stremio-build` skill for all builds, checks, and tests.
 - Prefer `QtQuick.Templates` over `QtQuick.Controls`.
-- Do the things QT QML way, don't copy Slint. You can refer how slint integrated with stremio-core, client-core and stremio-server in case of problems, but that's it.
+- Do things the Qt QML way. You can refer to how the legacy frontend integrated with stremio-core, client-core and stremio-server (see the `backup/main-pre-slint-removal` branch) in case of problems, but that's it.
 - Keep styling centralized as much as possible.
 - libmpv video player integration will be taken up at last and is not a priority right now.
 - Runtime logs are written to `~/.local/share/stremio-native/logs/stremio.log` on Linux.
