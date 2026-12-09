@@ -71,6 +71,7 @@ case "$cmd" in
             export PKG_CONFIG_PATH=/opt/stremio-mpv/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
             export QT_DIR=/opt/qt/6.12.1/gcc_64
             cd "'"$PROJECT_DIR"'/qt"
+            cmake --preset linux-qt6-debug
             cmake --build --preset build-debug
             ./build/stremio-qt
         '
