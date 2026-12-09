@@ -8238,7 +8238,3 @@ dependencies = [
 [[patch.unused]]
 name = "i-slint-renderer-skia"
 version = "1.19.0"
-
-[[patch.unused]]
-name = "stremio-core"
-version = "0.1.0"
