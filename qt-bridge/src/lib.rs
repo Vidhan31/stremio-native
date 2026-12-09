@@ -911,6 +911,13 @@ mod bridge_impl {
             let url = url.to_owned();
             let image_tasks = Arc::clone(&self.image_tasks);
             let task_image_tasks = Arc::clone(&image_tasks);
+            // Hold the task-map lock across spawn + insert: a fast fetch
+            // can complete and reach its cleanup removal before this
+            // function registers the handle, which would otherwise leave
+            // the completed handle in the map until cancel or teardown.
+            let mut tasks = image_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let handle = runtime.spawn(async move {
                 let result =
                     fetch_image_result(request_id, url, max_width, max_height, qt_supports_webp)
@@ -921,10 +928,8 @@ mod bridge_impl {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&request_id);
             });
-            let previous = image_tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(request_id, handle);
+            let previous = tasks.insert(request_id, handle);
+            drop(tasks);
             if let Some(previous) = previous {
                 previous.abort();
             }
