@@ -120,6 +120,26 @@ pub(crate) fn find_ready_meta_item<'a>(
     meta_items: &'a [ResourceLoadable<MetaItem>],
     selected_id: &str,
 ) -> Option<&'a MetaItem> {
+    find_ready_meta_item_for_selected(meta_items, selected_id).or_else(|| {
+        meta_items
+            .iter()
+            .find_map(|resource| match &resource.content {
+                Some(Loadable::Ready(item)) => Some(item),
+                _ => None,
+            })
+    })
+}
+
+/// Resolves the ready meta item for `selected_id` without an any-item
+/// fallback: an exact preview-ID match wins across all resources, then
+/// a request-path-ID match. Library membership and the library toggle
+/// share this resolution so the rendered button state and the item the
+/// toggle adds/removes always agree, and an unrelated ready item (e.g.
+/// the previously displayed title) can never determine either.
+pub(crate) fn find_ready_meta_item_for_selected<'a>(
+    meta_items: &'a [ResourceLoadable<MetaItem>],
+    selected_id: &str,
+) -> Option<&'a MetaItem> {
     meta_items
         .iter()
         .find_map(|resource| match &resource.content {
@@ -136,21 +156,13 @@ pub(crate) fn find_ready_meta_item<'a>(
                     _ => None,
                 })
         })
-        .or_else(|| {
-            meta_items
-                .iter()
-                .find_map(|resource| match &resource.content {
-                    Some(Loadable::Ready(item)) => Some(item),
-                    _ => None,
-                })
-        })
 }
 
 pub(crate) fn resolved_library_item_id(
     meta_items: &[ResourceLoadable<MetaItem>],
     selected_id: &str,
 ) -> String {
-    find_ready_meta_item(meta_items, selected_id)
+    find_ready_meta_item_for_selected(meta_items, selected_id)
         .map_or_else(|| selected_id.to_owned(), |item| item.preview.id.clone())
 }
 
@@ -240,8 +252,11 @@ impl DetailsController {
                 return;
             };
             let selected_id = selected.meta_path.id.clone();
-            let meta_preview = find_ready_meta_item(&model.meta_details.meta_items, &selected_id)
-                .map(|meta_item| meta_item.preview.clone());
+            // Strict resolution (exact preview ID, then request-path ID):
+            // an unrelated ready item must not be the one toggled.
+            let meta_preview =
+                find_ready_meta_item_for_selected(&model.meta_details.meta_items, &selected_id)
+                    .map(|meta_item| meta_item.preview.clone());
             // Use the resolved preview identity for both the membership check and the
             // action so a request whose selected id differs from its preview id stays consistent.
             let library_id = meta_preview
@@ -1496,6 +1511,69 @@ mod tests {
             "tt123456"
         );
         assert_eq!(resolved_library_item_id(&resources, "tt123456"), "tt123456");
+    }
+
+    #[test]
+    fn library_resolution_prefers_exact_preview_over_earlier_path_match() {
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            types::{addon::ResourceRequest, resource::MetaItemPreview},
+        };
+        use url::Url;
+
+        let base = Url::parse("https://addon.example/manifest.json").expect("valid url");
+        let make_item = |id: &str, name: &str| MetaItem {
+            preview: MetaItemPreview {
+                id: id.to_owned(),
+                r#type: "movie".to_owned(),
+                name: name.to_owned(),
+                poster: None,
+                background: None,
+                logo: None,
+                description: None,
+                release_info: None,
+                runtime: None,
+                released: None,
+                poster_shape: stremio_core::types::resource::PosterShape::default(),
+                links: vec![],
+                trailer_streams: vec![],
+                behavior_hints: stremio_core::types::resource::MetaItemBehaviorHints::default(),
+            },
+            videos: vec![],
+        };
+        let make_resource = |path_id: &str, item: MetaItem| ResourceLoadable {
+            request: ResourceRequest {
+                base: base.clone(),
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "movie".to_owned(),
+                    id: path_id.to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Ready(item)),
+        };
+        // The path-only match for the selected ID comes first; the exact
+        // preview-ID match comes later. A single-pass resolution would
+        // pick the path-only item (and toggle its different preview ID).
+        let resources = vec![
+            make_resource("tmdb:1", make_item("tt-path-only", "PathOnly")),
+            make_resource("tmdb:other", make_item("tmdb:1", "Exact")),
+        ];
+
+        let found = find_ready_meta_item_for_selected(&resources, "tmdb:1")
+            .expect("exact preview match should win");
+        assert_eq!(found.preview.name, "Exact");
+        assert_eq!(resolved_library_item_id(&resources, "tmdb:1"), "tmdb:1");
+
+        // An unrelated ready item never resolves for library purposes:
+        // the strict lookup is empty and the library ID falls back to
+        // the selected ID itself.
+        assert!(find_ready_meta_item_for_selected(&resources, "unrelated").is_none());
+        assert_eq!(
+            resolved_library_item_id(&resources, "unrelated"),
+            "unrelated"
+        );
     }
 
     #[test]

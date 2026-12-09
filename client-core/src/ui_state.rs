@@ -37,8 +37,17 @@ pub struct AppUiState {
     /// Generation whose failed-switch scope restoration is still
     /// running; manual refreshes stay retained until it finishes.
     profile_restore_pending: Mutex<Option<u64>>,
+    /// Local profile whose account core last successfully installed.
+    /// This is the rollback target for a failed switch: the persisted
+    /// active profile can already point at a profile whose pull is
+    /// still pending (or has failed), whose account was never installed.
+    last_installed_profile_id: Mutex<Option<String>>,
+    /// Tokenless (guest) profile selected but not yet confirmed by
+    /// core's logout, with the generation that selected it. Consumed
+    /// when the logout lands, which is when that profile's account
+    /// (the guest default) becomes the installed one.
+    pending_guest_install: Mutex<Option<(u64, String)>>,
     user_pull: Mutex<UserPullState>,
-    pending_sync: AtomicBool,
     last_sync_started: Mutex<Option<Instant>>,
     local_search: Mutex<LocalSearchQueryState>,
     addons_search_query: Mutex<String>,
@@ -197,6 +206,12 @@ struct QueuedSwitchUserPull {
 struct UserPullState {
     in_flight: Option<UserPullKind>,
     queued_switch: Option<QueuedSwitchUserPull>,
+    /// A manual refresh retained while a pull was in flight. Kept under
+    /// this lock (not a separate atomic) so the claim-or-queue decision
+    /// in `try_claim_refresh_user_pull` is atomic with the slot release
+    /// in the consume paths: a request either queues here before the
+    /// release drain, or claims the freed slot afterwards.
+    pending_sync: bool,
 }
 
 /// Outcome of consuming one user-pull completion.
@@ -222,9 +237,16 @@ pub struct UserPullCompletion {
 }
 
 /// Takes the queued switch pull (if any) and claims it as the next
-/// in-flight pull.
-fn take_queued_switch_pull(state: &mut UserPullState) -> Option<AuthKey> {
+/// in-flight pull, but only when it still belongs to the current
+/// profile selection. A token queued for a superseded selection (a
+/// newer profile, tokenless guest included, was selected after it
+/// queued) is discarded unclaimed, so no handoff can dispatch a stale
+/// token and install an account the user has moved away from.
+fn take_queued_switch_pull(state: &mut UserPullState, current_generation: u64) -> Option<AuthKey> {
     let queued = state.queued_switch.take()?;
+    if queued.generation != current_generation {
+        return None;
+    }
     state.in_flight = Some(UserPullKind::Switch {
         generation: queued.generation,
         profile_id: queued.profile_id,
@@ -253,8 +275,9 @@ impl AppUiState {
             post_user_pull_sync: Mutex::new(None),
             auth_projection_barrier: Mutex::new(None),
             profile_restore_pending: Mutex::new(None),
+            last_installed_profile_id: Mutex::new(None),
+            pending_guest_install: Mutex::new(None),
             user_pull: Mutex::new(UserPullState::default()),
-            pending_sync: AtomicBool::new(false),
             last_sync_started: Mutex::new(None),
             local_search: Mutex::new(LocalSearchQueryState::default()),
             addons_search_query: Mutex::new(String::new()),
@@ -626,32 +649,136 @@ impl AppUiState {
         self.profile_generation.load(Ordering::Acquire)
     }
 
+    /// Records `profile_id` as the local profile whose account core has
+    /// installed. Used at startup (the persisted profile's account is
+    /// what core loaded) and whenever an install is observed.
+    pub fn note_profile_installed(&self, profile_id: &str) {
+        *self
+            .last_installed_profile_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(profile_id.to_owned());
+    }
+
+    fn last_installed_profile_id(&self) -> Option<String> {
+        self.last_installed_profile_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Defers library/notification sync until the pulled account is installed.
     ///
-    /// When a previous switch ticket is still pending, its rollback
-    /// target is inherited instead of `previous_profile_id`: that switch
-    /// never installed its account, so the still-installed account
-    /// belongs to the earlier ticket's previous profile (a superseded
-    /// success updates the inherited target, see
-    /// [`Self::consume_user_pull_success`]).
+    /// The rollback target is the last successfully installed profile,
+    /// not the most recently persisted selection: while B's pull is
+    /// pending A is still installed, so a switch to C keeps A as the
+    /// target even though B is already persisted; if B's superseded
+    /// pull then installs, [`Self::consume_user_pull_success`] advances
+    /// both the tracker and this ticket's target to B. The pending
+    /// ticket's own target is inherited next (it encodes the same
+    /// installed account), and `previous_profile_id` (the persisted
+    /// selection before this switch) is only the fallback for when no
+    /// install has been observed yet, in which case it also seeds the
+    /// tracker.
     pub fn begin_post_user_pull_sync(
         &self,
         generation: u64,
         uid: UID,
         previous_profile_id: Option<String>,
     ) {
+        // Read the tracker and write the ticket under the same lock
+        // acquisition, so a superseded pull installing concurrently
+        // either lands before (tracker already advanced) or after
+        // (its completion path updates this ticket's target).
+        let (installed, resolved) = {
+            let mut pending = self
+                .post_user_pull_sync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let installed = self.last_installed_profile_id();
+            let inherited = pending
+                .as_ref()
+                .and_then(|ticket| ticket.previous_profile_id.clone());
+            let resolved = installed.clone().or(inherited).or(previous_profile_id);
+            *pending = Some(PostUserPullSync {
+                generation,
+                uid,
+                previous_profile_id: resolved.clone(),
+            });
+            (installed, resolved)
+        };
+        if installed.is_none()
+            && let Some(seeded) = resolved
+        {
+            // Seed only if still absent: a real install observed in
+            // the meantime wins over this fallback.
+            let mut tracker = self
+                .last_installed_profile_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tracker.is_none() {
+                *tracker = Some(seeded);
+            }
+        }
+    }
+
+    /// Retires the pending switch ticket when a newer selection has
+    /// superseded it. Only a ticket from an older generation is
+    /// dropped: a ticket belonging to the current generation (a newer
+    /// switch that already took over) is left untouched, so a delayed
+    /// retirement cannot clear it.
+    pub fn retire_superseded_post_user_pull_sync(&self) {
+        let current = self.profile_generation();
         let mut pending = self
             .post_user_pull_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let inherited = pending
+        if pending
             .as_ref()
-            .and_then(|ticket| ticket.previous_profile_id.clone());
-        *pending = Some(PostUserPullSync {
-            generation,
-            uid,
-            previous_profile_id: inherited.or(previous_profile_id),
-        });
+            .is_some_and(|ticket| ticket.generation != current)
+        {
+            *pending = None;
+        }
+    }
+
+    /// Starts a tokenless (guest) profile selection: retires the
+    /// superseded switch ticket immediately (no pull will ever resolve
+    /// it, and leaving it would hold the switch barrier forever) and
+    /// remembers the selected profile so its install can be recorded
+    /// when core confirms the logout (see
+    /// [`Self::note_guest_profile_installed`]).
+    pub fn begin_tokenless_profile_selection(&self, profile_id: &str) {
+        self.retire_superseded_post_user_pull_sync();
+        *self
+            .pending_guest_install
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((self.profile_generation(), profile_id.to_owned()));
+    }
+
+    /// Records the tokenless profile's install on core's logout
+    /// confirmation: it becomes the last installed profile, and a
+    /// newer switch ticket pending since (selected before the logout
+    /// landed) gets it as its rollback target, since core processes
+    /// the logout before that switch's pull.
+    pub fn note_guest_profile_installed(&self) {
+        let pending_guest = self
+            .pending_guest_install
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some((guest_generation, profile_id)) = pending_guest else {
+            return;
+        };
+        self.note_profile_installed(&profile_id);
+        let mut pending = self
+            .post_user_pull_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ticket) = pending.as_mut()
+            && ticket.generation != guest_generation
+        {
+            ticket.previous_profile_id = Some(profile_id);
+        }
     }
 
     #[must_use]
@@ -747,15 +874,20 @@ impl AppUiState {
     }
 
     /// Claims the single in-flight slot for a tokenless refresh pull.
-    /// Returns `false` when a pull is already in flight; the caller then
-    /// retains the refresh instead of dispatching, so at most one user pull
-    /// is ever outstanding.
+    /// When a pull is already in flight the refresh is retained as
+    /// pending in the same locked decision, so the queueing cannot be
+    /// overtaken by the in-flight pull's completion releasing the slot
+    /// and draining the (not yet queued) request. A request arriving
+    /// after that release instead claims the now-free slot directly.
+    /// Returns `true` when the caller may dispatch now, so at most one
+    /// user pull is ever outstanding.
     pub fn try_claim_refresh_user_pull(&self) -> bool {
         let mut state = self
             .user_pull
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.in_flight.is_some() {
+            state.pending_sync = true;
             return false;
         }
         state.in_flight = Some(UserPullKind::Refresh);
@@ -806,7 +938,7 @@ impl AppUiState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let kind = state.in_flight.take();
-        let queued_switch_token = take_queued_switch_pull(&mut state);
+        let queued_switch_token = take_queued_switch_pull(&mut state, self.profile_generation());
         let (resolved_switch_uid, completed_refresh, previous_profile_id, resolved_gen) = match kind
         {
             Some(UserPullKind::Refresh) => (None, true, None, None),
@@ -814,6 +946,11 @@ impl AppUiState {
                 generation,
                 profile_id,
             }) => {
+                // This pull installed its profile's account in core.
+                // Record it even when superseded: it is from now on
+                // the last installed profile (and the rollback target
+                // of any newer pending ticket).
+                self.note_profile_installed(&profile_id);
                 let (uid, previous) = self.take_switch_ticket(generation);
                 if uid.is_none() {
                     // A superseded switch pull still installed its
@@ -857,7 +994,7 @@ impl AppUiState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let kind = state.in_flight.take();
-        let queued_switch_token = take_queued_switch_pull(&mut state);
+        let queued_switch_token = take_queued_switch_pull(&mut state, self.profile_generation());
         let (resolved_switch_uid, completed_refresh, previous_profile_id, resolved_gen) = match kind
         {
             Some(UserPullKind::Refresh) => (None, true, None, None),
@@ -894,7 +1031,7 @@ impl AppUiState {
             return None;
         }
         state.in_flight = None;
-        take_queued_switch_pull(&mut state)
+        take_queued_switch_pull(&mut state, self.profile_generation())
     }
 
     /// Takes the switch ticket only when it belongs to `generation` and
@@ -971,13 +1108,24 @@ impl AppUiState {
 
     /// Retains a manual refresh requested while a profile-switch pull is
     /// pending, as a single request to run once the switch resolves.
+    /// Recorded under the user-pull lock so it cannot slip between a
+    /// failed claim and the slot release that drains it (see
+    /// `try_claim_refresh_user_pull`).
     pub fn request_pending_sync(&self) {
-        self.pending_sync.store(true, Ordering::Release);
+        let mut state = self
+            .user_pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending_sync = true;
     }
 
     /// Consumes a retained manual refresh, if any.
     pub fn take_pending_sync(&self) -> bool {
-        self.pending_sync.swap(false, Ordering::AcqRel)
+        let mut state = self
+            .user_pull
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut state.pending_sync)
     }
 
     /// Whether the focus-sync debounce has elapsed since the last refresh
@@ -1805,6 +1953,195 @@ mod tests {
         ui_state.request_logout_on_auth_settle();
         assert!(ui_state.take_logout_on_auth_settle());
         assert!(!ui_state.take_logout_on_auth_settle());
+    }
+
+    #[test]
+    fn failed_switch_keeps_last_installed_profile_as_rollback_target() {
+        let ui_state = AppUiState::new();
+        // A is installed; switching to B persists B before its pull lands.
+        let first = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("b-token".to_owned()),
+            first,
+            "b-profile"
+        ));
+
+        // B's pull fails: B was never installed, so A remains the
+        // last installed profile even though the persisted selection
+        // still points at B while the restore runs.
+        let failed = ui_state.consume_user_pull_failure();
+        assert_eq!(failed.previous_profile_id, Some("a-profile".to_owned()));
+
+        // Switching on to C with B as the persisted previous profile
+        // must still roll back to A, not to the never-installed B.
+        let second = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(second, None, Some("b-profile".to_owned()));
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("c-token".to_owned()),
+            second,
+            "c-profile"
+        ));
+        assert_eq!(
+            ui_state.pending_switch_failure_restore_target(),
+            Some(("a-profile".to_owned(), second))
+        );
+    }
+
+    #[test]
+    fn superseded_install_advances_last_installed_profile() {
+        let ui_state = AppUiState::new();
+        let first = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("b-token".to_owned()),
+            first,
+            "b-profile"
+        ));
+        let second = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(second, None, Some("b-profile".to_owned()));
+        assert!(!ui_state.try_claim_switch_user_pull(
+            AuthKey("c-token".to_owned()),
+            second,
+            "c-profile"
+        ));
+
+        // B installs after being superseded by C: B is now the last
+        // installed profile.
+        let _ = ui_state.consume_user_pull_success(&None);
+        // C then fails and its ticket is consumed.
+        let failed = ui_state.consume_user_pull_failure();
+        assert_eq!(failed.previous_profile_id, Some("b-profile".to_owned()));
+
+        // A further switch to D, persisted from C, still rolls back to
+        // B -- the last profile actually installed.
+        let third = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(third, None, Some("c-profile".to_owned()));
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("d-token".to_owned()),
+            third,
+            "d-profile"
+        ));
+        assert_eq!(
+            ui_state.pending_switch_failure_restore_target(),
+            Some(("b-profile".to_owned(), third))
+        );
+    }
+
+    #[test]
+    fn tokenless_selection_retires_superseded_ticket_and_records_install() {
+        let ui_state = AppUiState::new();
+        let first = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
+
+        // Selecting a tokenless profile supersedes B's ticket: it is
+        // retired when the selection starts, not left to hold the
+        // switch barrier forever.
+        ui_state.advance_profile_generation();
+        ui_state.begin_tokenless_profile_selection("guest-profile");
+        assert!(!ui_state.post_user_pull_sync_pending());
+
+        // The guest install lands at logout confirmation and becomes
+        // the last installed profile.
+        ui_state.note_guest_profile_installed();
+        let third = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(third, None, Some("b-profile".to_owned()));
+        assert!(ui_state.try_claim_switch_user_pull(
+            AuthKey("d-token".to_owned()),
+            third,
+            "d-profile"
+        ));
+        assert_eq!(
+            ui_state.pending_switch_failure_restore_target(),
+            Some(("guest-profile".to_owned(), third))
+        );
+    }
+
+    #[test]
+    fn retire_superseded_ticket_never_clears_current_switch_ticket() {
+        let ui_state = AppUiState::new();
+        let generation = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(generation, None, Some("a-profile".to_owned()));
+
+        // The ticket belongs to the current generation: a delayed
+        // retirement from an older selection must not clear it.
+        ui_state.retire_superseded_post_user_pull_sync();
+        assert!(ui_state.post_user_pull_sync_pending());
+
+        // Once a newer selection supersedes it, retirement drops it.
+        ui_state.advance_profile_generation();
+        ui_state.retire_superseded_post_user_pull_sync();
+        assert!(!ui_state.post_user_pull_sync_pending());
+    }
+
+    #[test]
+    fn superseded_queued_switch_token_is_discarded_at_handoff() {
+        use stremio_core::types::profile::UserId;
+
+        let ui_state = AppUiState::new();
+        // A refresh is in flight; the switch to B queues behind it.
+        assert!(ui_state.try_claim_refresh_user_pull());
+        let first = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
+        assert!(!ui_state.try_claim_switch_user_pull(
+            AuthKey("b-token".to_owned()),
+            first,
+            "b-profile"
+        ));
+
+        // A tokenless profile is selected instead: B's queued token no
+        // longer belongs to the current selection and must be
+        // discarded, not dispatched, at the refresh handoff.
+        ui_state.advance_profile_generation();
+        ui_state.begin_tokenless_profile_selection("guest-profile");
+        assert_eq!(ui_state.invalidate_inflight_refresh_user_pull(), None);
+        // The slot is free for the current selection's own pulls.
+        assert!(ui_state.try_claim_refresh_user_pull());
+
+        // The same rejection applies on the pull-completion handoff.
+        let third = ui_state.advance_profile_generation();
+        assert!(!ui_state.try_claim_switch_user_pull(
+            AuthKey("d-token".to_owned()),
+            third,
+            "d-profile"
+        ));
+        ui_state.advance_profile_generation();
+        let completed = ui_state.consume_user_pull_success(&Some(UserId("a-user".to_owned())));
+        assert!(completed.completed_refresh);
+        assert_eq!(completed.queued_switch_token, None);
+    }
+
+    #[test]
+    fn current_queued_switch_token_is_still_handed_off() {
+        let ui_state = AppUiState::new();
+        assert!(ui_state.try_claim_refresh_user_pull());
+        let generation = ui_state.advance_profile_generation();
+        ui_state.begin_post_user_pull_sync(generation, None, Some("a-profile".to_owned()));
+        let token = AuthKey("switch-token".to_owned());
+        assert!(!ui_state.try_claim_switch_user_pull(token.clone(), generation, "b-profile"));
+        assert_eq!(
+            ui_state.invalidate_inflight_refresh_user_pull(),
+            Some(token)
+        );
+    }
+
+    #[test]
+    fn refresh_claim_or_queue_is_atomic_with_slot_release() {
+        use stremio_core::types::profile::UserId;
+
+        let ui_state = AppUiState::new();
+        assert!(ui_state.try_claim_refresh_user_pull());
+
+        // Busy: the claim itself queues the refresh, so a completion
+        // releasing the slot right after cannot drain past it.
+        assert!(!ui_state.try_claim_refresh_user_pull());
+        let _ = ui_state.consume_user_pull_success(&Some(UserId("a-user".to_owned())));
+        assert!(ui_state.take_pending_sync());
+
+        // After the release, a new request claims the free slot
+        // directly and queues nothing.
+        assert!(ui_state.try_claim_refresh_user_pull());
+        assert!(!ui_state.take_pending_sync());
     }
 
     #[test]

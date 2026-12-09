@@ -392,20 +392,18 @@ impl DiscoverController {
             {
                 let selected_id = selected.meta_path.id.clone();
                 // Only a ready item that resolved for the displayed
-                // selection (by preview ID or request path) may drive the
-                // toggle; an any-item fallback could still hold the
-                // previously displayed title and would toggle that instead.
-                let meta_preview = model.meta_details.meta_items.iter().find_map(|resource| {
-                    match &resource.content {
-                        Some(Loadable::Ready(item))
-                            if item.preview.id == selected_id
-                                || resource.request.path.id == selected_id =>
-                        {
-                            Some(item.preview.clone())
-                        }
-                        _ => None,
-                    }
-                });
+                // selection may drive the toggle, using the same
+                // resolution as the library-button projection: an exact
+                // preview-ID match first, then a request-path-ID match.
+                // A single-pass OR could let an earlier path-only match
+                // (a different preview) win over a later exact match,
+                // and an any-item fallback could still hold the
+                // previously displayed title and toggle that instead.
+                let meta_preview = crate::models::details::find_ready_meta_item_for_selected(
+                    &model.meta_details.meta_items,
+                    &selected_id,
+                )
+                .map(|item| item.preview.clone());
                 // Match full Details: membership and removal use the resolved
                 // preview's library ID, falling back to the selected ID when
                 // no preview metadata is ready yet.

@@ -1151,6 +1151,10 @@ fn handle_core_event(
             // dropped sight-unseen: its late completion, if core emits
             // one, is consumed as cancelled ahead of an identical retry.
             ui_state.end_auth_projection_barrier_current();
+            // A tokenless profile selection installs its guest account
+            // here: record it as the last installed profile (and as a
+            // newer pending ticket's rollback target).
+            ui_state.note_guest_profile_installed();
             if ui_state.has_cancelled_auth() {
                 ui_state.retire_cancelled_auth();
             }

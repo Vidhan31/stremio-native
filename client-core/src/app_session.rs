@@ -197,6 +197,10 @@ impl ProfileController {
         clippy::too_many_lines,
         reason = "profile switching is one ordered workflow spanning authorization, persistence, runtime replacement, and UI projection"
     )]
+    #[expect(
+        clippy::single_match_else,
+        reason = "the token and tokenless arms dispatch different core actions in one ordered workflow"
+    )]
     pub fn select_profile(&self, profile_id: &str, pin: &str) {
         let Ok(target_id) = profiles::ProfileId::parse(profile_id.to_owned()) else {
             return;
@@ -355,6 +359,11 @@ impl ProfileController {
                             }
                         }
                         None => {
+                            // Retire the superseded switch ticket as this
+                            // tokenless selection starts: no token pull
+                            // will resolve it, and the generation check
+                            // inside keeps a newer switch's ticket safe.
+                            ui_state.begin_tokenless_profile_selection(target_id.as_str());
                             if cancelled_auth.is_some() {
                                 // A cancelled login is still running in core and
                                 // logout does not abort it: dispatching Logout now
@@ -1729,11 +1738,11 @@ pub(crate) fn dispatch_sync_now_actions(
             model.ctx.profile.auth_key().cloned(),
         )
     });
-    // Serialize user pulls behind the one in-flight pull: when busy, retain
-    // the whole refresh instead of dispatching; the event loop replays it
-    // once the in-flight completion is consumed.
+    // Serialize user pulls behind the one in-flight pull: when busy, the
+    // claim itself retains the whole refresh atomically (under the same
+    // lock that releases the slot), and the event loop replays it once
+    // the in-flight completion is consumed.
     if has_auth && !ui_state.try_claim_refresh_user_pull() {
-        ui_state.request_pending_sync();
         return;
     }
     ui_state.mark_sync_started();
@@ -1841,6 +1850,10 @@ impl AppSession {
                 .await?;
 
         core_env::set_active_profile_scope(active_profile_id.as_str());
+        // Core loads this profile's account at startup: seed the
+        // last-installed tracker used as a failed switch's rollback
+        // target.
+        ui_state.note_profile_installed(active_profile_id.as_str());
         config::init_config().await;
         let mut config = config::load_config();
         download_manager.set_bandwidth_limit(
