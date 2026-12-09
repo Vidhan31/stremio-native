@@ -85,8 +85,8 @@ T.Button {
                 cache: true
                 retainWhileLoading: false
                 mipmap: false
-                sourceSize.width: ThemeHelper.scaledPixels(mediaCardRoot.cardW, Screen.devicePixelRatio, 512)
-                sourceSize.height: ThemeHelper.scaledPixels(mediaCardRoot.posterH, Screen.devicePixelRatio, 512)
+                sourceSize.width: ThemeHelper.cappedLogicalSize(mediaCardRoot.cardW, Screen.devicePixelRatio, 512)
+                sourceSize.height: ThemeHelper.cappedLogicalSize(mediaCardRoot.posterH, Screen.devicePixelRatio, 512)
                 opacity: status === Image.Ready ? 1.0 : 0.0
 
                 Behavior on opacity {

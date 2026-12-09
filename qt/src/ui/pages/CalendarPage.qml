@@ -384,10 +384,14 @@ Item {
                                             asynchronous: true
                                             cache: true
                                             mipmap: false
-                                            sourceSize.width: ThemeHelper.scaledPixels(Math.round(posterButton.width),
-                                                                                       Screen.devicePixelRatio, 256)
-                                            sourceSize.height: ThemeHelper.scaledPixels(Math.round(posterButton.height),
-                                                                                        Screen.devicePixelRatio, 256)
+                                            sourceSize.width: ThemeHelper.cappedLogicalSize(Math.round(
+                                                                                                posterButton.width),
+                                                                                            Screen.devicePixelRatio,
+                                                                                            256)
+                                            sourceSize.height: ThemeHelper.cappedLogicalSize(Math.round(
+                                                                                                 posterButton.height),
+                                                                                             Screen.devicePixelRatio,
+                                                                                             256)
                                         }
                                     }
                                 }
@@ -538,8 +542,8 @@ Item {
                                     asynchronous: true
                                     cache: true
                                     mipmap: false
-                                    sourceSize.width: ThemeHelper.scaledPixels(46, Screen.devicePixelRatio, 256)
-                                    sourceSize.height: ThemeHelper.scaledPixels(68, Screen.devicePixelRatio, 256)
+                                    sourceSize.width: ThemeHelper.cappedLogicalSize(46, Screen.devicePixelRatio, 256)
+                                    sourceSize.height: ThemeHelper.cappedLogicalSize(68, Screen.devicePixelRatio, 256)
                                 }
                             }
 

@@ -16,8 +16,8 @@ Item {
 
     Image {
         anchors.fill: parent
-        sourceSize.width: ThemeHelper.scaledPixels(appIconRoot.iconSize, Screen.devicePixelRatio, 128)
-        sourceSize.height: ThemeHelper.scaledPixels(appIconRoot.iconSize, Screen.devicePixelRatio, 128)
+        sourceSize.width: ThemeHelper.cappedLogicalSize(appIconRoot.iconSize, Screen.devicePixelRatio, 128)
+        sourceSize.height: ThemeHelper.cappedLogicalSize(appIconRoot.iconSize, Screen.devicePixelRatio, 128)
         fillMode: Image.PreserveAspectFit
         asynchronous: false
         cache: true

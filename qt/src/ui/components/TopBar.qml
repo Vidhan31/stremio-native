@@ -189,8 +189,8 @@ Rectangle {
                                     asynchronous: true
                                     cache: true
                                     mipmap: false
-                                    sourceSize.width: ThemeHelper.scaledPixels(32, Screen.devicePixelRatio, 128)
-                                    sourceSize.height: ThemeHelper.scaledPixels(44, Screen.devicePixelRatio, 128)
+                                    sourceSize.width: ThemeHelper.cappedLogicalSize(32, Screen.devicePixelRatio, 128)
+                                    sourceSize.height: ThemeHelper.cappedLogicalSize(44, Screen.devicePixelRatio, 128)
                                     visible: status === Image.Ready
                                 }
                             }

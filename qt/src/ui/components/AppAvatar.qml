@@ -33,8 +33,8 @@ Rectangle {
         asynchronous: true
         cache: true
         mipmap: false
-        sourceSize.width: ThemeHelper.scaledPixels(appAvatarRoot.avatarSize, Screen.devicePixelRatio, 256)
-        sourceSize.height: ThemeHelper.scaledPixels(appAvatarRoot.avatarSize, Screen.devicePixelRatio, 256)
+        sourceSize.width: ThemeHelper.cappedLogicalSize(appAvatarRoot.avatarSize, Screen.devicePixelRatio, 256)
+        sourceSize.height: ThemeHelper.cappedLogicalSize(appAvatarRoot.avatarSize, Screen.devicePixelRatio, 256)
     }
 
     Text {

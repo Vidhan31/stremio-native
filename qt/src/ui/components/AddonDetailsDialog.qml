@@ -168,8 +168,8 @@ T.Popup {
                             asynchronous: true
                             cache: true
                             mipmap: false
-                            sourceSize.width: ThemeHelper.scaledPixels(52, Screen.devicePixelRatio, 128)
-                            sourceSize.height: ThemeHelper.scaledPixels(52, Screen.devicePixelRatio, 128)
+                            sourceSize.width: ThemeHelper.cappedLogicalSize(52, Screen.devicePixelRatio, 128)
+                            sourceSize.height: ThemeHelper.cappedLogicalSize(52, Screen.devicePixelRatio, 128)
                         }
 
                         AppIcon {

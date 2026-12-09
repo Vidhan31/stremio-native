@@ -63,18 +63,23 @@ class BridgeSmokeTest final : public QObject {
 private slots:
     void initTestCase() { std::setlocale(LC_NUMERIC, "C"); }
 
-    void themeHelperScaledPixelsClampsRatioAndCaps() {
+    void themeHelperCappedLogicalSizeCapsPhysicalRequest() {
         stremio::qt::ThemeHelper helper;
-        QCOMPARE(helper.scaledPixels(100, 1.0), 100);
-        QCOMPARE(helper.scaledPixels(100, 2.0), 200);
-        // Ratio is clamped to 2.5 so 1x displays never allocate 4x VRAM.
-        QCOMPARE(helper.scaledPixels(100, 3.0), 250);
-        QCOMPARE(helper.scaledPixels(100, 0.5), 100);
-        // Explicit cap wins over the scaled size (atlas-friendly posters).
-        QCOMPARE(helper.scaledPixels(200, 2.0, 256), 256);
-        QCOMPARE(helper.scaledPixels(10, 2.0, 256), 20);
+        // Qt multiplies sourceSize by the device pixel ratio once for
+        // image:// URLs, so the helper returns logical sizes and only
+        // shrinks them when logical * dpr would exceed the physical cap.
+        QCOMPARE(helper.cappedLogicalSize(100, 1.0), 100);
+        QCOMPARE(helper.cappedLogicalSize(100, 2.0), 100);
+        QCOMPARE(helper.cappedLogicalSize(100, 2.0, 512), 100);
+        // 400 logical at 2x would request 800 physical; cap holds it to 512.
+        QCOMPARE(helper.cappedLogicalSize(400, 2.0, 512), 256);
+        // Ratio clamped to 3.0 for the cap computation.
+        QCOMPARE(helper.cappedLogicalSize(400, 3.0, 512), 170);
+        QCOMPARE(helper.cappedLogicalSize(400, 4.0, 512), 170);
+        // Ratio clamped to 1.0 at the low end.
+        QCOMPARE(helper.cappedLogicalSize(400, 0.5, 512), 400);
         // Degenerate sizes still yield a usable 1px request.
-        QCOMPARE(helper.scaledPixels(0, 2.0), 1);
+        QCOMPARE(helper.cappedLogicalSize(0, 2.0, 512), 1);
     }
 
     void imageProviderDecodesScalesAndCancelsSafely() {

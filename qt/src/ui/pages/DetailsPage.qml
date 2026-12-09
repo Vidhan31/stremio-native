@@ -42,8 +42,8 @@ Item {
         asynchronous: true
         cache: false
         retainWhileLoading: true
-        sourceSize.width: 1920
-        sourceSize.height: 1080
+        sourceSize.width: ThemeHelper.cappedLogicalSize(1920, Screen.devicePixelRatio, 1920)
+        sourceSize.height: ThemeHelper.cappedLogicalSize(1080, Screen.devicePixelRatio, 1080)
         opacity: (status === Image.Ready || (status === Image.Loading && paintedWidth > 0)) ? 0.62 : 0.0
 
         Behavior on opacity {
@@ -137,8 +137,8 @@ Item {
                             asynchronous: true
                             cache: true
                             retainWhileLoading: true
-                            sourceSize.width: ThemeHelper.scaledPixels(400, Screen.devicePixelRatio, 800)
-                            sourceSize.height: ThemeHelper.scaledPixels(120, Screen.devicePixelRatio, 240)
+                            sourceSize.width: ThemeHelper.cappedLogicalSize(400, Screen.devicePixelRatio, 800)
+                            sourceSize.height: ThemeHelper.cappedLogicalSize(120, Screen.devicePixelRatio, 240)
                             visible: DetailsController.logoSource.length > 0 && (status === Image.Ready || (status
                                                                                                             === Image.Loading
                                                                                                             && paintedWidth
@@ -640,8 +640,10 @@ Item {
                                         asynchronous: true
                                         cache: true
                                         mipmap: false
-                                        sourceSize.width: ThemeHelper.scaledPixels(84, Screen.devicePixelRatio, 512)
-                                        sourceSize.height: ThemeHelper.scaledPixels(50, Screen.devicePixelRatio, 512)
+                                        sourceSize.width: ThemeHelper.cappedLogicalSize(84, Screen.devicePixelRatio,
+                                                                                        512)
+                                        sourceSize.height: ThemeHelper.cappedLogicalSize(50, Screen.devicePixelRatio,
+                                                                                         512)
                                         visible: status === Image.Ready
                                     }
 

@@ -36,12 +36,12 @@ QUrl ThemeHelper::mediaImageUrl(const QString& rawUrl) const {
     return url.isEmpty() ? QUrl {} : QUrl(url);
 }
 
-int ThemeHelper::scaledPixels(int logicalSize, qreal dpr, int maxPixels) const {
-    int px = qCeil(logicalSize * std::clamp(dpr, qreal(1.0), qreal(2.5)));
-    if (maxPixels > 0) {
-        px = std::min(px, maxPixels);
+int ThemeHelper::cappedLogicalSize(int logicalSize, qreal dpr, int maxPhysicalPixels) const {
+    qreal logical = logicalSize;
+    if (maxPhysicalPixels > 0) {
+        logical = std::min(logical, maxPhysicalPixels / std::clamp(dpr, qreal(1.0), qreal(3.0)));
     }
-    return std::max(1, px);
+    return std::max(1, qFloor(logical));
 }
 
 } // namespace stremio::qt
