@@ -22,9 +22,9 @@ impl SleepMode {
         match value {
             -2 => Some(Self::EndOfNext),
             -1 => Some(Self::EndOfCurrent),
-            15 | 30 | 45 | 60 | 120 | 180 | 240 | 360 => {
-                Some(Self::After(Duration::from_secs(value as u64 * 60)))
-            }
+            15 | 30 | 45 | 60 | 120 | 180 | 240 | 360 => Some(Self::After(Duration::from_secs(
+                u64::try_from(value).expect("matched sleep duration is non-negative") * 60,
+            ))),
             _ => None,
         }
     }
@@ -82,6 +82,13 @@ pub struct RecoveryState {
     stable_since: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PlaybackObservation {
+    pub loaded: bool,
+    pub paused: bool,
+    pub buffering: bool,
+}
+
 impl RecoveryState {
     pub fn reset_for_source(&mut self) {
         self.automatic_retry_used = false;
@@ -98,8 +105,8 @@ impl RecoveryState {
         true
     }
 
-    pub fn observe_playback(&mut self, loaded: bool, paused: bool, buffering: bool, now: Instant) {
-        if !loaded || paused || buffering {
+    pub fn observe_playback(&mut self, observation: PlaybackObservation, now: Instant) {
+        if !observation.loaded || observation.paused || observation.buffering {
             self.stable_since = None;
             return;
         }
@@ -197,8 +204,13 @@ mod tests {
         assert!(state.claim_automatic_retry());
         let start = Instant::now();
 
-        state.observe_playback(true, false, false, start);
-        state.observe_playback(true, false, false, start + RECOVERY_STABLE_WINDOW);
+        let playing = PlaybackObservation {
+            loaded: true,
+            paused: false,
+            buffering: false,
+        };
+        state.observe_playback(playing, start);
+        state.observe_playback(playing, start + RECOVERY_STABLE_WINDOW);
 
         assert!(state.claim_automatic_retry());
     }

@@ -14,7 +14,10 @@ pub(crate) struct SevenZHandler {
 }
 
 impl SevenZHandler {
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Convenience constructor retained for default cache config"
+    )]
     pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             path: Some(path),
@@ -65,7 +68,7 @@ impl ArchiveReader for SevenZHandler {
 
             SevenZ::open(file)
                 .await
-                .map_err(|e| anyhow!("Failed to open 7z: {}", e))?
+                .map_err(|e| anyhow!("Failed to open 7z: {e}"))?
         } else {
             // Generic Stream
             // We can't clone the reader easily if it's a Box<dyn>.
@@ -91,7 +94,7 @@ impl ArchiveReader for SevenZHandler {
         let entries = archive
             .entries()
             .await
-            .map_err(|e| anyhow!("Failed to list entries: {}", e))?;
+            .map_err(|e| anyhow!("Failed to list entries: {e}"))?;
 
         Ok(entries
             .into_iter()
@@ -116,18 +119,18 @@ impl ArchiveReader for SevenZHandler {
             let file = tokio::fs::File::open(&archive_path).await?;
             let mut archive = SevenZ::open(file)
                 .await
-                .map_err(|e| anyhow!("Failed to open 7z: {}", e))?;
+                .map_err(|e| anyhow!("Failed to open 7z: {e}"))?;
 
             // Find index and size
             let index = archive
                 .get_entry_index(&path_string)
                 .await
-                .map_err(|e| anyhow!("Failed to find file: {}", e))?;
-            let idx = index.ok_or_else(|| anyhow!("File not found in archive: {}", path_string))?;
+                .map_err(|e| anyhow!("Failed to find file: {e}"))?;
+            let idx = index.ok_or_else(|| anyhow!("File not found in archive: {path_string}"))?;
             let file_size = archive
                 .get_entry_size(idx)
                 .await
-                .map_err(|e| anyhow!("Failed to get file size: {}", e))?;
+                .map_err(|e| anyhow!("Failed to get file size: {e}"))?;
 
             // Create cache in the configured cache directory
             let cache_dir = self.cache_config.get_dir_or_temp();
@@ -140,14 +143,14 @@ impl ArchiveReader for SevenZHandler {
                     let file = tokio::fs::File::open(&archive_path).await?;
                     let mut archive = SevenZ::open(file)
                         .await
-                        .map_err(|e| anyhow!("Failed to open 7z: {}", e))?;
+                        .map_err(|e| anyhow!("Failed to open 7z: {e}"))?;
 
                     let extract_writer = writer
                         .try_clone_sync()
-                        .map_err(|e| anyhow!("Clone failed: {}", e))?;
+                        .map_err(|e| anyhow!("Clone failed: {e}"))?;
                     let controller = writer
                         .try_clone_sync()
-                        .map_err(|e| anyhow!("Clone failed: {}", e))?;
+                        .map_err(|e| anyhow!("Clone failed: {e}"))?;
 
                     if let Err(e) = archive.extract(idx, extract_writer).await {
                         controller.set_error(e.to_string());

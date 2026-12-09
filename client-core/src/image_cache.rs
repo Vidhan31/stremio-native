@@ -1,7 +1,7 @@
 use futures::StreamExt;
 use moka::sync::Cache;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{
@@ -10,13 +10,14 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use url::Url;
 
 use crate::ui::{RgbaImage, UiEvent, UiHandle};
 
 type ImageEntry = RgbaImage;
 type RefreshFn = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+type PendingImageWaiters = Mutex<HashMap<String, Vec<oneshot::Sender<Result<ImageEntry, String>>>>>;
 
 #[derive(Clone)]
 enum DownloadState {
@@ -35,6 +36,7 @@ static DECODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static REFRESH_CALLBACK: OnceLock<RefreshFn> = OnceLock::new();
 static UI_HANDLE: OnceLock<Mutex<Option<UiHandle>>> = OnceLock::new();
 static REFRESH_URLS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static PENDING_IMAGE_WAITERS: OnceLock<PendingImageWaiters> = OnceLock::new();
 static READY_CACHE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static MAINTENANCE_STARTED: AtomicBool = AtomicBool::new(false);
@@ -43,8 +45,9 @@ const MEMORY_CAPACITY_BYTES: u64 = 32 * 1024 * 1024;
 const REQUIRED_IMAGE_CAPACITY_BYTES: u64 = 64 * 1024 * 1024;
 const REQUIRED_IMAGE_IDLE_TTL: Duration = Duration::from_secs(60);
 const DISK_CAPACITY_BYTES: u64 = 1536 * 1024 * 1024;
-const DISK_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const DISK_TTL: Duration = Duration::from_hours(30 * 24);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RESPONSE_BYTES_U64: u64 = 16 * 1024 * 1024;
 const MAX_DECODE_WIDTH: u32 = 1920;
 const MAX_DECODE_HEIGHT: u32 = 1920;
 const MAX_CONCURRENT_DOWNLOADS: usize = 8;
@@ -76,43 +79,82 @@ pub fn set_ui_handle(ui: UiHandle) {
 }
 
 pub fn get_poster_image(url: Option<&Url>) -> Option<RgbaImage> {
-    url.and_then(|url| get_image(url.as_str(), true))
+    url.and_then(|url| get_image(url.as_str(), CacheMissBehavior::FetchOnMiss))
 }
 
 /// Returns an already-decoded image without initiating I/O.
 #[cfg_attr(feature = "profiling", hotpath::measure)]
 pub fn get_cached_image(url: Option<&Url>) -> Option<RgbaImage> {
-    url.and_then(|url| get_image(url.as_str(), false))
+    url.and_then(|url| get_image(url.as_str(), CacheMissBehavior::CachedOnly))
 }
 
 pub fn get_cached_image_url(url: &str) -> Option<RgbaImage> {
     if url.is_empty() {
         None
     } else {
-        get_image(url, false)
+        get_image(url, CacheMissBehavior::CachedOnly)
     }
 }
 
 pub fn request_image(url: &str) {
     if !url.is_empty() {
-        let _ = get_image(url, true);
+        let _ = get_image(url, CacheMissBehavior::FetchOnMiss);
     }
 }
 
-fn get_image(url: &str, request_on_miss: bool) -> Option<RgbaImage> {
+/// Loads `url` from the shared decoded/disk cache or fetches it asynchronously.
+pub async fn request_image_async(url: String) -> Result<RgbaImage, String> {
+    if url.is_empty() {
+        return Err("empty image URL".to_owned());
+    }
+    if let Some(buffer) = get_image(&url, CacheMissBehavior::CachedOnly) {
+        return Ok(buffer);
+    }
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut waiters = PENDING_IMAGE_WAITERS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(buffer) = get_image(&url, CacheMissBehavior::CachedOnly) {
+            return Ok(buffer);
+        }
+        if let Some(DownloadState::Failed { retry_at, .. }) = download_state().get(&url)
+            && retry_at > Instant::now()
+        {
+            return Err("image request failed recently".to_owned());
+        }
+        waiters.entry(url.clone()).or_default().push(tx);
+    }
+    schedule_fetch(url.clone());
+
+    match rx.await {
+        Ok(result) => result,
+        Err(_) => get_image(&url, CacheMissBehavior::CachedOnly)
+            .ok_or_else(|| "image request cancelled".to_owned()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheMissBehavior {
+    FetchOnMiss,
+    CachedOnly,
+}
+
+fn get_image(url: &str, on_miss: CacheMissBehavior) -> Option<RgbaImage> {
     if let Some(buffer) = required_image_cache().get(url) {
         crate::performance::counters().record_image_memory_hit();
         return Some(buffer);
     }
     if let Some(buffer) = image_cache().get(url) {
         crate::performance::counters().record_image_memory_hit();
-        if request_on_miss {
+        if on_miss == CacheMissBehavior::FetchOnMiss {
             required_image_cache().insert(url.to_owned(), buffer.clone());
         }
         return Some(buffer);
     }
 
-    if request_on_miss {
+    if on_miss == CacheMissBehavior::FetchOnMiss {
         schedule_fetch(url.to_owned());
     }
 
@@ -140,7 +182,7 @@ fn image_cache() -> &'static Cache<String, ImageEntry> {
             .weigher(|_key: &String, value: &ImageEntry| {
                 value.width.saturating_mul(value.height).saturating_mul(4)
             })
-            .time_to_idle(Duration::from_secs(10 * 60))
+            .time_to_idle(Duration::from_mins(10))
             .build()
     })
 }
@@ -149,7 +191,7 @@ fn download_state() -> &'static Cache<String, DownloadState> {
     DOWNLOAD_STATE.get_or_init(|| {
         Cache::builder()
             .max_capacity(10_000)
-            .time_to_idle(Duration::from_secs(30 * 60))
+            .time_to_idle(Duration::from_mins(30))
             .build()
     })
 }
@@ -210,7 +252,7 @@ fn schedule_fetch(url: String) {
     let workers_to_start = {
         let mut queue = fetch_queue()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.jobs.push_back(FetchJob {
             url,
             previous_attempts,
@@ -221,7 +263,19 @@ fn schedule_fetch(url: String) {
         workers_to_start
     };
     for _ in 0..workers_to_start {
-        tokio::spawn(fetch_worker());
+        // Create the abandon guard before spawning and move it into
+        // the worker future: if shutdown drops the worker before
+        // its first poll, the guard still fails every queued job
+        // and frees the reserved worker slot.
+        let accounted = Arc::new(AtomicBool::new(false));
+        let mut _worker_guard = FetchWorkerAbandonGuard {
+            settled: false,
+            accounted: Arc::clone(&accounted),
+        };
+        tokio::spawn(async move {
+            fetch_worker(accounted).await;
+            _worker_guard.settled = true;
+        });
     }
 }
 
@@ -229,21 +283,123 @@ fn fetch_queue() -> &'static Mutex<FetchQueue> {
     FETCH_QUEUE.get_or_init(|| Mutex::new(FetchQueue::default()))
 }
 
-async fn fetch_worker() {
+async fn fetch_worker(accounted: Arc<AtomicBool>) {
     loop {
         let job = {
             let mut queue = fetch_queue()
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match queue.jobs.pop_front() {
-                Some(job) => job,
-                None => {
-                    queue.active_workers = queue.active_workers.saturating_sub(1);
-                    return;
-                }
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(job) = queue.jobs.pop_front() else {
+                queue.active_workers = queue.active_workers.saturating_sub(1);
+                return;
+            };
+            job
+        };
+        // If this worker is dropped mid-job (session runtime shutdown),
+        // the guard's Drop fails the URL, resolves its waiters, drains
+        // the queue, and frees the worker slot — none of which the
+        // cancelled future would otherwise ever do.
+        let mut guard = FetchAbandonGuard {
+            url: job.url.clone(),
+            previous_attempts: job.previous_attempts,
+            settled: false,
+            accounted: Some(Arc::clone(&accounted)),
         };
         process_fetch(job).await;
+        guard.settled = true;
+    }
+}
+
+/// Marks a dropped fetch worker's URL failed and resolves its waiters
+/// with an error, mirroring the failure path in `process_fetch`.
+fn fail_abandoned_fetch(url: &str, previous_attempts: u32) {
+    crate::performance::counters().record_image_failure();
+    let attempts = previous_attempts.saturating_add(1);
+    let backoff_seconds = 2_u64.saturating_pow(attempts.min(6)).max(2);
+    download_state().insert(
+        url.to_owned(),
+        DownloadState::Failed {
+            attempts,
+            retry_at: Instant::now() + Duration::from_secs(backoff_seconds),
+        },
+    );
+    resolve_pending_waiters(url, &Err("image fetch worker stopped".to_owned()));
+}
+
+/// Fails every still-queued job: their workers are gone with the
+/// runtime, so no completion will ever arrive for them either.
+fn abandon_queued_fetches() {
+    let jobs = {
+        let mut queue = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.jobs.drain(..).collect::<Vec<_>>()
+    };
+    for queued in jobs {
+        fail_abandoned_fetch(&queued.url, queued.previous_attempts);
+    }
+}
+
+/// Drop guard for one in-flight fetch job. Workers run on the session
+/// runtime; when it shuts down, a dropped worker future never reaches
+/// `process_fetch`'s completion paths, which would leave the URL
+/// `InProgress` forever (blocking later requests for it), its waiters
+/// unresolved, and its worker slot leaked. Dropping the future drops
+/// this guard, which performs that cleanup synchronously.
+struct FetchAbandonGuard {
+    url: String,
+    previous_attempts: u32,
+    settled: bool,
+    /// Shared with the owning worker's guard: whoever frees the
+    /// worker slot first (this per-job guard on a mid-fetch drop, or
+    /// the worker guard when the worker never started) marks it
+    /// accounted so the slot is freed exactly once.
+    accounted: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for FetchAbandonGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        fail_abandoned_fetch(&self.url, self.previous_attempts);
+        abandon_queued_fetches();
+        if self
+            .accounted
+            .as_ref()
+            .is_none_or(|accounted| !accounted.swap(true, Ordering::SeqCst))
+        {
+            let mut queue = fetch_queue()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.active_workers = queue.active_workers.saturating_sub(1);
+        }
+    }
+}
+
+/// Worker-scoped abandon guard, created before the worker is
+/// spawned and moved into its future. If the future is dropped
+/// before its first poll, no per-job guard was ever created, so
+/// this guard fails every queued job and frees the reserved
+/// worker slot; a mid-fetch drop is accounted by the per-job guard
+/// instead (exactly once, via the shared flag).
+struct FetchWorkerAbandonGuard {
+    settled: bool,
+    accounted: Arc<AtomicBool>,
+}
+
+impl Drop for FetchWorkerAbandonGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        abandon_queued_fetches();
+        if !self.accounted.swap(true, Ordering::SeqCst) {
+            let mut queue = fetch_queue()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.active_workers = queue.active_workers.saturating_sub(1);
+        }
     }
 }
 
@@ -259,8 +415,9 @@ async fn process_fetch(job: FetchJob) {
     match result {
         Ok(buffer) => {
             required_image_cache().insert(job.url.clone(), buffer.clone());
-            image_cache().insert(job.url.clone(), buffer);
+            image_cache().insert(job.url.clone(), buffer.clone());
             download_state().invalidate(&job.url);
+            resolve_pending_waiters(&job.url, &Ok(buffer));
             notify_ui_refresh(job.url);
         }
         Err(error) => {
@@ -274,6 +431,7 @@ async fn process_fetch(job: FetchJob) {
                     retry_at: Instant::now() + Duration::from_secs(backoff_seconds),
                 },
             );
+            resolve_pending_waiters(&job.url, &Err(error.clone()));
             tracing::warn!(
                 url = %sanitized_url_for_log(&job.url),
                 %error,
@@ -285,20 +443,21 @@ async fn process_fetch(job: FetchJob) {
 }
 
 fn sanitized_url_for_log(raw: &str) -> String {
-    url::Url::parse(raw)
-        .map(|parsed| format!("{}/<redacted>", parsed.origin().ascii_serialization()))
-        .unwrap_or_else(|_| "<invalid-url>".to_owned())
+    url::Url::parse(raw).map_or_else(
+        |_| "<invalid-url>".to_owned(),
+        |parsed| format!("{}/<redacted>", parsed.origin().ascii_serialization()),
+    )
 }
 
 #[tracing::instrument(skip_all)]
 async fn load_from_disk(url: &str) -> Option<ImageEntry> {
-    let _permit = disk_semaphore().clone().acquire_owned().await.ok()?;
+    let _permit = Arc::clone(disk_semaphore()).acquire_owned().await.ok()?;
     let path = cache_path(url);
     let bytes = tokio::task::spawn_blocking(move || {
         let mut file = std::fs::File::open(&path).ok()?;
         let metadata = file.metadata().ok()?;
         let age = metadata.modified().ok()?.elapsed().ok()?;
-        if age > DISK_TTL || metadata.len() > MAX_RESPONSE_BYTES as u64 {
+        if age > DISK_TTL || metadata.len() > MAX_RESPONSE_BYTES_U64 {
             drop(file);
             let _ = std::fs::remove_file(&path);
             return None;
@@ -317,8 +476,7 @@ async fn load_from_disk(url: &str) -> Option<ImageEntry> {
 
 #[tracing::instrument(skip_all)]
 async fn download_and_cache(url: &str) -> Result<ImageEntry, String> {
-    let _permit = network_semaphore()
-        .clone()
+    let _permit = Arc::clone(network_semaphore())
         .acquire_owned()
         .await
         .map_err(|_| "image network queue closed".to_owned())?;
@@ -361,7 +519,7 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
 
         if response
             .content_length()
-            .is_some_and(|size| size > MAX_RESPONSE_BYTES as u64)
+            .is_some_and(|size| size > MAX_RESPONSE_BYTES_U64)
         {
             return Err(format!("image exceeds {MAX_RESPONSE_BYTES} byte limit"));
         }
@@ -375,7 +533,12 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
             return Err(format!("unsupported image content type: {content_type}"));
         }
 
-        let mut body = Vec::with_capacity(response.content_length().unwrap_or(0) as usize);
+        let initial_cap = response
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .unwrap_or(0)
+            .min(MAX_RESPONSE_BYTES);
+        let mut body = Vec::with_capacity(initial_cap);
         let mut stream = response.bytes_stream();
         let mut failed = None;
         while let Some(chunk) = stream.next().await {
@@ -400,7 +563,7 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
         if !body.is_empty() {
             return Ok(body);
         }
-        last_error = "empty image response".to_owned();
+        "empty image response".clone_into(&mut last_error);
     }
 
     Err(last_error)
@@ -408,8 +571,7 @@ async fn download_with_retry(url: &str) -> Result<Vec<u8>, String> {
 
 #[tracing::instrument(skip_all, fields(size = bytes.len()))]
 async fn decode(bytes: Vec<u8>) -> Result<(ImageEntry, Vec<u8>), String> {
-    let _permit = decode_semaphore()
-        .clone()
+    let _permit = Arc::clone(decode_semaphore())
         .acquire_owned()
         .await
         .map_err(|_| "image decode queue closed".to_owned())?;
@@ -433,10 +595,14 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
     // Decode posters straight into Slint's backing allocation instead of building
     // an intermediate `DynamicImage` and copying out of it. Posters are already
     // small, so only the oversized fallback below needs to resize.
-    if width <= MAX_DECODE_WIDTH && height <= MAX_DECODE_HEIGHT {
+    if width <= MAX_DECODE_WIDTH
+        && height <= MAX_DECODE_HEIGHT
+        && let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height))
+    {
+        let pixel_count = w * h;
         match decoder.color_type() {
             image::ColorType::Rgba8 => {
-                let mut rgba = vec![0u8; width as usize * height as usize * 4];
+                let mut rgba = vec![0u8; pixel_count * 4];
                 decoder
                     .read_image(&mut rgba)
                     .map_err(|error| error.to_string())?;
@@ -447,16 +613,16 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
             // one pass, avoiding the generic decode path's alpha-conversion and its
             // extra full-image copy.
             image::ColorType::Rgb8 => {
-                let mut rgb = vec![0u8; width as usize * height as usize * 3];
+                let mut rgb = vec![0u8; pixel_count * 3];
                 decoder
                     .read_image(&mut rgb)
                     .map_err(|error| error.to_string())?;
-                let mut rgba = vec![0u8; width as usize * height as usize * 4];
-                let (rgb_pixels, rgb_remainder) = rgb.as_chunks::<3>();
-                debug_assert!(rgb_remainder.is_empty());
-                let (rgba_pixels, rgba_remainder) = rgba.as_chunks_mut::<4>();
-                debug_assert!(rgba_remainder.is_empty());
-                for (src, dst) in rgb_pixels.iter().zip(rgba_pixels) {
+                let mut rgba = vec![0u8; pixel_count * 4];
+                let (src_chunks, src_rem) = rgb.as_chunks::<3>();
+                debug_assert_eq!(src_rem.len(), 0);
+                let (dst_chunks, dst_rem) = rgba.as_chunks_mut::<4>();
+                debug_assert_eq!(dst_rem.len(), 0);
+                for (src, dst) in src_chunks.iter().zip(dst_chunks) {
                     dst[..3].copy_from_slice(src);
                     dst[3] = 255;
                 }
@@ -584,7 +750,7 @@ fn ensure_cache_dir(path: &Path) -> std::io::Result<()> {
     let ready_dirs = READY_CACHE_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
     if ready_dirs
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains(path)
     {
         return Ok(());
@@ -593,7 +759,7 @@ fn ensure_cache_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     ready_dirs
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(path.to_owned());
     Ok(())
 }
@@ -653,11 +819,24 @@ fn maintain_disk_cache() -> std::io::Result<()> {
     Ok(())
 }
 
+fn resolve_pending_waiters(url: &str, result: &Result<ImageEntry, String>) {
+    let waiters = PENDING_IMAGE_WAITERS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(url);
+    if let Some(waiters) = waiters {
+        for waiter in waiters {
+            let _ = waiter.send(result.clone());
+        }
+    }
+}
+
 fn notify_ui_refresh(url: String) {
     REFRESH_URLS
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(url);
 
     if REFRESH_PENDING
@@ -699,7 +878,7 @@ fn drain_refresh_urls() -> Vec<String> {
     REFRESH_URLS
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .drain()
         .collect()
 }
@@ -709,7 +888,7 @@ fn finish_ui_refresh() {
     let has_pending_urls = !REFRESH_URLS
         .get_or_init(|| Mutex::new(HashSet::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_empty();
     if has_pending_urls
         && REFRESH_PENDING
@@ -783,6 +962,174 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (2, 1));
         // RGB pixels are preserved and every alpha byte is opaque.
         assert_eq!(decoded.pixels.as_ref(), [255, 0, 0, 255, 0, 128, 255, 255]);
+    }
+
+    // The abandon-guard tests manipulate the global fetch queue's
+    // worker count; serialize them against each other.
+    static FETCH_GUARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn dropped_fetch_worker_fails_url_and_resolves_waiters() {
+        use super::{
+            DownloadState, FETCH_QUEUE, FetchAbandonGuard, PENDING_IMAGE_WAITERS, download_state,
+            fetch_queue,
+        };
+        use std::sync::Mutex as StdMutex;
+        use tokio::sync::oneshot;
+
+        let _lock = FETCH_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let url = "https://example.com/abandoned-worker-drop.jpg";
+        download_state().invalidate(url);
+        let (tx, rx) = oneshot::channel();
+        PENDING_IMAGE_WAITERS
+            .get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(url.to_owned())
+            .or_default()
+            .push(tx);
+
+        let workers_before = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_workers;
+        drop(FetchAbandonGuard {
+            url: url.to_owned(),
+            previous_attempts: 0,
+            settled: false,
+            accounted: None,
+        });
+
+        // The URL must not stay InProgress (which would block every
+        // later request for it), and the waiter must be released.
+        assert!(
+            matches!(
+                download_state().get(url),
+                Some(DownloadState::Failed { .. })
+            ),
+            "dropped worker must mark its URL failed"
+        );
+        let resolved = rx.blocking_recv();
+        assert!(
+            matches!(resolved, Ok(Err(ref error)) if error.contains("worker stopped")),
+            "waiter must receive the abandonment error, got {resolved:?}"
+        );
+        let workers_after = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_workers;
+        assert_eq!(
+            workers_after,
+            workers_before.saturating_sub(1),
+            "dropped worker must free its slot"
+        );
+        let _ = FETCH_QUEUE.get();
+    }
+
+    #[test]
+    fn dropped_unpolled_fetch_worker_fails_queued_url_and_frees_slot() {
+        use super::{
+            DownloadState, FetchJob, FetchWorkerAbandonGuard, PENDING_IMAGE_WAITERS,
+            download_state, fetch_queue,
+        };
+        use std::sync::{Arc, Mutex as StdMutex, atomic::AtomicBool};
+        use tokio::sync::oneshot;
+
+        let _lock = FETCH_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let url = "https://example.com/unpolled-worker-drop.jpg";
+        download_state().invalidate(url);
+        download_state().insert(url.to_owned(), DownloadState::InProgress);
+        let (tx, rx) = oneshot::channel();
+        PENDING_IMAGE_WAITERS
+            .get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(url.to_owned())
+            .or_default()
+            .push(tx);
+
+        let workers_before = {
+            let mut queue = fetch_queue()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.jobs.push_back(FetchJob {
+                url: url.to_owned(),
+                previous_attempts: 0,
+            });
+            queue.active_workers += 1;
+            queue.active_workers
+        };
+
+        // The worker future is dropped before its first poll: the
+        // pre-spawn worker guard fails the queued job and frees
+        // the reserved slot.
+        drop(FetchWorkerAbandonGuard {
+            settled: false,
+            accounted: Arc::new(AtomicBool::new(false)),
+        });
+
+        assert!(
+            matches!(
+                download_state().get(url),
+                Some(DownloadState::Failed { .. })
+            ),
+            "queued URL must not stay InProgress"
+        );
+        let resolved = rx.blocking_recv();
+        assert!(
+            matches!(resolved, Ok(Err(ref error)) if error.contains("worker stopped")),
+            "waiter must receive the abandonment error, got {resolved:?}"
+        );
+        let workers_after = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_workers;
+        assert_eq!(workers_after, workers_before - 1, "slot freed exactly once");
+    }
+
+    #[test]
+    fn dropped_mid_fetch_worker_frees_slot_exactly_once() {
+        use super::{FetchAbandonGuard, FetchWorkerAbandonGuard, fetch_queue};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let _lock = FETCH_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let url = "https://example.com/mid-fetch-drop.jpg";
+        let accounted = Arc::new(AtomicBool::new(false));
+        let workers_before = {
+            let mut queue = fetch_queue()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.active_workers += 1;
+            queue.active_workers
+        };
+
+        // Mid-fetch drop: the per-job guard accounts the slot; the
+        // worker guard dropping afterwards must not free it again.
+        drop(FetchAbandonGuard {
+            url: url.to_owned(),
+            previous_attempts: 0,
+            settled: false,
+            accounted: Some(Arc::clone(&accounted)),
+        });
+        drop(FetchWorkerAbandonGuard {
+            settled: false,
+            accounted,
+        });
+
+        let workers_after = fetch_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_workers;
+        assert_eq!(workers_after, workers_before - 1, "slot freed exactly once");
     }
 
     #[test]

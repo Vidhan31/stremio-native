@@ -10,7 +10,7 @@ use std::{
 use core_env::DesktopEnv;
 use stremio_core::{
     models::{
-        common::Loadable,
+        common::{Loadable, ResourceLoadable},
         meta_details::{MetaDetails, Selected as DetailsSelected},
     },
     runtime::{
@@ -19,7 +19,8 @@ use stremio_core::{
     },
     types::{
         addon::ResourcePath,
-        resource::{MetaItem, Video},
+        library::LibraryItem,
+        resource::{MetaItem, MetaItemPreview, Video},
     },
 };
 
@@ -29,6 +30,60 @@ use crate::{
     navigation::{DetailsPresentation, NavigationController, NavigationIntent},
     ui::{DetailsSyncView, EpisodeItemView, UiEvent, UiHandle},
 };
+
+/// Library state resolved by the meta item's actual (preview) ID, which may
+/// differ from the selected ID. Carries the flags projected into details so
+/// the complete snapshot agrees with the library-flags patch event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryMembership {
+    in_library: bool,
+    watched: bool,
+    notifications_enabled: bool,
+    /// Resume video of the saved record under the resolved preview ID.
+    resume_video_id: Option<String>,
+    resume_progress: f64,
+}
+
+impl LibraryMembership {
+    pub const NOT_IN_LIBRARY: Self = Self {
+        in_library: false,
+        watched: false,
+        notifications_enabled: true,
+        resume_video_id: None,
+        resume_progress: 0.0,
+    };
+
+    #[must_use]
+    pub fn from_resolved_item(item: Option<&LibraryItem>) -> Self {
+        item.map_or(Self::NOT_IN_LIBRARY, |item| Self {
+            in_library: !item.removed,
+            watched: item.watched(),
+            notifications_enabled: !item.state.no_notif,
+            resume_video_id: item.state.video_id.clone(),
+            resume_progress: item.progress(),
+        })
+    }
+
+    pub(crate) const fn is_member(&self) -> bool {
+        self.in_library
+    }
+
+    pub(crate) const fn is_watched(&self) -> bool {
+        self.watched
+    }
+
+    pub(crate) const fn notifications_enabled(&self) -> bool {
+        self.notifications_enabled
+    }
+
+    pub(crate) fn resume_video_id(&self) -> Option<&str> {
+        self.resume_video_id.as_deref()
+    }
+
+    pub(crate) const fn resume_progress(&self) -> f64 {
+        self.resume_progress
+    }
+}
 
 static ACTIVE_SEASON: OnceLock<Mutex<i32>> = OnceLock::new();
 static FILTER_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +95,52 @@ pub fn current_filter_revision() -> u64 {
 
 fn bump_filter_revision() -> u64 {
     FILTER_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Revision of the latest episode-selection stream reload. Episode
+/// clicks dispatch their reload from a spawned task, so two rapid
+/// clicks can run their tasks out of order; only the task still
+/// owning the current revision may dispatch its stream request.
+static EPISODE_REQUEST_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes episode-reload dispatch with revision claims: claiming
+/// a newer revision and dispatching a reload are one shared path,
+/// so an older reload whose task passed its ownership check cannot
+/// dispatch after a newer selection claimed ownership.
+static EPISODE_RELOAD_DISPATCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn episode_reload_dispatch_lock() -> &'static Mutex<()> {
+    EPISODE_RELOAD_DISPATCH_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn next_episode_request_revision() -> u64 {
+    let _guard = episode_reload_dispatch_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    EPISODE_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn episode_request_revision_is_current(revision: u64) -> bool {
+    EPISODE_REQUEST_REVISION.load(Ordering::Acquire) == revision
+}
+
+/// Dispatches an episode stream reload only if `revision` still
+/// owns episode selection at dispatch time, checked under the same
+/// lock that claims new revisions.
+fn dispatch_episode_reload(
+    rt: &Arc<Runtime<DesktopEnv, AppModel>>,
+    video_id: String,
+    meta_path: ResourcePath,
+    revision: u64,
+) -> bool {
+    let _guard = episode_reload_dispatch_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !episode_request_revision_is_current(revision) {
+        return false;
+    }
+    reload_stream_for_video_with_path(rt, video_id, meta_path);
+    true
 }
 static ACTIVE_EPISODE_IDX: OnceLock<Mutex<usize>> = OnceLock::new();
 static EPISODE_SEARCH_QUERY: OnceLock<Mutex<String>> = OnceLock::new();
@@ -61,18 +162,89 @@ fn get_search_query() -> &'static Mutex<String> {
     EPISODE_SEARCH_QUERY.get_or_init(|| Mutex::new(String::new()))
 }
 
-fn selected_details_are_ready(model: &AppModel, id: &str) -> bool {
+pub(crate) fn find_ready_meta_item<'a>(
+    meta_items: &'a [ResourceLoadable<MetaItem>],
+    selected_id: &str,
+) -> Option<&'a MetaItem> {
+    find_ready_meta_item_for_selected(meta_items, selected_id).or_else(|| {
+        meta_items
+            .iter()
+            .find_map(|resource| match &resource.content {
+                Some(Loadable::Ready(item)) => Some(item),
+                _ => None,
+            })
+    })
+}
+
+/// Resolves the ready meta item for `selected_id` without an any-item
+/// fallback: an exact preview-ID match wins across all resources, then
+/// a request-path-ID match. Library membership and the library toggle
+/// share this resolution so the rendered button state and the item the
+/// toggle adds/removes always agree, and an unrelated ready item (e.g.
+/// the previously displayed title) can never determine either.
+pub(crate) fn find_ready_meta_item_for_selected<'a>(
+    meta_items: &'a [ResourceLoadable<MetaItem>],
+    selected_id: &str,
+) -> Option<&'a MetaItem> {
+    meta_items
+        .iter()
+        .find_map(|resource| match &resource.content {
+            Some(Loadable::Ready(item)) if item.preview.id == selected_id => Some(item),
+            _ => None,
+        })
+        .or_else(|| {
+            meta_items
+                .iter()
+                .find_map(|resource| match &resource.content {
+                    Some(Loadable::Ready(item)) if resource.request.path.id == selected_id => {
+                        Some(item)
+                    }
+                    _ => None,
+                })
+        })
+}
+
+pub(crate) fn resolved_library_item_id(
+    meta_items: &[ResourceLoadable<MetaItem>],
+    selected_id: &str,
+) -> String {
+    find_ready_meta_item_for_selected(meta_items, selected_id)
+        .map_or_else(|| selected_id.to_owned(), |item| item.preview.id.clone())
+}
+
+/// Resolves library membership from the meta item's actual ID, matching
+/// `meta_details.library_item`'s source item when the IDs are the same.
+pub(crate) fn resolved_library_membership(
+    model: &AppModel,
+    selected_id: &str,
+) -> LibraryMembership {
+    let library_id = resolved_library_item_id(&model.meta_details.meta_items, selected_id);
+    LibraryMembership::from_resolved_item(model.ctx.library.items.get(&library_id))
+}
+
+/// Watched state of the saved record under the resolved preview ID, matching
+/// the UI projection; `false` when there is no selection or no saved record.
+pub(crate) fn resolved_is_watched(model: &AppModel) -> bool {
+    let Some(selected) = model.meta_details.selected.as_ref() else {
+        return false;
+    };
+    let library_id =
+        resolved_library_item_id(&model.meta_details.meta_items, &selected.meta_path.id);
+    model
+        .ctx
+        .library
+        .items
+        .get(&library_id)
+        .is_some_and(LibraryItem::watched)
+}
+
+pub(crate) fn selected_details_are_ready(model: &AppModel, id: &str) -> bool {
     model
         .meta_details
         .selected
         .as_ref()
         .is_some_and(|selected| selected.meta_path.id == id)
-        && model.meta_details.meta_items.iter().any(|resource| {
-            matches!(
-                &resource.content,
-                Some(Loadable::Ready(item)) if item.preview.id == id
-            )
-        })
+        && find_ready_meta_item(&model.meta_details.meta_items, id).is_some()
 }
 
 /// Controller for details-page mutations and metadata projection.
@@ -82,6 +254,8 @@ pub struct DetailsController {
     navigation: NavigationController,
     ui: UiHandle,
 }
+
+impl_opaque_debug!(DetailsController);
 
 impl DetailsController {
     /// Creates a details controller bound to the core runtime, navigation, and UI sink.
@@ -123,31 +297,30 @@ impl DetailsController {
             let Some(selected) = &model.meta_details.selected else {
                 return;
             };
-            let id = selected.meta_path.id.clone();
+            let selected_id = selected.meta_path.id.clone();
+            // Strict resolution (exact preview ID, then request-path ID):
+            // an unrelated ready item must not be the one toggled.
             let meta_preview =
-                model
-                    .meta_details
-                    .meta_items
-                    .iter()
-                    .find_map(|resource| match &resource.content {
-                        Some(Loadable::Ready(meta_item)) if meta_item.preview.id == id => {
-                            Some(meta_item.preview.clone())
-                        }
-                        _ => None,
-                    });
+                find_ready_meta_item_for_selected(&model.meta_details.meta_items, &selected_id)
+                    .map(|meta_item| meta_item.preview.clone());
+            // Use the resolved preview identity for both the membership check and the
+            // action so a request whose selected id differs from its preview id stays consistent.
+            let library_id = meta_preview
+                .as_ref()
+                .map_or_else(|| selected_id.clone(), |preview| preview.id.clone());
 
             let is_in_library = model
                 .ctx
                 .library
                 .items
-                .get(&id)
+                .get(&library_id)
                 .is_some_and(|item| !item.removed);
             drop(model);
 
             if is_in_library {
                 rt.dispatch(RuntimeAction {
                     field: None,
-                    action: Action::Ctx(ActionCtx::RemoveFromLibrary(id)),
+                    action: Action::Ctx(ActionCtx::RemoveFromLibrary(library_id)),
                 });
             } else if let Some(preview) = meta_preview {
                 rt.dispatch(RuntimeAction {
@@ -160,21 +333,97 @@ impl DetailsController {
 
     /// Toggles the watched flag for the active title.
     pub fn toggle_watched(&self) {
-        let is_watched = self
-            .runtime
-            .model()
-            .ok()
-            .and_then(|model| model.meta_details.library_item.clone())
-            .is_some_and(|item| item.watched());
-        self.runtime.dispatch(RuntimeAction {
-            field: None,
-            action: Action::MetaDetails(ActionMetaDetails::MarkAsWatched(!is_watched)),
+        // Read the same saved record the UI projection uses: the one stored
+        // under the resolved preview ID, which may differ from the selected
+        // ID (`meta_details.library_item` is derived from the selected ID).
+        // Titles without a saved record stay unwatched, as before.
+        let resolution = self.runtime.model().ok().and_then(|model| {
+            let selected = model.meta_details.selected.as_ref()?;
+            let library_id =
+                resolved_library_item_id(&model.meta_details.meta_items, &selected.meta_path.id);
+            let saved = model.ctx.library.items.get(&library_id).cloned();
+            let ids_differ = library_id != selected.meta_path.id;
+            let is_watched = resolved_is_watched(&model);
+            Some((library_id, saved, ids_differ, is_watched))
         });
+        let Some((library_id, saved, ids_differ, is_watched)) = resolution else {
+            return;
+        };
+        if ids_differ && saved.is_some() {
+            // Seed the mutation from the saved record under the resolved
+            // ID: dispatching `MarkAsWatched` would instead merge core's
+            // default temporary `meta_details.library_item` (derived from
+            // the selected ID) over it and lose the saved state.
+            self.runtime.dispatch(RuntimeAction {
+                field: None,
+                action: Action::Ctx(ActionCtx::LibraryItemMarkAsWatched {
+                    id: library_id,
+                    is_watched: !is_watched,
+                }),
+            });
+        } else {
+            self.runtime.dispatch(RuntimeAction {
+                field: None,
+                action: Action::MetaDetails(ActionMetaDetails::MarkAsWatched(!is_watched)),
+            });
+        }
+    }
+
+    /// Opens a metadata link (genre, cast, director) via deep-link routing.
+    pub fn open_link(&self, category: &str, name: &str) {
+        let categories: &[&str] = match category.to_ascii_lowercase().as_str() {
+            "genre" | "genres" => &["genre", "genres"],
+            "cast" | "actor" | "actors" => &["actor", "actors", "cast"],
+            "director" | "directors" => &["director", "directors"],
+            _ => &[category],
+        };
+        let link_url = self.runtime.model().ok().and_then(|model| {
+            let selected = model.meta_details.selected.as_ref()?;
+            let meta_item =
+                find_ready_meta_item(&model.meta_details.meta_items, &selected.meta_path.id)?;
+            meta_item
+                .preview
+                .links
+                .iter()
+                .find(|link| {
+                    category_matches(&link.category, categories)
+                        && link.name.eq_ignore_ascii_case(name)
+                })
+                .map(|link| link.url.clone())
+        });
+        let Some(url) = link_url else {
+            return;
+        };
+        if url.scheme() == "stremio" {
+            let ui_state = crate::ui_state::AppUiState::default();
+            crate::deep_link::handle_command(
+                crate::single_instance::AppCommand::Open(url.to_string()),
+                &self.ui,
+                &self.runtime,
+                &self.navigation,
+                &ui_state,
+            );
+        }
     }
 
     /// Updates new-episode notification preferences for the active library item.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "enabled is the direct value of the notification preference checkbox"
+    )]
     pub fn notifications_changed(&self, enabled: bool) {
         let item_id = self.runtime.model().ok().and_then(|model| {
+            // Use the saved record under the resolved preview ID whenever
+            // it differs from the selected ID, matching the projection;
+            // fall back to `meta_details.library_item` otherwise.
+            let selected = model.meta_details.selected.as_ref()?;
+            let library_id =
+                resolved_library_item_id(&model.meta_details.meta_items, &selected.meta_path.id);
+            if library_id != selected.meta_path.id
+                && model.ctx.library.items.contains_key(&library_id)
+            {
+                return Some(library_id);
+            }
             model
                 .meta_details
                 .library_item
@@ -210,16 +459,8 @@ impl DetailsController {
                 .selected
                 .as_ref()
                 .map(|selected| selected.meta_path.id.as_str())?;
-            model
-                .meta_details
-                .meta_items
-                .iter()
-                .find_map(|resource| match &resource.content {
-                    Some(Loadable::Ready(meta)) if meta.preview.id == selected_id => {
-                        Some(ordered_series_seasons(meta))
-                    }
-                    _ => None,
-                })
+            let meta = find_ready_meta_item(&model.meta_details.meta_items, selected_id)?;
+            Some(ordered_series_seasons(meta))
         });
         let Some(seasons) = seasons else {
             return;
@@ -234,17 +475,53 @@ impl DetailsController {
         }
     }
 
-    /// Selects an episode index and reloads streams for `video_id`.
-    pub fn episode_changed(&self, episode_idx: i32, video_id: String) {
-        if let Ok(idx) = usize::try_from(episode_idx) {
-            *get_active_episode_idx()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = idx;
-            bump_filter_revision();
-        }
+    /// Selects an episode by ID and reloads its streams.
+    pub fn episode_changed(&self, video_id: String) {
+        let active_season = *get_active_season()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Reject an episode ID that does not belong to the currently
+        // selected title: reloading would combine whatever title is
+        // selected by then with this foreign video ID.
+        let Some((episode_idx, selected_id, meta_path)) =
+            self.runtime.model().ok().and_then(|model| {
+                let selected = model.meta_details.selected.as_ref()?;
+                let selected_id = selected.meta_path.id.clone();
+                let meta_path = selected.meta_path.clone();
+                let meta_item = find_ready_meta_item(&model.meta_details.meta_items, &selected_id)?;
+                let videos = series_videos(meta_item, active_season);
+                episode_index_by_id(videos.iter().map(|video| video.id.as_str()), &video_id)
+                    .map(|idx| (idx, selected_id, meta_path))
+            })
+        else {
+            return;
+        };
+        *get_active_episode_idx()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = episode_idx;
+        bump_filter_revision();
+        // Claim the episode-request revision for this click: a queued
+        // reload task from an earlier click must not dispatch after
+        // this one, even if it happens to run last.
+        let revision = next_episode_request_revision();
         let rt = Arc::clone(&self.runtime);
         tokio::spawn(async move {
-            reload_stream_for_video(&rt, video_id);
+            // The title must still be the one the episode was picked
+            // from, and no newer episode click may have superseded
+            // this reload; a navigation or newer click meanwhile
+            // retargets the load.
+            let still_selected = rt.model().is_ok_and(|model| {
+                model
+                    .meta_details
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.meta_path.id == selected_id)
+            });
+            if still_selected {
+                // Ownership is rechecked at dispatch under the
+                // reload-dispatch lock, not just here.
+                dispatch_episode_reload(&rt, video_id, meta_path, revision);
+            }
         });
     }
 
@@ -253,38 +530,46 @@ impl DetailsController {
         if episode < 1 || season < 0 {
             return;
         }
-        let video_id =
-            self.runtime.model().ok().and_then(|model| {
-                let selected = model.meta_details.selected.as_ref()?;
-                let ready_meta = model.meta_details.meta_items.iter().find_map(|resource| {
-                    match &resource.content {
-                        Some(Loadable::Ready(meta)) if meta.preview.id == selected.meta_path.id => {
-                            Some(meta)
-                        }
-                        _ => None,
-                    }
-                });
-                ready_meta
-                    .and_then(|meta| {
-                        meta.videos.iter().find_map(|video| {
-                            video.series_info.as_ref().and_then(|info| {
-                                (info.season as i32 == season && info.episode as i32 == episode)
-                                    .then(|| video.id.clone())
-                            })
+        // Supersede any queued episode-click reload so it cannot
+        // dispatch its (older) episode after this manual selection.
+        let revision = next_episode_request_revision();
+        let resolution = self.runtime.model().ok().and_then(|model| {
+            let selected = model.meta_details.selected.as_ref()?;
+            let meta_path = selected.meta_path.clone();
+            // Resolve with the same strict order as the library
+            // actions: the requested metadata may carry an opaque
+            // episode ID under a preview ID that differs from the
+            // selected ID, and only the synthesized fallback may
+            // use the selected ID as a prefix.
+            let ready_meta = find_ready_meta_item_for_selected(
+                &model.meta_details.meta_items,
+                &selected.meta_path.id,
+            );
+            let video_id = ready_meta
+                .and_then(|meta| {
+                    meta.videos.iter().find_map(|video| {
+                        video.series_info.as_ref().and_then(|info| {
+                            (i32::try_from(info.season).ok() == Some(season)
+                                && i32::try_from(info.episode).ok() == Some(episode))
+                            .then(|| video.id.clone())
                         })
                     })
-                    .or_else(|| Some(format!("{}:{season}:{episode}", selected.meta_path.id)))
-            });
-        if let Some(video_id) = video_id {
-            reload_stream_for_video(&self.runtime, video_id);
+                })
+                .unwrap_or_else(|| format!("{}:{season}:{episode}", selected.meta_path.id));
+            Some((video_id, meta_path))
+        });
+        if let Some((video_id, meta_path)) = resolution {
+            dispatch_episode_reload(&self.runtime, video_id, meta_path, revision);
         }
     }
 
     /// Updates the episode filter query and reprojects the filtered episode list.
     pub fn episode_search_changed(&self, query: &str) {
-        *get_search_query()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = query.to_owned();
+        query.clone_into(
+            &mut *get_search_query()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         bump_filter_revision();
         self.sync_from_runtime();
     }
@@ -329,49 +614,114 @@ impl DetailsController {
 
     /// Toggles watched state for every episode in `season`.
     pub fn toggle_season_watched(&self, season: i32) {
+        // Saved-record facts needed to repair the mutation below when the
+        // resolved preview ID differs from the selected ID.
+        struct SeasonToggleRepair {
+            library_id: String,
+            preview: MetaItemPreview,
+            was_member: bool,
+            no_notif: bool,
+        }
+        struct SeasonToggle {
+            all_watched: bool,
+            repair: Option<SeasonToggleRepair>,
+        }
+
         let rt = Arc::clone(&self.runtime);
         tokio::spawn(async move {
             let Ok(model) = rt.model() else {
                 return;
             };
-            let all_watched = model.meta_details.selected.as_ref().and_then(|selected| {
-                let meta =
-                    model.meta_details.meta_items.iter().find_map(|resource| {
-                        match &resource.content {
-                            Some(Loadable::Ready(item))
-                                if item.preview.id == selected.meta_path.id =>
-                            {
-                                Some(item)
-                            }
-                            _ => None,
-                        }
-                    })?;
+            let toggle = model.meta_details.selected.as_ref().and_then(|selected| {
+                let meta = find_ready_meta_item_for_selected(
+                    &model.meta_details.meta_items,
+                    &selected.meta_path.id,
+                )?;
                 let is_target_season = |video: &&Video| {
                     video
                         .series_info
                         .as_ref()
-                        .is_some_and(|info| info.season as i32 == season)
+                        .is_some_and(|info| i32::try_from(info.season).ok() == Some(season))
                 };
-                let has_videos = meta.videos.iter().any(|video| is_target_season(&video));
+                let season_videos: Vec<&Video> =
+                    meta.videos.iter().filter(is_target_season).collect();
+                let has_videos = !season_videos.is_empty();
                 has_videos.then(|| {
-                    model.meta_details.watched.as_ref().is_some_and(|watched| {
-                        meta.videos
-                            .iter()
-                            .filter(is_target_season)
-                            .all(|video| watched.get_video(&video.id))
-                    })
+                    // Seed the toggle direction from the saved record
+                    // under the resolved preview ID when it differs
+                    // from the selected ID: `meta_details.watched`
+                    // derives from core's temporary item for the
+                    // selected ID and would misreport this season.
+                    let library_id = resolved_library_item_id(
+                        &model.meta_details.meta_items,
+                        &selected.meta_path.id,
+                    );
+                    if library_id != selected.meta_path.id
+                        && let Some(saved) = model.ctx.library.items.get(&library_id)
+                    {
+                        let owned_videos: Vec<Video> =
+                            season_videos.iter().map(|video| (*video).clone()).collect();
+                        let bitfield = saved.state.watched_bitfield(&owned_videos);
+                        return SeasonToggle {
+                            all_watched: season_videos
+                                .iter()
+                                .all(|video| bitfield.get_video(&video.id)),
+                            repair: Some(SeasonToggleRepair {
+                                library_id,
+                                preview: meta.preview.clone(),
+                                was_member: !saved.removed,
+                                no_notif: saved.state.no_notif,
+                            }),
+                        };
+                    }
+                    SeasonToggle {
+                        all_watched: model.meta_details.watched.as_ref().is_some_and(|watched| {
+                            season_videos
+                                .iter()
+                                .all(|video| watched.get_video(&video.id))
+                        }),
+                        repair: None,
+                    }
                 })
             });
             drop(model);
 
-            if let Some(all_watched) = all_watched {
+            if let (Some(toggle), Ok(season)) = (toggle, u32::try_from(season)) {
                 rt.dispatch(RuntimeAction {
                     field: None,
                     action: Action::MetaDetails(ActionMetaDetails::MarkSeasonAsWatched(
-                        season as u32,
-                        !all_watched,
+                        season,
+                        !toggle.all_watched,
                     )),
                 });
+                // When the preview ID differed from the selected ID, the
+                // season mark above was applied to core's temporary item
+                // for the selected ID and saved under the preview ID,
+                // losing the saved record's membership and notification
+                // preference. Restore both on the saved record: adding
+                // it back builds from the just-marked item (preserving
+                // the watched state) with membership restored, and the
+                // notification toggle re-applies the saved preference
+                // (the temporary item defaults to notifications on).
+                // A saved record that was not a member stays removed:
+                // the temporary item already carries `removed: true`.
+                if let Some(repair) = toggle.repair {
+                    if repair.was_member {
+                        rt.dispatch(RuntimeAction {
+                            field: None,
+                            action: Action::Ctx(ActionCtx::AddToLibrary(repair.preview)),
+                        });
+                    }
+                    if repair.no_notif {
+                        rt.dispatch(RuntimeAction {
+                            field: None,
+                            action: Action::Ctx(ActionCtx::ToggleLibraryItemNotifications(
+                                repair.library_id,
+                                true,
+                            )),
+                        });
+                    }
+                }
             }
         });
     }
@@ -403,12 +753,12 @@ impl DetailsController {
     }
 
     /// Reprojects the active `MetaDetails` slice into a [`DetailsSyncView`].
-    pub fn sync(&self, meta_details: &MetaDetails, is_in_library: bool) {
+    pub fn sync(&self, meta_details: &MetaDetails, membership: &LibraryMembership) {
         let filter_revision = current_filter_revision();
         let route_revision = self.navigation.snapshot().revision;
         sync(
             meta_details,
-            is_in_library,
+            membership,
             &self.navigation,
             &self.ui,
             filter_revision,
@@ -420,19 +770,14 @@ impl DetailsController {
         let Ok(model) = self.runtime.model() else {
             return;
         };
-        let is_in_library = model
+        let membership = model
             .meta_details
             .selected
             .as_ref()
-            .is_some_and(|selected| {
-                model
-                    .ctx
-                    .library
-                    .items
-                    .get(&selected.meta_path.id)
-                    .is_some_and(|item| !item.removed)
+            .map_or(LibraryMembership::NOT_IN_LIBRARY, |selected| {
+                resolved_library_membership(&model, &selected.meta_path.id)
             });
-        self.sync(&model.meta_details, is_in_library);
+        self.sync(&model.meta_details, &membership);
     }
 }
 
@@ -459,19 +804,14 @@ pub fn open_details_route(
     }
 
     let filter_revision = current_filter_revision();
-    let ready = rt.model().ok().is_some_and(|model| {
+    let ready = rt.model().is_ok_and(|model| {
         if !selected_details_are_ready(&model, id) {
             return false;
         }
-        let is_in_library = model
-            .ctx
-            .library
-            .items
-            .get(id)
-            .is_some_and(|item| !item.removed);
+        let membership = resolved_library_membership(&model, id);
         sync(
             &model.meta_details,
-            is_in_library,
+            &membership,
             navigation,
             ui,
             filter_revision,
@@ -480,6 +820,7 @@ pub fn open_details_route(
         true
     });
     ui.emit(UiEvent::DetailsLoading(!ready));
+    tracing::info!(media_id = id, ready, route_revision, "open_details_route");
 }
 
 pub fn load_meta_details_for_video(
@@ -538,40 +879,23 @@ fn details_selection(meta_path: ResourcePath, video_id: Option<String>) -> Detai
     }
 }
 
-fn reload_stream_for_video(rt: &Arc<Runtime<DesktopEnv, AppModel>>, video_id: String) {
-    let Ok(model) = rt.model() else {
-        return;
-    };
-    let meta_path = model
-        .meta_details
-        .selected
-        .as_ref()
-        .map(|selected| selected.meta_path.clone())
-        .or_else(|| {
-            let selected = model.player.selected.as_ref()?;
-            let meta_request = selected.meta_request.as_ref()?;
-            Some(meta_request.path.clone())
-        })
-        .or_else(|| {
-            let meta_item = model.player.meta_item.as_ref()?.content.as_ref()?.ready()?;
-            Some(ResourcePath {
-                resource: "meta".to_owned(),
-                r#type: meta_item.preview.r#type.clone(),
-                id: meta_item.preview.id.clone(),
-                extra: Vec::new(),
-            })
-        });
-    drop(model);
-
-    if let Some(meta_path) = meta_path {
-        rt.dispatch(RuntimeAction {
-            field: None,
-            action: Action::Load(ActionLoad::MetaDetails(details_selection(
-                meta_path,
-                Some(video_id),
-            ))),
-        });
-    }
+/// Reloads streams for `video_id` under the meta path captured when
+/// the episode was picked. Callers that dispatch from a spawned task
+/// must pass the captured path, never reread the selection at
+/// dispatch time: the title may have changed meanwhile, and pairing
+/// the old video with a new title would load the wrong streams.
+fn reload_stream_for_video_with_path(
+    rt: &Arc<Runtime<DesktopEnv, AppModel>>,
+    video_id: String,
+    meta_path: ResourcePath,
+) {
+    rt.dispatch(RuntimeAction {
+        field: None,
+        action: Action::Load(ActionLoad::MetaDetails(details_selection(
+            meta_path,
+            Some(video_id),
+        ))),
+    });
 }
 
 #[must_use]
@@ -579,7 +903,12 @@ pub(crate) fn ordered_series_seasons(meta: &MetaItem) -> Vec<i32> {
     let mut seasons = meta
         .videos
         .iter()
-        .filter_map(|video| video.series_info.as_ref().map(|info| info.season as i32))
+        .filter_map(|video| {
+            video
+                .series_info
+                .as_ref()
+                .and_then(|info| i32::try_from(info.season).ok())
+        })
         .collect::<Vec<_>>();
     seasons.sort_unstable_by_key(|season| if *season == 0 { i32::MAX } else { *season });
     seasons.dedup();
@@ -617,7 +946,7 @@ pub(crate) fn series_videos(meta: &MetaItem, season: i32) -> Vec<&Video> {
             video
                 .series_info
                 .as_ref()
-                .is_some_and(|info| info.season as i32 == season)
+                .is_some_and(|info| i32::try_from(info.season).ok() == Some(season))
         })
         .collect::<Vec<_>>();
     videos.sort_unstable_by(|left, right| {
@@ -635,6 +964,15 @@ pub(crate) fn series_videos(meta: &MetaItem, season: i32) -> Vec<&Video> {
             .then_with(|| left.id.cmp(&right.id))
     });
     videos
+}
+
+fn episode_index_by_id<'a>(
+    episode_ids: impl IntoIterator<Item = &'a str>,
+    selected_id: &str,
+) -> Option<usize> {
+    episode_ids
+        .into_iter()
+        .position(|episode_id| episode_id == selected_id)
 }
 
 fn category_matches(category: &str, candidates: &[&str]) -> bool {
@@ -658,11 +996,11 @@ fn projected_links(meta: &MetaItem, categories: &[&str]) -> Vec<String> {
 /// episodes for every individual addon response.
 pub(crate) fn projection_fingerprint(
     meta_details: &MetaDetails,
-    is_in_library: bool,
+    membership: &LibraryMembership,
     presentation: DetailsPresentation,
 ) -> SyncFingerprint {
     let mut fingerprint = Fingerprint::new();
-    fingerprint.bool(is_in_library);
+    fingerprint.bool(membership.is_member());
     fingerprint.u64(match presentation {
         DetailsPresentation::Preview => 0,
         DetailsPresentation::Full => 1,
@@ -677,31 +1015,12 @@ pub(crate) fn projection_fingerprint(
         fingerprint.bool(false);
     }
 
-    fingerprint.bool(
-        meta_details
-            .library_item
-            .as_ref()
-            .is_some_and(|item| item.watched()),
-    );
-    fingerprint.bool(
-        meta_details
-            .library_item
-            .as_ref()
-            .is_none_or(|item| !item.state.no_notif),
-    );
-    fingerprint.optional_str(
-        meta_details
-            .library_item
-            .as_ref()
-            .and_then(|item| item.state.video_id.as_deref()),
-    );
-    fingerprint.u64(
-        meta_details
-            .library_item
-            .as_ref()
-            .map(|item| item.progress().to_bits())
-            .unwrap_or_default(),
-    );
+    fingerprint.bool(membership.is_watched());
+    fingerprint.bool(membership.notifications_enabled());
+    // Resume state comes from the saved record under the resolved preview
+    // ID (`membership`), not `meta_details.library_item` (selected ID).
+    fingerprint.optional_str(membership.resume_video_id());
+    fingerprint.u64(membership.resume_progress().to_bits());
     fingerprint.usize(meta_details.meta_items.len());
     for resource in &meta_details.meta_items {
         fingerprint.str(resource.request.base.as_str());
@@ -724,7 +1043,7 @@ pub(crate) fn projection_fingerprint(
                 fingerprint.bool(!meta.preview.trailer_streams.is_empty());
                 if let Some(released) = meta.preview.released {
                     fingerprint.bool(true);
-                    fingerprint.u64(released.timestamp_millis() as u64);
+                    fingerprint.i64(released.timestamp_millis());
                 } else {
                     fingerprint.bool(false);
                 }
@@ -739,7 +1058,7 @@ pub(crate) fn projection_fingerprint(
                     fingerprint.optional_str(video.thumbnail.as_deref());
                     if let Some(released) = video.released {
                         fingerprint.bool(true);
-                        fingerprint.u64(released.timestamp_millis() as u64);
+                        fingerprint.i64(released.timestamp_millis());
                     } else {
                         fingerprint.bool(false);
                     }
@@ -761,11 +1080,11 @@ pub(crate) fn projection_fingerprint(
         }
     }
 
-    fingerprint.u64(
+    fingerprint.i64(i64::from(
         *get_active_season()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) as u64,
-    );
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    ));
     fingerprint.usize(
         *get_active_episode_idx()
             .lock()
@@ -782,7 +1101,7 @@ pub(crate) fn projection_fingerprint(
 #[tracing::instrument(skip_all)]
 pub fn sync(
     meta_details: &MetaDetails,
-    is_in_library: bool,
+    membership: &LibraryMembership,
     navigation: &NavigationController,
     ui: &UiHandle,
     filter_revision: u64,
@@ -790,7 +1109,7 @@ pub fn sync(
 ) {
     if let Some(view) = build_sync(
         meta_details,
-        is_in_library,
+        membership,
         navigation,
         ui,
         filter_revision,
@@ -808,14 +1127,36 @@ pub fn sync(
         }
         ui.emit(UiEvent::DetailsLoading(false));
         ui.emit(UiEvent::DetailsSynced(view));
+    } else if let Some(selected) = meta_details.selected.as_ref() {
+        let in_route = navigation
+            .details_presentation(&selected.meta_path.id)
+            .is_some();
+        let still_loading = meta_details
+            .meta_items
+            .iter()
+            .any(|resource| matches!(resource.content, None | Some(Loadable::Loading)));
+        tracing::info!(
+            selected_id = %selected.meta_path.id,
+            in_route,
+            still_loading,
+            meta_items_len = meta_details.meta_items.len(),
+            "details::sync had no ready meta item"
+        );
+        if in_route && !still_loading {
+            ui.emit(UiEvent::DetailsLoading(false));
+        }
     }
 }
 
 /// Builds a [`DetailsSyncView`] snapshot and triggers enrichment/rating side
 /// effects when navigating into a new full details item.
+#[expect(
+    clippy::too_many_lines,
+    reason = "this builds one complete details snapshot and coordinates its route-scoped enrichment side effects"
+)]
 pub fn build_sync(
     meta_details: &MetaDetails,
-    is_in_library: bool,
+    membership: &LibraryMembership,
     navigation: &NavigationController,
     ui: &UiHandle,
     filter_revision: u64,
@@ -834,15 +1175,8 @@ pub fn build_sync(
         return None;
     };
 
-    let _span = tracing::info_span!("extract_meta_resource").entered();
-    let meta_item =
-        meta_details
-            .meta_items
-            .iter()
-            .find_map(|resource| match &resource.content {
-                Some(Loadable::Ready(item)) if item.preview.id == selected_id => Some(item),
-                _ => None,
-            })?;
+    let span = tracing::info_span!("extract_meta_resource").entered();
+    let meta_item = find_ready_meta_item(&meta_details.meta_items, selected_id)?;
     let title = meta_item.preview.name.clone();
     let description = meta_item.preview.description.clone().unwrap_or_default();
     let year = meta_item
@@ -866,7 +1200,7 @@ pub fn build_sync(
         .find(|link| category_matches(&link.category, &["imdb"]))
         .map(|link| link.name.clone())
         .unwrap_or_default();
-    drop(_span);
+    drop(span);
 
     let poster_url = meta_item
         .preview
@@ -898,14 +1232,10 @@ pub fn build_sync(
     let genres = projected_links(meta_item, &["genre", "genres"]);
     let cast = projected_links(meta_item, &["actor", "actors", "cast"]);
     let directors = projected_links(meta_item, &["director", "directors"]);
-    let is_watched = meta_details
-        .library_item
-        .as_ref()
-        .is_some_and(|item| item.watched());
-    let notifications_enabled = meta_details
-        .library_item
-        .as_ref()
-        .is_none_or(|item| !item.state.no_notif);
+    // Use the resolved item's flags (the same source as `membership.is_member()`),
+    // not `meta_details.library_item`, which is derived from the selected ID.
+    let is_watched = membership.is_watched();
+    let notifications_enabled = membership.notifications_enabled();
 
     if presentation == DetailsPresentation::Preview {
         let _span = tracing::info_span!("sync_preview_panel").entered();
@@ -928,7 +1258,7 @@ pub fn build_sync(
             genres,
             cast,
             directors,
-            is_in_library,
+            is_in_library: membership.is_member(),
             is_watched,
             notifications_enabled,
             is_series: false,
@@ -937,6 +1267,7 @@ pub fn build_sync(
             active_season: 1,
             episode_names: Vec::new(),
             active_episode_idx: 0,
+            active_episode_id: String::new(),
             episodes: None,
             filter_revision,
             route_revision,
@@ -951,11 +1282,11 @@ pub fn build_sync(
             .get_or_init(|| Mutex::new(None))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last_id_guard.as_deref() != Some(selected_id) {
+        if last_id_guard.as_deref() == Some(selected_id) {
+            false
+        } else {
             *last_id_guard = Some(selected_id.to_owned());
             true
-        } else {
-            false
         }
     };
     let route_opened = {
@@ -986,35 +1317,64 @@ pub fn build_sync(
                 .released
                 .map(|date| date.format("%Y").to_string())
         });
+        let rated_media_kind = match (is_series, is_anime) {
+            (false, false) => crate::ratings::RatedMediaKind::Movie,
+            (true, false) => crate::ratings::RatedMediaKind::Series,
+            (false, true) => crate::ratings::RatedMediaKind::AnimeMovie,
+            (true, true) => crate::ratings::RatedMediaKind::AnimeSeries,
+        };
         crate::ratings::fetch_and_project(
             ui.clone(),
             selected_id.to_owned(),
             meta_item.preview.name.clone(),
             release_year,
-            is_series,
-            is_anime,
+            rated_media_kind,
         );
     }
 
     let route_reset = id_changed || route_opened;
     if route_reset {
-        let resumed_season = meta_details
-            .library_item
-            .as_ref()
-            .and_then(|item| item.state.video_id.as_deref())
+        // The explicitly selected stream episode (e.g. a Continue
+        // Watching deep link) owns both the season and the projected
+        // active episode; the saved resume position is only the
+        // fallback when no stream episode was explicitly selected.
+        let stream_video_id = selected.stream_path.as_ref().map(|path| path.id.as_str());
+        let explicit_season = stream_video_id
             .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
             .and_then(|video| video.series_info.as_ref())
-            .map(|info| info.season as i32);
+            .and_then(|info| i32::try_from(info.season).ok());
+        let resumed_season = explicit_season.or_else(|| {
+            membership
+                .resume_video_id()
+                .and_then(|video_id| meta_item.videos.iter().find(|video| video.id == video_id))
+                .and_then(|video| video.series_info.as_ref())
+                .and_then(|info| i32::try_from(info.season).ok())
+        });
+        let ordered_seasons = ordered_series_seasons(meta_item);
+        // An explicitly selected episode's season is honored even
+        // when it is season 0 (specials); the default-season policy
+        // (first non-zero season) applies only when no explicit
+        // episode resolves.
         let preferred_season = is_series
-            .then(|| preferred_series_season(&ordered_series_seasons(meta_item), resumed_season))
+            .then(|| {
+                explicit_season
+                    .filter(|season| ordered_seasons.contains(season))
+                    .or_else(|| preferred_series_season(&ordered_seasons, resumed_season))
+            })
             .flatten()
             .unwrap_or(1);
         *get_active_season()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = preferred_season;
+        let resumed_episode_idx = stream_video_id
+            .and_then(|video_id| {
+                let videos = series_videos(meta_item, preferred_season);
+                episode_index_by_id(videos.iter().map(|video| video.id.as_str()), video_id)
+            })
+            .unwrap_or(0);
         *get_active_episode_idx()
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resumed_episode_idx;
         if let Ok(mut query) = get_search_query().lock() {
             query.clear();
         }
@@ -1033,6 +1393,7 @@ pub fn build_sync(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut episode_names = Vec::new();
     let mut active_episode_idx = 0_i32;
+    let mut active_episode_id = String::new();
 
     if is_series {
         seasons = ordered_series_seasons(meta_item);
@@ -1050,11 +1411,7 @@ pub fn build_sync(
         episode_names = videos_for_active_season
             .iter()
             .map(|video| {
-                let ep_num = video
-                    .series_info
-                    .as_ref()
-                    .map(|info| info.episode)
-                    .unwrap_or(0);
+                let ep_num = video.series_info.as_ref().map_or(0, |info| info.episode);
                 format!("Episode {ep_num}: {}", video.title)
             })
             .collect();
@@ -1066,8 +1423,12 @@ pub fn build_sync(
             if *ep >= videos_for_active_season.len() {
                 *ep = 0;
             }
-            *ep as i32
+            i32::try_from(*ep).unwrap_or(i32::MAX)
         };
+        active_episode_id = usize::try_from(active_episode_idx)
+            .ok()
+            .and_then(|index| videos_for_active_season.get(index))
+            .map_or_else(String::new, |video| video.id.clone());
 
         let search_query = get_search_query()
             .lock()
@@ -1076,11 +1437,7 @@ pub fn build_sync(
         let now = chrono::Utc::now();
 
         for video in &videos_for_active_season {
-            let ep_num = video
-                .series_info
-                .as_ref()
-                .map(|info| info.episode)
-                .unwrap_or(0);
+            let ep_num = video.series_info.as_ref().map_or(0, |info| info.episode);
             let released_str = video
                 .released
                 .map(|dt| dt.format("%b %d, %Y").to_string())
@@ -1101,12 +1458,11 @@ pub fn build_sync(
                 .is_some_and(|watched| watched.get_video(&video.id));
             let is_scheduled = meta_item.preview.behavior_hints.has_scheduled_videos;
             let is_upcoming = is_scheduled && video.released.is_some_and(|released| released > now);
-            let progress = meta_details
-                .library_item
-                .as_ref()
-                .filter(|item| item.state.video_id.as_deref() == Some(video.id.as_str()))
-                .map(|item| item.progress() as f32)
-                .unwrap_or_default();
+            let progress = if membership.resume_video_id() == Some(video.id.as_str()) {
+                crate::models::progress_to_f32(membership.resume_progress())
+            } else {
+                Default::default()
+            };
 
             let thumb_url = video
                 .thumbnail
@@ -1118,7 +1474,7 @@ pub fn build_sync(
             episode_fingerprint.str(&video.title);
             episode_fingerprint.str(&released_str);
             episode_fingerprint.optional_str(thumb_url.as_ref().map(url::Url::as_str));
-            episode_fingerprint.u64(active_season as u64);
+            episode_fingerprint.i64(i64::from(active_season));
             episode_fingerprint.u64(u64::from(ep_num));
             episode_fingerprint.bool(is_upcoming);
             episode_fingerprint.bool(is_ep_watched);
@@ -1136,7 +1492,7 @@ pub fn build_sync(
                     .to_owned(),
                 thumbnail: thumb_img,
                 season: active_season,
-                episode_num: ep_num as i32,
+                episode_num: i32::try_from(ep_num).unwrap_or(i32::MAX),
                 is_upcoming,
                 is_watched: is_ep_watched,
                 is_scheduled,
@@ -1174,7 +1530,7 @@ pub fn build_sync(
         genres,
         cast,
         directors,
-        is_in_library,
+        is_in_library: membership.is_member(),
         is_watched,
         notifications_enabled,
         is_series,
@@ -1183,6 +1539,7 @@ pub fn build_sync(
         active_season,
         episode_names,
         active_episode_idx,
+        active_episode_id,
         episodes: episodes_changed.then_some(episode_views),
         filter_revision,
         route_revision,
@@ -1237,5 +1594,692 @@ mod tests {
         assert_eq!(adjacent_series_season(&seasons, 3, 1), 0);
         assert_eq!(adjacent_series_season(&seasons, 0, 1), 0);
         assert_eq!(adjacent_series_season(&seasons, 1, -1), 1);
+    }
+
+    #[test]
+    fn filtered_episode_selection_resolves_to_its_full_season_index() {
+        let all_season_episode_ids = ["episode-1", "episode-2", "episode-3"];
+        let filtered_episode_ids = ["episode-3"];
+
+        assert_eq!(
+            episode_index_by_id(
+                all_season_episode_ids.iter().copied(),
+                filtered_episode_ids[0]
+            ),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn find_ready_meta_item_falls_back_when_preview_id_differs_from_selected_id() {
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            types::{addon::ResourceRequest, resource::MetaItemPreview},
+        };
+        use url::Url;
+
+        let base = Url::parse("https://addon.example/manifest.json").expect("valid url");
+        let meta_item = MetaItem {
+            preview: MetaItemPreview {
+                id: "tt123456".to_owned(),
+                r#type: "series".to_owned(),
+                name: "VisionQuest".to_owned(),
+                poster: None,
+                background: None,
+                logo: None,
+                description: Some("Test".to_owned()),
+                release_info: None,
+                runtime: None,
+                released: None,
+                poster_shape: stremio_core::types::resource::PosterShape::default(),
+                links: vec![],
+                trailer_streams: vec![],
+                behavior_hints: stremio_core::types::resource::MetaItemBehaviorHints::default(),
+            },
+            videos: vec![],
+        };
+        let resources = vec![ResourceLoadable {
+            request: ResourceRequest {
+                base,
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:202555".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Ready(meta_item)),
+        }];
+
+        let found = find_ready_meta_item(&resources, "tmdb:202555")
+            .expect("should match meta item by request path id");
+        assert_eq!(found.preview.name, "VisionQuest");
+        assert_eq!(
+            resolved_library_item_id(&resources, "tmdb:202555"),
+            "tt123456"
+        );
+        assert_eq!(resolved_library_item_id(&resources, "tt123456"), "tt123456");
+    }
+
+    #[test]
+    fn library_resolution_prefers_exact_preview_over_earlier_path_match() {
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            types::{addon::ResourceRequest, resource::MetaItemPreview},
+        };
+        use url::Url;
+
+        let base = Url::parse("https://addon.example/manifest.json").expect("valid url");
+        let make_item = |id: &str, name: &str| MetaItem {
+            preview: MetaItemPreview {
+                id: id.to_owned(),
+                r#type: "movie".to_owned(),
+                name: name.to_owned(),
+                poster: None,
+                background: None,
+                logo: None,
+                description: None,
+                release_info: None,
+                runtime: None,
+                released: None,
+                poster_shape: stremio_core::types::resource::PosterShape::default(),
+                links: vec![],
+                trailer_streams: vec![],
+                behavior_hints: stremio_core::types::resource::MetaItemBehaviorHints::default(),
+            },
+            videos: vec![],
+        };
+        let make_resource = |path_id: &str, item: MetaItem| ResourceLoadable {
+            request: ResourceRequest {
+                base: base.clone(),
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "movie".to_owned(),
+                    id: path_id.to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Ready(item)),
+        };
+        // The path-only match for the selected ID comes first; the exact
+        // preview-ID match comes later. A single-pass resolution would
+        // pick the path-only item (and toggle its different preview ID).
+        let resources = vec![
+            make_resource("tmdb:1", make_item("tt-path-only", "PathOnly")),
+            make_resource("tmdb:other", make_item("tmdb:1", "Exact")),
+        ];
+
+        let found = find_ready_meta_item_for_selected(&resources, "tmdb:1")
+            .expect("exact preview match should win");
+        assert_eq!(found.preview.name, "Exact");
+        assert_eq!(resolved_library_item_id(&resources, "tmdb:1"), "tmdb:1");
+
+        // An unrelated ready item never resolves for library purposes:
+        // the strict lookup is empty and the library ID falls back to
+        // the selected ID itself.
+        assert!(find_ready_meta_item_for_selected(&resources, "unrelated").is_none());
+        assert_eq!(
+            resolved_library_item_id(&resources, "unrelated"),
+            "unrelated"
+        );
+    }
+
+    #[test]
+    fn sync_clears_details_loading_when_all_meta_requests_failed() {
+        use std::sync::mpsc;
+        use stremio_core::models::common::{ResourceError, ResourceLoadable};
+        use stremio_core::runtime::EnvError;
+        use stremio_core::types::addon::ResourceRequest;
+        use url::Url;
+
+        use crate::ui::UiSink;
+
+        struct ChannelSink(Mutex<mpsc::Sender<UiEvent>>);
+        impl UiSink for ChannelSink {
+            fn send(&self, event: UiEvent) {
+                let _ = self.0.lock().expect("lock").send(event);
+            }
+            fn quit(&self) {}
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let ui = UiHandle::new(ChannelSink(Mutex::new(tx)));
+        let navigation = NavigationController::new(0);
+        let transition = navigation.dispatch(NavigationIntent::OpenDetails {
+            media_id: "tmdb:999".to_owned(),
+        });
+
+        let mut meta_details = MetaDetails {
+            selected: Some(DetailsSelected {
+                meta_path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+                stream_path: None,
+                guess_stream: true,
+            }),
+            ..Default::default()
+        };
+        meta_details.meta_items.push(ResourceLoadable {
+            request: ResourceRequest {
+                base: Url::parse("https://addon.example/manifest.json").expect("valid url"),
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Err(ResourceError::Env(EnvError::Other(
+                "404".to_owned(),
+            )))),
+        });
+
+        sync(
+            &meta_details,
+            &LibraryMembership::NOT_IN_LIBRARY,
+            &navigation,
+            &ui,
+            current_filter_revision(),
+            transition.after.revision,
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::DetailsLoading(false))),
+            "expected DetailsLoading(false) when all meta requests fail, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers the resolved item, membership, and complete snapshot"
+    )]
+    async fn complete_details_uses_resolved_library_item_flags() {
+        use std::sync::mpsc;
+
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            types::{
+                addon::ResourceRequest,
+                library::LibraryItemState,
+                resource::{MetaItem, MetaItemBehaviorHints, MetaItemPreview, PosterShape},
+            },
+        };
+        use url::Url;
+
+        use crate::ui::UiSink;
+
+        struct ChannelSink(Mutex<mpsc::Sender<UiEvent>>);
+
+        impl UiSink for ChannelSink {
+            fn send(&self, event: UiEvent) {
+                let _ = self.0.lock().expect("lock").send(event);
+            }
+            fn quit(&self) {}
+        }
+
+        let (tx, _rx) = mpsc::channel();
+        let ui = UiHandle::new(ChannelSink(Mutex::new(tx)));
+        let navigation = NavigationController::new(0);
+        let transition = navigation.dispatch(NavigationIntent::OpenDetails {
+            media_id: "tmdb:999".to_owned(),
+        });
+
+        // The resolved item (preview ID) differs from the selected ID, and
+        // `meta_details.library_item` (derived from the selected ID) is absent.
+        let resolved_item = LibraryItem {
+            id: "tt123456".to_owned(),
+            name: String::new(),
+            r#type: "series".to_owned(),
+            poster: None,
+            poster_shape: PosterShape::default(),
+            removed: false,
+            temp: false,
+            ctime: None,
+            mtime: chrono::Utc::now(),
+            state: LibraryItemState {
+                times_watched: 2,
+                no_notif: true,
+                ..Default::default()
+            },
+            behavior_hints: MetaItemBehaviorHints::default(),
+        };
+        let membership = LibraryMembership::from_resolved_item(Some(&resolved_item));
+        assert!(membership.is_member());
+        assert!(membership.is_watched());
+        assert!(!membership.notifications_enabled());
+        assert_eq!(
+            LibraryMembership::from_resolved_item(None),
+            LibraryMembership::NOT_IN_LIBRARY
+        );
+
+        let mut meta_details = MetaDetails {
+            selected: Some(DetailsSelected {
+                meta_path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+                stream_path: None,
+                guess_stream: true,
+            }),
+            ..Default::default()
+        };
+        meta_details.meta_items.push(ResourceLoadable {
+            request: ResourceRequest {
+                base: Url::parse("https://addon.example/manifest.json").expect("valid url"),
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Ready(MetaItem {
+                preview: MetaItemPreview {
+                    id: "tt123456".to_owned(),
+                    r#type: "series".to_owned(),
+                    name: String::new(),
+                    poster: None,
+                    background: None,
+                    logo: None,
+                    description: None,
+                    release_info: None,
+                    runtime: None,
+                    released: None,
+                    poster_shape: PosterShape::default(),
+                    links: vec![],
+                    trailer_streams: vec![],
+                    behavior_hints: MetaItemBehaviorHints::default(),
+                },
+                videos: vec![],
+            })),
+        });
+
+        let view = build_sync(
+            &meta_details,
+            &membership,
+            &navigation,
+            &ui,
+            current_filter_revision(),
+            transition.after.revision,
+        )
+        .expect("complete details snapshot");
+        assert!(view.is_in_library);
+        assert!(view.is_watched);
+        assert!(!view.notifications_enabled);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers the resolved preview record and the no-record fallback"
+    )]
+    fn resolved_is_watched_reads_saved_record_under_preview_id() {
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            types::{
+                addon::ResourceRequest,
+                content_settings::ContentSettingsBucket,
+                events::DismissedEventsBucket,
+                library::{LibraryBucket, LibraryItemState},
+                notifications::NotificationsBucket,
+                profile::Profile,
+                resource::{MetaItemBehaviorHints, PosterShape},
+                search_history::SearchHistoryBucket,
+                server_urls::ServerUrlsBucket,
+                stream_presets::StreamPresetsBucket,
+                streams::StreamsBucket,
+            },
+        };
+        let profile = Profile::default();
+        let uid = profile.uid();
+        let watched_item = |id: &str, times_watched: u32| LibraryItem {
+            id: id.to_owned(),
+            name: String::new(),
+            r#type: "series".to_owned(),
+            poster: None,
+            poster_shape: PosterShape::default(),
+            removed: false,
+            temp: false,
+            ctime: None,
+            mtime: chrono::Utc::now(),
+            state: LibraryItemState {
+                times_watched,
+                ..Default::default()
+            },
+            behavior_hints: MetaItemBehaviorHints::default(),
+        };
+        let (streaming_server, _) = stremio_core::models::streaming_server::StreamingServer::new::<
+            core_env::DesktopEnv,
+        >(&profile);
+        let mut model = AppModel {
+            ctx: stremio_core::models::ctx::Ctx::new(
+                profile,
+                LibraryBucket::new(uid.clone(), vec![watched_item("tt123456", 1)]),
+                StreamsBucket::new(uid.clone()),
+                ContentSettingsBucket::new(uid.clone()),
+                StreamPresetsBucket::new(uid.clone()),
+                ServerUrlsBucket::new::<core_env::DesktopEnv>(uid.clone()),
+                NotificationsBucket::new::<core_env::DesktopEnv>(uid.clone(), vec![]),
+                SearchHistoryBucket::new(uid.clone()),
+                DismissedEventsBucket::new(uid),
+            ),
+            auth_link: stremio_core::models::link::Link::default(),
+            data_export: stremio_core::models::data_export::DataExport::default(),
+            continue_watching_preview:
+                stremio_core::models::continue_watching_preview::ContinueWatchingPreview::default(),
+            board: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+            discover: stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            library: stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            continue_watching:
+                stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            search: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+            local_search: stremio_core::models::local_search::LocalSearch::default(),
+            calendar: stremio_core::models::calendar::Calendar::default(),
+            meta_details: MetaDetails {
+                selected: Some(DetailsSelected {
+                    meta_path: ResourcePath {
+                        resource: "meta".to_owned(),
+                        r#type: "series".to_owned(),
+                        id: "tmdb:999".to_owned(),
+                        extra: vec![],
+                    },
+                    stream_path: None,
+                    guess_stream: true,
+                }),
+                ..Default::default()
+            },
+            player: stremio_core::models::player::Player::default(),
+            remote_addons: stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            installed_addons:
+                stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
+            addon_details: stremio_core::models::addon_details::AddonDetails::default(),
+            streaming_server,
+        };
+        model.meta_details.meta_items.push(ResourceLoadable {
+            request: ResourceRequest {
+                base: url::Url::parse("https://addon.example/manifest.json").expect("valid url"),
+                path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "series".to_owned(),
+                    id: "tmdb:999".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Ready(MetaItem {
+                preview: stremio_core::types::resource::MetaItemPreview {
+                    id: "tt123456".to_owned(),
+                    r#type: "series".to_owned(),
+                    name: "VisionQuest".to_owned(),
+                    poster: None,
+                    background: None,
+                    logo: None,
+                    description: None,
+                    release_info: None,
+                    runtime: None,
+                    released: None,
+                    poster_shape: PosterShape::default(),
+                    links: vec![],
+                    trailer_streams: vec![],
+                    behavior_hints: MetaItemBehaviorHints::default(),
+                },
+                videos: vec![],
+            })),
+        });
+
+        // The selected-ID record core derives `library_item` from is absent;
+        // the saved record lives under the preview ID and is watched.
+        assert!(model.meta_details.library_item.is_none());
+        assert!(resolved_is_watched(&model));
+
+        // Without the preview resolving to it, the same title has no saved
+        // record under the selected ID and reads as unwatched.
+        model.meta_details.meta_items.clear();
+        assert!(!resolved_is_watched(&model));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers the differing-ID repair and the matching-ID path"
+    )]
+    #[tokio::test]
+    async fn season_toggle_preserves_saved_membership_and_notifications() {
+        use std::{sync::mpsc, time::Duration};
+
+        use stremio_core::{
+            models::common::ResourceLoadable,
+            runtime::Runtime,
+            types::{
+                addon::ResourceRequest,
+                content_settings::ContentSettingsBucket,
+                events::DismissedEventsBucket,
+                library::{LibraryBucket, LibraryItemState},
+                notifications::NotificationsBucket,
+                profile::Profile,
+                resource::{SeriesInfo, Video},
+                search_history::SearchHistoryBucket,
+                server_urls::ServerUrlsBucket,
+                stream_presets::StreamPresetsBucket,
+                streams::StreamsBucket,
+            },
+        };
+        use url::Url;
+
+        use crate::ui::UiSink;
+
+        struct ChannelSink(Mutex<mpsc::Sender<UiEvent>>);
+        impl UiSink for ChannelSink {
+            fn send(&self, event: UiEvent) {
+                let _ = self.0.lock().expect("lock").send(event);
+            }
+            fn quit(&self) {}
+        }
+
+        fn episode(id: &str, season: u32, episode: u32) -> Video {
+            Video {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                released: None,
+                overview: None,
+                thumbnail: None,
+                streams: vec![],
+                series_info: Some(SeriesInfo { season, episode }),
+                epg_info: None,
+                trailer_streams: vec![],
+            }
+        }
+
+        #[expect(
+            clippy::fn_params_excessive_bools,
+            reason = "the three flags are the exact LibraryItem fields this fixture varies"
+        )]
+        fn library_item(id: &str, removed: bool, temp: bool, no_notif: bool) -> LibraryItem {
+            LibraryItem {
+                id: id.to_owned(),
+                name: "VisionQuest".to_owned(),
+                r#type: "series".to_owned(),
+                poster: None,
+                poster_shape: stremio_core::types::resource::PosterShape::default(),
+                removed,
+                temp,
+                ctime: None,
+                mtime: chrono::Utc::now(),
+                state: LibraryItemState {
+                    no_notif,
+                    ..Default::default()
+                },
+                behavior_hints: stremio_core::types::resource::MetaItemBehaviorHints::default(),
+            }
+        }
+
+        // `selected_id` is the request ID (the saved record always lives
+        // under the preview ID `tt123456`), and `core_item` is the item
+        // core derived `meta_details.library_item`/`watched` from (the
+        // temporary item when the IDs differ, the saved record itself
+        // when they match).
+        fn season_runtime(
+            selected_id: &str,
+            core_item: LibraryItem,
+        ) -> Arc<Runtime<DesktopEnv, AppModel>> {
+            let videos = vec![episode("ep1", 1, 1), episode("ep2", 1, 2)];
+            let saved = library_item("tt123456", false, false, true);
+            let profile = Profile::default();
+            let uid = profile.uid();
+            let (streaming_server, _) =
+                stremio_core::models::streaming_server::StreamingServer::new::<DesktopEnv>(
+                    &profile,
+                );
+            let watched = core_item.state.watched_bitfield(&videos);
+            let model = AppModel {
+                ctx: stremio_core::models::ctx::Ctx::new(
+                    profile,
+                    LibraryBucket::new(uid.clone(), vec![saved]),
+                    StreamsBucket::new(uid.clone()),
+                    ContentSettingsBucket::new(uid.clone()),
+                    StreamPresetsBucket::new(uid.clone()),
+                    ServerUrlsBucket::new::<DesktopEnv>(uid.clone()),
+                    NotificationsBucket::new::<DesktopEnv>(uid.clone(), vec![]),
+                    SearchHistoryBucket::new(uid.clone()),
+                    DismissedEventsBucket::new(uid),
+                ),
+                auth_link: stremio_core::models::link::Link::default(),
+                data_export: stremio_core::models::data_export::DataExport::default(),
+                continue_watching_preview:
+                    stremio_core::models::continue_watching_preview::ContinueWatchingPreview::default(),
+                board: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+                discover:
+                    stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+                library: stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+                continue_watching:
+                    stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+                search: stremio_core::models::catalogs_with_extra::CatalogsWithExtra::default(),
+                local_search: stremio_core::models::local_search::LocalSearch::default(),
+                calendar: stremio_core::models::calendar::Calendar::default(),
+                meta_details: MetaDetails {
+                    selected: Some(DetailsSelected {
+                        meta_path: ResourcePath {
+                            resource: "meta".to_owned(),
+                            r#type: "series".to_owned(),
+                            id: selected_id.to_owned(),
+                            extra: vec![],
+                        },
+                        stream_path: None,
+                        guess_stream: true,
+                    }),
+                    library_item: Some(core_item),
+                    watched: Some(watched),
+                    meta_items: vec![ResourceLoadable {
+                        request: ResourceRequest {
+                            base: Url::parse("https://addon.example/manifest.json")
+                                .expect("valid url"),
+                            path: ResourcePath {
+                                resource: "meta".to_owned(),
+                                r#type: "series".to_owned(),
+                                id: selected_id.to_owned(),
+                                extra: vec![],
+                            },
+                        },
+                        content: Some(Loadable::Ready(MetaItem {
+                            preview: stremio_core::types::resource::MetaItemPreview {
+                                id: "tt123456".to_owned(),
+                                r#type: "series".to_owned(),
+                                name: "VisionQuest".to_owned(),
+                                poster: None,
+                                background: None,
+                                logo: None,
+                                description: None,
+                                release_info: None,
+                                runtime: None,
+                                released: None,
+                                poster_shape: stremio_core::types::resource::PosterShape::default(),
+                                links: vec![],
+                                trailer_streams: vec![],
+                                behavior_hints:
+                                    stremio_core::types::resource::MetaItemBehaviorHints::default(),
+                            },
+                            videos,
+                        })),
+                    }],
+                    ..Default::default()
+                },
+                player: stremio_core::models::player::Player::default(),
+                remote_addons:
+                    stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+                installed_addons:
+                    stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
+                addon_details: stremio_core::models::addon_details::AddonDetails::default(),
+                streaming_server,
+            };
+            let (runtime, rx) = Runtime::<DesktopEnv, _>::new(model, vec![], 16);
+            // Keep the receiver open: the toggle's storage effects emit
+            // library events and the runtime panics on a closed channel.
+            std::mem::forget(rx);
+            Arc::new(runtime)
+        }
+
+        async fn toggle_season(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
+            let (tx, _rx) = mpsc::channel();
+            let controller = DetailsController::new(
+                Arc::clone(runtime),
+                NavigationController::new(0),
+                UiHandle::new(ChannelSink(Mutex::new(tx))),
+            );
+            controller.toggle_season_watched(1);
+            // The toggle dispatches from a spawned task; poll until the
+            // season mark (and any repair) has landed in the model.
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let marked = runtime.model().is_ok_and(|model| {
+                    model.ctx.library.items.get("tt123456").is_some_and(|item| {
+                        let videos = vec![episode("ep1", 1, 1), episode("ep2", 1, 2)];
+                        let bitfield = item.state.watched_bitfield(&videos);
+                        bitfield.get_video("ep1")
+                            && bitfield.get_video("ep2")
+                            && !item.removed
+                            && item.state.no_notif
+                    })
+                });
+                if marked {
+                    return;
+                }
+            }
+        }
+
+        fn assert_season_marked_saved_record(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
+            let model = runtime.model().expect("model read");
+            let item = model
+                .ctx
+                .library
+                .items
+                .get("tt123456")
+                .expect("saved record still present");
+            let videos = vec![episode("ep1", 1, 1), episode("ep2", 1, 2)];
+            let bitfield = item.state.watched_bitfield(&videos);
+            assert!(bitfield.get_video("ep1"), "season episode 1 marked");
+            assert!(bitfield.get_video("ep2"), "season episode 2 marked");
+            assert!(!item.removed, "saved record stays in the library");
+            assert!(item.state.no_notif, "notification preference preserved");
+        }
+
+        // Differing IDs: core's temporary item (removed, notifications
+        // on) seeds the season mark. Without the repair the saved
+        // record would be overwritten by it.
+        let differing = season_runtime("tmdb:999", library_item("tt123456", true, true, false));
+        toggle_season(&differing).await;
+        assert_season_marked_saved_record(&differing);
+
+        // Matching IDs: the mark applies to the saved record itself, as
+        // before.
+        let matching = season_runtime("tt123456", library_item("tt123456", false, false, true));
+        toggle_season(&matching).await;
+        assert_season_marked_saved_record(&matching);
     }
 }

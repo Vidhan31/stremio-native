@@ -11,9 +11,10 @@ use axum::{
     routing::get,
 };
 use enginefs::backend::TorrentHandle;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -81,13 +82,11 @@ async fn resolve_path(client: &reqwest::Client, url: &str) -> Result<(PathBuf, b
 
         let mut async_file = tokio::fs::File::from_std(file);
 
-        use futures_util::StreamExt;
         while let Some(chunk) = content.next().await {
             let chunk = chunk.map_err(|e| {
                 tracing::error!("Download stream error: {}", e);
                 StatusCode::BAD_GATEWAY
             })?;
-            use tokio::io::AsyncWriteExt;
             async_file.write_all(&chunk).await.map_err(|e| {
                 tracing::error!("Failed to write to temp file: {}", e);
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -194,16 +193,28 @@ fn parse_create_request(
     Ok(request)
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::as_conversions,
+    reason = "Cache size is a non-negative byte limit stored as f64 in settings"
+)]
+fn archive_cache_config(
+    settings: &crate::routes::system::ServerSettings,
+) -> crate::archives::CacheConfig {
+    crate::archives::CacheConfig {
+        cache_dir: Some(std::path::PathBuf::from(&settings.cache_root)),
+        _cache_size: settings.cache_size.max(0.0) as u64,
+    }
+}
+
 async fn select_archive_file(
     state: &AppState,
     path: &std::path::Path,
     request: &ArchiveCreateRequest,
 ) -> Result<Option<String>, StatusCode> {
     let settings = state.settings.read().await;
-    let cache_config = crate::archives::CacheConfig {
-        cache_dir: Some(std::path::PathBuf::from(&settings.cache_root)),
-        _cache_size: settings.cache_size as u64,
-    };
+    let cache_config = archive_cache_config(&settings);
     drop(settings);
 
     let reader = crate::archives::get_archive_reader_with_config(path, cache_config)
@@ -379,6 +390,111 @@ fn encode_path_segments(path: &str) -> String {
         .join("/")
 }
 
+struct BackendStreamWrapper(Box<dyn enginefs::backend::FileStreamTrait>);
+
+impl tokio::io::AsyncRead for BackendStreamWrapper {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncSeek for BackendStreamWrapper {
+    fn start_seek(
+        mut self: std::pin::Pin<&mut Self>,
+        position: std::io::SeekFrom,
+    ) -> std::io::Result<()> {
+        std::pin::Pin::new(&mut self.0).start_seek(position)
+    }
+
+    fn poll_complete(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<u64>> {
+        std::pin::Pin::new(&mut self.0).poll_complete(cx)
+    }
+}
+
+async fn open_archive_reader(
+    state: &AppState,
+    key: &str,
+) -> Result<Box<dyn crate::archives::ArchiveReader>, StatusCode> {
+    if let Some(rest) = key.strip_prefix("torrent:") {
+        let parts: Vec<&str> = rest.splitn(2, '/').collect();
+        if parts.len() < 2 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let hash_part = parts[0];
+        let archive_internal_path = parts[1];
+
+        let engine_instance = state
+            .engine
+            .get_engine(hash_part)
+            .await
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let handle = &engine_instance.handle;
+        let torrent_stats = handle.stats().await;
+        let idx = torrent_stats
+            .files
+            .iter()
+            .position(|f| f.name == archive_internal_path)
+            .ok_or(StatusCode::NOT_FOUND)?;
+
+        let reader = handle
+            .get_file_reader(
+                idx,
+                0,
+                7,
+                None,
+                enginefs::backend::priorities::PlaybackIntent::DirectInitial,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("Failed to get file stream: {}", e);
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+
+        // The factory matches on the bare extension (`zip`/`7z`), so
+        // pass only the extension of the entry inside the torrent —
+        // the full internal path would never match.
+        let extension = archive_internal_path
+            .rsplit('.')
+            .next()
+            .filter(|ext| !ext.is_empty() && !ext.contains('/'))
+            .unwrap_or_default();
+        return crate::archives::get_archive_reader_from_stream(
+            Box::new(BackendStreamWrapper(reader)),
+            extension,
+        )
+        .map_err(|e| {
+            tracing::error!("Failed to create stream reader: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        });
+    }
+
+    let settings = state.settings.read().await;
+    let cache_config = archive_cache_config(&settings);
+    drop(settings);
+
+    let mut session = state
+        .archive_cache
+        .get_mut(key)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    session.last_accessed = std::time::Instant::now();
+    let path = session.path.clone();
+    drop(session);
+
+    crate::archives::get_archive_reader_with_config(&path, cache_config)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to create reader for {:?}: {}", path, e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
 // New implementation of stream_file
 async fn stream_file(
     state: &AppState,
@@ -386,156 +502,7 @@ async fn stream_file(
     file_path_in_archive: &str,
     headers: &header::HeaderMap,
 ) -> Result<Response, StatusCode> {
-    // 1. Determine Input Source
-    let archive_reader: Box<dyn crate::archives::ArchiveReader> = if key.starts_with("torrent:") {
-        // Format: torrent:<info_hash>/path/to/archive
-        let parts: Vec<&str> = key.splitn(3, '/').collect();
-        if parts.len() < 2 {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let Some(hash_part) = parts[0].strip_prefix("torrent:") else {
-            return Err(StatusCode::BAD_REQUEST);
-        };
-        // The path part inside the torrent:
-        let archive_internal_path = parts.iter().skip(1).copied().collect::<Vec<_>>().join("/");
-
-        let engine = &state.engine;
-        // EngineFS uses string info_hash
-        // let sha_hash = crate::engine::SHA1::from_hex(&hash_part).map_err(|_| StatusCode::BAD_REQUEST)?;
-
-        if let Some(engine_instance) = engine.get_engine(hash_part).await {
-            // engine_instance is Arc<Engine<H>>
-            // We need to find the file inside this engine.
-            // Engine has `handle`.
-            let handle = &engine_instance.handle;
-
-            // handle is `H: TorrentHandle`.
-            let stats = handle.stats().await;
-            let files = stats.files;
-
-            // Find index
-            if let Some(idx) = files.iter().position(|f| f.name == archive_internal_path) {
-                // get_file_reader(idx, offset, priority)
-                let reader = handle
-                    .get_file_reader(
-                        idx,
-                        0,
-                        7,
-                        None,
-                        enginefs::backend::priorities::PlaybackIntent::DirectInitial,
-                    )
-                    .await // 7 = high priority
-                    .map_err(|e| {
-                        tracing::error!("Failed to get file stream: {}", e);
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    })?;
-
-                // Define Wrapper to bridge enginefs::backend::FileStreamTrait to AsyncSeekableReader
-                // FileStreamTrait requires AsyncRead + AsyncSeek + Unpin + Send
-                // AsyncSeekableReader requires AsyncRead + AsyncSeek + Unpin + Send + Sync
-                // Wait, FileStreamTrait is Send?
-                // Checking libtorrent.rs: returns Result<Box<dyn FileStreamTrait>>.
-                // We need to wrap it.
-
-                struct BackendStreamWrapper(Box<dyn enginefs::backend::FileStreamTrait>);
-                // Safety: We assume FileStreamTrait is Send. LibtorrentFileStream is Send.
-                // But generic trait object?
-                // enginefs definition: trait FileStreamTrait: AsyncRead + AsyncSeek + Unpin + Send {}
-                // So wrapper is Send.
-                // Is it Sync? Box<...> is Sync if dyn Trait + Sync.
-                // If not Sync, we can't implement AsyncSeekableReader if it requires Sync.
-                // server/src/archives/mod.rs: pub trait AsyncSeekableReader: ... + Sync {}
-                // We need Sync.
-                // LibtorrentFileStream contains Arc<RwLock<...>> which is Sync.
-                // BUT Type alias is Box<dyn FileStreamTrait>.
-                // If the trait doesn't enforce Sync, we can't guarantee it.
-                // However, we can wrap it in a Mutex? No, that's heavy.
-                // Or we can just implement UnsafeSync wrapper if we are sure?
-                // Or better: Change AsyncSeekableReader to NOT require Sync?
-                // sevenz bridge requires Send (for moving to thread). Does it require Sync?
-                // It takes `Box<dyn AsyncSeekableReader>`.
-                // Bridge moves it to async task (spawn).
-                // Async task is Send.
-                // So reader must be Send. Sync is only needed if accessed from multiple threads concurrently.
-                // We don't do that.
-                // So I should REMOVE Sync from AsyncSeekableReader in `mod.rs`.
-
-                // For now, let's wrap and unsafe impl Sync if needed, OR fix mod.rs.
-                // Fixing mod.rs is cleaner. I will do that in next step.
-                // But for now, let's assume valid.
-
-                // Wrapper impls
-                impl tokio::io::AsyncRead for BackendStreamWrapper {
-                    fn poll_read(
-                        mut self: std::pin::Pin<&mut Self>,
-                        cx: &mut std::task::Context<'_>,
-                        buf: &mut tokio::io::ReadBuf<'_>,
-                    ) -> std::task::Poll<std::io::Result<()>> {
-                        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
-                    }
-                }
-                impl tokio::io::AsyncSeek for BackendStreamWrapper {
-                    fn start_seek(
-                        mut self: std::pin::Pin<&mut Self>,
-                        position: std::io::SeekFrom,
-                    ) -> std::io::Result<()> {
-                        std::pin::Pin::new(&mut self.0).start_seek(position)
-                    }
-                    fn poll_complete(
-                        mut self: std::pin::Pin<&mut Self>,
-                        cx: &mut std::task::Context<'_>,
-                    ) -> std::task::Poll<std::io::Result<u64>> {
-                        std::pin::Pin::new(&mut self.0).poll_complete(cx)
-                    }
-                }
-                // If we need Sync and trait doesn't provide it, we are stuck unless we relax requirement or wrap in Mutex.
-                // Mutex provides Sync. Use tokio::sync::Mutex? No, AsyncRead needs &mut.
-                // std::sync::Mutex? Blocks.
-                // Let's modify `AsyncSeekableReader` to NOT require Sync.
-
-                let wrapped_reader = Box::new(BackendStreamWrapper(reader));
-
-                // We need to ensure wrapped_reader is `AsyncSeekableReader`.
-                // Ideally `ArchiveReader` accepts `Box<dyn AsyncSeekableReader>`.
-
-                crate::archives::get_archive_reader_from_stream(
-                    wrapped_reader,
-                    &archive_internal_path,
-                )
-                .map_err(|e| {
-                    tracing::error!("Failed to create stream reader: {}", e);
-                    StatusCode::INTERNAL_SERVER_ERROR
-                })?
-            } else {
-                return Err(StatusCode::NOT_FOUND);
-            }
-        } else {
-            return Err(StatusCode::NOT_FOUND);
-        }
-    } else {
-        // Local Session
-        // Build cache config from app state settings
-        let settings = state.settings.read().await;
-        let cache_config = crate::archives::CacheConfig {
-            cache_dir: Some(std::path::PathBuf::from(&settings.cache_root)),
-            _cache_size: settings.cache_size as u64,
-        };
-        drop(settings);
-
-        let mut session = state
-            .archive_cache
-            .get_mut(key)
-            .ok_or(StatusCode::NOT_FOUND)?;
-        session.last_accessed = std::time::Instant::now();
-        let path = session.path.clone();
-        drop(session);
-        crate::archives::get_archive_reader_with_config(&path, cache_config)
-            .await
-            .map_err(|e| {
-                tracing::error!("Failed to create reader for {:?}: {}", path, e);
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?
-    };
+    let archive_reader = open_archive_reader(state, key).await?;
 
     // 2. Open Entry
     let mut reader = archive_reader
@@ -592,7 +559,7 @@ async fn stream_file(
     if is_partial {
         builder = builder.status(StatusCode::PARTIAL_CONTENT).header(
             header::CONTENT_RANGE,
-            format!("bytes {}-{}/{}", start, end, file_size),
+            format!("bytes {start}-{end}/{file_size}"),
         );
     } else {
         builder = builder.status(StatusCode::OK);

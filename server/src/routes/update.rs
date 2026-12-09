@@ -103,7 +103,7 @@ async fn check(
         return response.into_response();
     }
 
-    let request = payload.map_or_default(|Json(payload)| payload);
+    let request = payload.map_or_else(Default::default, |Json(payload)| payload);
     let settings = state.settings.read().await.clone();
     match state
         .updater
@@ -111,7 +111,7 @@ async fn check(
         .await
     {
         Ok(status) => Json(status).into_response(),
-        Err(err) => update_error(err),
+        Err(err) => update_error(&err),
     }
 }
 
@@ -125,7 +125,7 @@ async fn download(
 
     match state.updater.download_update().await {
         Ok(status) => Json(status).into_response(),
-        Err(err) => update_error(err),
+        Err(err) => update_error(&err),
     }
 }
 
@@ -138,7 +138,7 @@ async fn install(
         return response.into_response();
     }
 
-    let request = payload.map_or_default(|Json(payload)| payload);
+    let request = payload.map_or_else(Default::default, |Json(payload)| payload);
     match state.updater.install_update(&state, request.force).await {
         Ok(status) => {
             if state.update_install_exit_enabled {
@@ -146,7 +146,7 @@ async fn install(
             }
             Json(status).into_response()
         }
-        Err(err) => update_error(err),
+        Err(err) => update_error(&err),
     }
 }
 
@@ -160,7 +160,7 @@ async fn cancel(
 
     match state.updater.cancel_update().await {
         Ok(status) => Json(status).into_response(),
-        Err(err) => update_error(err),
+        Err(err) => update_error(&err),
     }
 }
 
@@ -172,7 +172,7 @@ fn ensure_local(addr: SocketAddr) -> Result<(), LocalOnly> {
     }
 }
 
-fn update_error(err: crate::updater::error::UpdateError) -> Response {
+fn update_error(err: &crate::updater::error::UpdateError) -> Response {
     let status = http_status_for_error(err.kind);
     (
         status,

@@ -116,12 +116,12 @@ pub(crate) fn parse_filename(path: &Path) -> Option<VideoMetadata> {
     let type_ = determine_type(&parsed, year, season, episode.as_deref(), disk_number).to_string();
 
     let title = parsed.title().trim();
-    let name = if !title.is_empty() {
-        Some(title.to_string())
-    } else {
+    let name = if title.is_empty() {
         path.file_stem()?
             .to_str()
             .map(|stem| stem.replace(['.', '_'], " "))
+    } else {
+        Some(title.to_string())
     };
 
     let tags = extract_tags(&parsed, filename);

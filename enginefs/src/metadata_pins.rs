@@ -15,12 +15,14 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 
 /// Registry of metadata-critical (Cues/moov) piece indices per torrent.
+#[derive(Debug)]
 pub struct MetadataPinRegistry {
-    /// info_hash (lowercase) -> pinned piece indices still needing the swarm.
+    /// `info_hash` (lowercase) -> pinned piece indices still needing the swarm.
     pins: RwLock<HashMap<String, Vec<i32>>>,
 }
 
 impl MetadataPinRegistry {
+    /// Creates an empty pin registry.
     pub fn new() -> Self {
         Self {
             pins: RwLock::new(HashMap::new()),
@@ -67,7 +69,6 @@ impl MetadataPinRegistry {
     }
 
     /// Drop all pins for a torrent (e.g. on removal).
-    #[allow(dead_code)]
     pub fn clear_torrent(&self, info_hash: &str) {
         let key = info_hash.to_lowercase();
         self.pins.write().remove(&key);
@@ -97,6 +98,6 @@ mod tests {
 
         // Unpinning the last piece drops the entry entirely.
         reg.unpin_pieces("abc", &[5995]);
-        assert!(reg.pinned("abc").is_empty());
+        assert_eq!(reg.pinned("abc"), Vec::<i32>::new());
     }
 }

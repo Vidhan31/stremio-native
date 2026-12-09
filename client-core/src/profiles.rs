@@ -60,6 +60,13 @@ impl FromStr for ProfileRole {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfilePinUpdate<'a> {
+    Keep,
+    Set(&'a str),
+    Clear,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalProfile {
     pub id: ProfileId,
@@ -118,12 +125,14 @@ struct FailedAttempts {
     retry_at: std::time::Instant,
 }
 
+impl_opaque_debug!(PinAttemptLimiter);
+
 impl PinAttemptLimiter {
     fn preflight(&self, profile_id: &ProfileId) -> Result<(), ProfileError> {
         let attempts = self
             .attempts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(failed) = attempts.get(profile_id) {
             let now = std::time::Instant::now();
             if failed.retry_at > now {
@@ -137,7 +146,7 @@ impl PinAttemptLimiter {
         let mut attempts = self
             .attempts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let failed = attempts
             .entry(profile_id.clone())
             .or_insert(FailedAttempts {
@@ -158,7 +167,7 @@ impl PinAttemptLimiter {
     fn succeeded(&self, profile_id: &ProfileId) {
         self.attempts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(profile_id);
     }
 }
@@ -361,10 +370,240 @@ pub async fn delete_profile(profile_id: &ProfileId) -> Result<(), ProfileError> 
     Ok(())
 }
 
-pub async fn authorize_owner_pin(
+pub async fn update_profile(
+    profile_id: &ProfileId,
+    name: &str,
+    role: ProfileRole,
+    avatar: Option<&str>,
+) -> Result<LocalProfile, ProfileError> {
+    update_profile_with_pin(profile_id, name, role, avatar, ProfilePinUpdate::Keep).await
+}
+
+pub fn validate_profile_edit(
+    name: &str,
+    pin_update: ProfilePinUpdate<'_>,
+) -> Result<(), ProfileError> {
+    validated_name(name)?;
+    if let ProfilePinUpdate::Set(pin) = pin_update {
+        validate_pin(pin)?;
+    }
+    Ok(())
+}
+
+pub async fn update_profile_with_pin(
+    profile_id: &ProfileId,
+    name: &str,
+    role: ProfileRole,
+    avatar: Option<&str>,
+    pin_update: ProfilePinUpdate<'_>,
+) -> Result<LocalProfile, ProfileError> {
+    update_profile_with_pin_and_owner_enrollment(profile_id, name, role, avatar, pin_update, None)
+        .await
+}
+
+/// Like [`update_profile_with_pin`], plus an optional first-time
+/// owner PIN enrollment (`enroll_owner_pin`) committed in the same
+/// transaction: either both writes commit or neither does, so a
+/// failed enrollment can never leave a role/PIN edit durable without
+/// the protection the save was expected to establish (and a rejected
+/// edit never enrolls). Enrollment follows the deferred-authorization
+/// semantics: it targets the first current owner (by creation order)
+/// only when no owner has a PIN after the edit is applied.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the edit guard, update, and same-transaction enrollment are one atomic save"
+)]
+pub async fn update_profile_with_pin_and_owner_enrollment(
+    profile_id: &ProfileId,
+    name: &str,
+    role: ProfileRole,
+    avatar: Option<&str>,
+    pin_update: ProfilePinUpdate<'_>,
+    enroll_owner_pin: Option<&str>,
+) -> Result<LocalProfile, ProfileError> {
+    let name = validated_name(name)?;
+    let replacement_pin_hash = match pin_update {
+        ProfilePinUpdate::Keep => None,
+        ProfilePinUpdate::Set(pin) => Some(Some(hash_pin(pin)?)),
+        ProfilePinUpdate::Clear => Some(None),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let mut conn = crate::db::get_conn()
+        .await
+        .map_err(|error| ProfileError::Database(error.to_string()))?;
+    let transaction = conn.transaction().await?;
+    let mut rows = transaction
+        .query(
+            "SELECT role, pin_hash, created_at FROM local_profiles WHERE id = ?",
+            [profile_id.as_str()],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Err(ProfileError::NotFound);
+    };
+    let current_role: String = row.get(0)?;
+    let current_pin_hash: Option<String> = row.get(1)?;
+    let created_at: i64 = row.get(2)?;
+    drop(rows);
+
+    if current_role == "owner" && role != ProfileRole::Owner {
+        let mut owner_rows = transaction
+            .query(
+                "SELECT COUNT(*) FROM local_profiles WHERE role = 'owner'",
+                (),
+            )
+            .await?;
+        let owner_count = owner_rows
+            .next()
+            .await?
+            .map(|row| row.get::<i64>(0))
+            .transpose()?
+            .unwrap_or_default();
+        drop(owner_rows);
+        if owner_count <= 1 {
+            return Err(ProfileError::LastOwner);
+        }
+    }
+
+    let updated_pin_hash = replacement_pin_hash.unwrap_or(current_pin_hash);
+    let mut has_pin = updated_pin_hash.is_some();
+    transaction
+        .execute(
+            "UPDATE local_profiles SET name = ?, role = ?, avatar = ?, pin_hash = ?, updated_at = ? WHERE id = ?",
+            (
+                name.as_str(),
+                role.as_db(),
+                avatar,
+                updated_pin_hash,
+                now,
+                profile_id.as_str(),
+            ),
+        )
+        .await?;
+
+    if let Some(enroll_pin) = enroll_owner_pin {
+        // Same transaction, after the edit: if any owner now has a
+        // PIN there is nothing to enroll (mirrors the deferred
+        // commit semantics); otherwise enroll on the first owner.
+        // Any failure aborts the transaction, leaving the edit
+        // uncommitted too.
+        let enroll_hash = hash_pin(enroll_pin)?;
+        let mut owner_rows = transaction
+            .query(
+                "SELECT id, pin_hash IS NOT NULL FROM local_profiles WHERE role = 'owner' ORDER BY created_at, id",
+                (),
+            )
+            .await?;
+        let mut first_owner: Option<ProfileId> = None;
+        let mut any_owner_has_pin = false;
+        while let Some(row) = owner_rows.next().await? {
+            let owner_id: String = row.get(0)?;
+            if row.get::<i64>(1)? != 0 {
+                any_owner_has_pin = true;
+            }
+            if first_owner.is_none() {
+                first_owner = Some(ProfileId::parse(owner_id)?);
+            }
+        }
+        drop(owner_rows);
+        if !any_owner_has_pin {
+            let owner = first_owner.ok_or(ProfileError::LastOwner)?;
+            transaction
+                .execute(
+                    "UPDATE local_profiles SET pin_hash = ?, updated_at = ? WHERE id = ?",
+                    (enroll_hash, now, owner.as_str()),
+                )
+                .await?;
+            // The edited profile may itself be the enrolled owner:
+            // its returned `has_pin` reflects the enrollment.
+            if owner == *profile_id {
+                has_pin = true;
+            }
+        }
+    }
+    transaction.commit().await?;
+
+    Ok(LocalProfile {
+        id: profile_id.clone(),
+        name,
+        avatar: avatar.map(ToOwned::to_owned),
+        role,
+        has_pin,
+        created_at,
+        updated_at: now,
+    })
+}
+
+pub async fn clear_pin(profile_id: &ProfileId) -> Result<(), ProfileError> {
+    let conn = crate::db::get_conn()
+        .await
+        .map_err(|error| ProfileError::Database(error.to_string()))?;
+    let changed = conn
+        .execute(
+            "UPDATE local_profiles SET pin_hash = NULL, updated_at = ? WHERE id = ?",
+            (chrono::Utc::now().timestamp(), profile_id.as_str()),
+        )
+        .await?;
+    if changed == 0 {
+        return Err(ProfileError::NotFound);
+    }
+    Ok(())
+}
+
+/// Authorization to perform an owner-gated profile change.
+///
+/// When no owner has a PIN yet, authorizing would normally enroll
+/// the supplied PIN on the first owner as a side effect. Deferred
+/// authorization records that enrollment as pending instead, so the
+/// caller can commit it only after the guarded change itself
+/// succeeds: a rejected edit must leave the prior PIN state
+/// unchanged (including "no PIN enrolled").
+#[derive(Clone, Debug)]
+pub enum OwnerPinAuthorization {
+    /// The PIN verified against an existing protected owner.
+    Verified(ProfileId),
+    /// No owner has a PIN yet; committing enrolls the supplied PIN
+    /// on the first owner that still has none.
+    Enroll(ProfileId),
+}
+
+impl OwnerPinAuthorization {
+    #[must_use]
+    pub fn profile_id(&self) -> &ProfileId {
+        match self {
+            Self::Verified(id) | Self::Enroll(id) => id,
+        }
+    }
+
+    /// Commits a pending first-time enrollment. A verified
+    /// authorization has nothing to commit. Enrollment targets the
+    /// first current owner: the guarded edit may have reshuffled
+    /// owners, and if any owner gained a PIN meanwhile there is
+    /// nothing left to enroll.
+    pub async fn commit(&self, pin: &str) -> Result<(), ProfileError> {
+        if matches!(self, Self::Verified(_)) {
+            return Ok(());
+        }
+        validate_pin(pin)?;
+        let owners = list_profiles()
+            .await?
+            .into_iter()
+            .filter(|profile| profile.role == ProfileRole::Owner)
+            .collect::<Vec<_>>();
+        if owners.iter().any(|owner| owner.has_pin) {
+            return Ok(());
+        }
+        let owner = owners.first().ok_or(ProfileError::LastOwner)?;
+        set_pin(&owner.id, pin).await
+    }
+}
+
+/// Authorizes `pin` as an owner PIN without committing a first-time
+/// enrollment side effect. See [`OwnerPinAuthorization`].
+pub async fn authorize_owner_pin_deferred(
     pin: &str,
     limiter: &PinAttemptLimiter,
-) -> Result<ProfileId, ProfileError> {
+) -> Result<OwnerPinAuthorization, ProfileError> {
     validate_pin(pin)?;
     let owners = list_profiles()
         .await?
@@ -377,20 +616,28 @@ pub async fn authorize_owner_pin(
         .collect::<Vec<_>>();
     if protected.is_empty() {
         let owner = owners.first().ok_or(ProfileError::LastOwner)?;
-        set_pin(&owner.id, pin).await?;
-        verify_pin(&owner.id, pin, limiter).await?;
-        return Ok(owner.id.clone());
+        return Ok(OwnerPinAuthorization::Enroll(owner.id.clone()));
     }
     let mut rate_limit = None;
     for owner in protected {
         match verify_pin(&owner.id, pin, limiter).await {
-            Ok(()) => return Ok(owner.id.clone()),
+            Ok(()) => return Ok(OwnerPinAuthorization::Verified(owner.id.clone())),
             Err(error @ ProfileError::PinRateLimited(_)) => rate_limit = Some(error),
-            Err(ProfileError::IncorrectPin) | Err(ProfileError::InvalidPin) => {}
+            Err(ProfileError::IncorrectPin | ProfileError::InvalidPin) => {}
             Err(error) => return Err(error),
         }
     }
     Err(rate_limit.unwrap_or(ProfileError::IncorrectPin))
+}
+
+pub async fn authorize_owner_pin(
+    pin: &str,
+    limiter: &PinAttemptLimiter,
+) -> Result<ProfileId, ProfileError> {
+    let authorization = authorize_owner_pin_deferred(pin, limiter).await?;
+    let profile_id = authorization.profile_id().clone();
+    authorization.commit(pin).await?;
+    Ok(profile_id)
 }
 
 pub async fn set_pin(profile_id: &ProfileId, pin: &str) -> Result<(), ProfileError> {
@@ -486,6 +733,14 @@ fn validate_pin(pin: &str) -> Result<(), ProfileError> {
     }
 }
 
+fn hash_pin(pin: &str) -> Result<String, ProfileError> {
+    validate_pin(pin)?;
+    Argon2::default()
+        .hash_password(pin.as_bytes())
+        .map(|hash| hash.to_string())
+        .map_err(|_| ProfileError::InvalidPin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +766,13 @@ mod tests {
         assert_eq!(validate_pin("123"), Err(ProfileError::InvalidPin));
         assert_eq!(validate_pin("12a4"), Err(ProfileError::InvalidPin));
         assert_eq!(validate_pin("1234"), Ok(()));
+    }
+
+    #[test]
+    fn profile_edit_validation_rejects_an_invalid_replacement_pin() {
+        assert_eq!(
+            validate_profile_edit("Family", ProfilePinUpdate::Set("12a4")),
+            Err(ProfileError::InvalidPin)
+        );
     }
 }

@@ -30,14 +30,21 @@ use crate::hwaccel::HwAccelConfig;
 
 // HLS config optimized for browser playback
 // Native clients use direct streaming, so HLS is browser-only
+/// HLS transcoding and playlist generation configuration.
 #[derive(Debug, Clone)]
 pub struct TranscodeConfig {
-    pub segment_duration: f64,          // 4.0 seconds (HLS V2 optimization)
-    pub video_bitrate: String,          // "15M"
-    pub audio_bitrate: String,          // "256k"
-    pub gop_frames: u32,                // 96 frames (4s @ 24fps)
-    pub hwaccel: Option<HwAccelConfig>, // Hardware acceleration config
-    pub is_high_bit_depth: bool,        // Input video has high bit depth (10-bit/12-bit)
+    /// Target segment duration in seconds (typically `4.0`).
+    pub segment_duration: f64,
+    /// Target video bitrate string (e.g., `"15M"`).
+    pub video_bitrate: String,
+    /// Target audio bitrate string (e.g., `"256k"`).
+    pub audio_bitrate: String,
+    /// Keyframe interval in frames.
+    pub gop_frames: u32,
+    /// Selected hardware acceleration configuration, if any.
+    pub hwaccel: Option<HwAccelConfig>,
+    /// Whether the input video uses 10-bit/12-bit color depth.
+    pub is_high_bit_depth: bool,
 }
 
 impl Default for TranscodeConfig {
@@ -59,7 +66,7 @@ impl TranscodeConfig {
         Self::default()
     }
 
-    /// Create config with hardware acceleration based on available encoders and transcode_profile
+    /// Create config with hardware acceleration based on available encoders and `transcode_profile`
     pub fn with_hwaccel(available_hwaccels: &[String], transcode_profile: Option<&str>) -> Self {
         let hwaccel = HwAccelConfig::from_transcode_profile(available_hwaccels, transcode_profile);
         tracing::info!(
@@ -73,12 +80,14 @@ impl TranscodeConfig {
         }
     }
 
+    /// Returns `true` if a hardware video encoder is configured.
     pub fn uses_hardware_encoder(&self) -> bool {
         self.hwaccel
             .as_ref()
             .is_some_and(super::hwaccel::HwAccelConfig::is_hardware)
     }
 
+    /// Switches this configuration to the software `libx264` fallback encoder.
     pub fn force_software_encoder(&mut self, reason: &str) {
         if let Some(hw) = self.hwaccel.as_ref()
             && hw.is_hardware()
@@ -94,31 +103,49 @@ impl TranscodeConfig {
     }
 }
 
+/// Elementary stream metadata parsed from `ffmpeg` probe output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoStream {
+    /// Zero-based stream index within the container.
     pub index: usize,
-    pub codec_type: String, // "video" or "audio"
-    pub codec_name: String, // "h264", "aac", etc.
+    /// Stream type (`"video"` or `"audio"`).
+    pub codec_type: String,
+    /// Codec name (e.g., `"h264"`, `"aac"`).
+    pub codec_name: String,
+    /// Video width in pixels.
     pub width: Option<u32>,
+    /// Video height in pixels.
     pub height: Option<u32>,
+    /// Audio channel count.
     pub channels: Option<u8>,
+    /// Stream bitrate in bits per second.
     pub bitrate: Option<u64>,
+    /// Frame rate in frames per second.
     pub fps: Option<f64>,
+    /// ISO language tag, if present.
     pub lang: Option<String>,
+    /// Whether this stream is marked as default.
     pub is_default: bool,
+    /// Codec profile name, if detected.
     pub profile: Option<String>,
+    /// Pixel format name, if detected.
     #[serde(default)]
     pub pix_fmt: Option<String>,
 }
 
+/// Media container and stream summary produced by [`HlsEngine::probe_video`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeResult {
-    pub duration: f64, // seconds
+    /// Total media duration in seconds.
+    pub duration: f64,
+    /// Detected container format name.
     pub container: String,
+    /// Discovered video and audio streams.
     pub streams: Vec<VideoStream>,
 }
 
 impl VideoStream {
+    /// Returns `true` if this video stream uses a 10-bit or 12-bit format/profile.
     pub fn is_high_bit_depth_video(&self) -> bool {
         if self.codec_type != "video" {
             return false;
@@ -135,12 +162,14 @@ impl VideoStream {
 }
 
 impl ProbeResult {
+    /// Returns `true` if any discovered video stream is high bit depth.
     pub fn has_high_bit_depth_video(&self) -> bool {
         self.streams
             .iter()
             .any(VideoStream::is_high_bit_depth_video)
     }
 
+    /// Returns `true` if the probe found valid duration and at least one media stream.
     pub fn is_hls_ready(&self) -> bool {
         self.duration.is_finite()
             && self.duration > 0.0
@@ -151,11 +180,14 @@ impl ProbeResult {
     }
 }
 
-#[derive(Clone)]
+/// HLS media prober, playlist generator, and `ffmpeg` segment transcoder.
+#[derive(Debug, Clone)]
 pub struct HlsEngine;
 
+/// Guarded `ffmpeg` child process that kills the process on drop.
 #[derive(Debug)]
 pub struct TranscodeProcess {
+    /// Underlying `tokio::process::Child` handle.
     pub inner: tokio::process::Child,
 }
 
@@ -168,17 +200,25 @@ impl Drop for TranscodeProcess {
 }
 
 impl TranscodeProcess {
+    /// Waits for the underlying `ffmpeg` process to exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `std::io::Error` if waiting on the child process fails.
     pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.inner.wait().await
     }
 }
 
+/// Async byte stream reading stdout from a [`TranscodeProcess`].
+#[derive(Debug)]
 pub struct TranscodeStream {
     _process: TranscodeProcess,
     stdout: tokio::process::ChildStdout,
 }
 
 impl TranscodeStream {
+    /// Wraps `process` and takes ownership of its piped stdout.
     pub fn new(mut process: TranscodeProcess) -> Option<Self> {
         let stdout = process.inner.stdout.take()?;
         Some(Self {
@@ -199,6 +239,11 @@ impl AsyncRead for TranscodeStream {
 }
 
 impl HlsEngine {
+    /// Probes `file_path` with `ffmpeg` using progressive startup budgets.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if spawning `ffmpeg` or reading its output fails.
     pub async fn probe_video(file_path: &str) -> Result<ProbeResult> {
         // Start with a tiny probe budget so startup can happen quickly, then retry only
         // when the first pass does not reveal enough metadata.
@@ -348,14 +393,26 @@ impl HlsEngine {
         })
     }
 
+    /// Splits `duration` (in seconds) into `(start, segment_duration)` pairs.
     pub fn get_segments(duration: f64) -> Vec<(f64, f64)> {
         // Longer segments (4.0s) reduce overhead and improve stability
         // Matched HLS V2 implementation
         let segment_duration = 4.0;
-        let count = (duration / segment_duration).ceil() as usize;
+        let count = if duration.is_finite() && duration > 0.0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::as_conversions,
+                reason = "Media duration segment count fits in u32"
+            )]
+            let n = (duration / segment_duration).ceil() as u32;
+            n
+        } else {
+            0
+        };
         let mut segments = Vec::new();
         for i in 0..count {
-            let start = i as f64 * segment_duration;
+            let start = f64::from(i) * segment_duration;
             let dur = if start + segment_duration > duration {
                 duration - start
             } else {
@@ -366,6 +423,7 @@ impl HlsEngine {
         segments
     }
 
+    /// Generates the HLS master playlist for the probed streams and subtitles.
     pub fn get_master_playlist(
         probe: &ProbeResult,
         info_hash: &str,
@@ -458,6 +516,7 @@ impl HlsEngine {
         render_playlist(&playlist)
     }
 
+    /// Generates a VOD HLS media playlist for a video or audio track.
     pub fn get_stream_playlist(
         probe: &ProbeResult,
         _stream_idx: usize,
@@ -478,7 +537,16 @@ impl HlsEngine {
         } else {
             let max_duration = segments
                 .iter()
-                .map(|(_, dur)| dur.ceil() as u64)
+                .map(|(_, dur)| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        clippy::as_conversions,
+                        reason = "Segment duration is a small non-negative number of seconds"
+                    )]
+                    let secs = dur.max(0.0).ceil() as u64;
+                    secs
+                })
                 .max()
                 .unwrap_or(4);
 
@@ -491,9 +559,15 @@ impl HlsEngine {
                     } else {
                         format!("{segment_base_url}{i}.ts?{query_str}")
                     };
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::as_conversions,
+                        reason = "m3u8_rs MediaSegment::duration requires f32"
+                    )]
+                    let duration = dur as f32;
                     m3u8_rs::MediaSegment {
                         uri,
-                        duration: dur as f32,
+                        duration,
                         ..Default::default()
                     }
                 })
@@ -512,8 +586,11 @@ impl HlsEngine {
         render_playlist(&m3u8_rs::Playlist::MediaPlaylist(media_playlist))
     }
 
-    /// Transcode video-only segment for HLS V2
-    /// Implements exact logic from ebml_933.js
+    /// Transcodes a video-only HLS V2 segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if spawning the `ffmpeg` process fails.
     pub fn transcode_video_segment(
         input_path: &str,
         start: f64,
@@ -597,70 +674,7 @@ impl HlsEngine {
         cmd.args(["-map", "0:v:0", "-an", "-sn"]);
 
         // Video encoding: use hardware acceleration if configured, else software fallback
-        let is_hw_encoder = config
-            .hwaccel
-            .as_ref()
-            .is_some_and(super::hwaccel::HwAccelConfig::is_hardware);
-
-        if let Some(ref hw) = config.hwaccel {
-            // Encoder (hwaccel flags already added before -i)
-            cmd.args(["-c:v", &hw.encoder]);
-
-            // Encoder-specific extra args (preset, rc, etc.)
-            for arg in &hw.extra_args {
-                cmd.arg(arg);
-            }
-
-            // For software encoders, add video filter and profile settings
-            if hw.is_hardware() {
-                // Hardware encoder: force a compatible 8-bit format for high bit depth inputs
-                if config.is_high_bit_depth {
-                    let pix_fmt = hw.pix_fmt.as_deref().unwrap_or("nv12");
-                    cmd.arg("-pix_fmt").arg(pix_fmt);
-                } else if let Some(ref pix_fmt) = hw.pix_fmt {
-                    cmd.arg("-pix_fmt").arg(pix_fmt);
-                }
-            } else {
-                let pix_fmt = hw.pix_fmt.as_deref().unwrap_or("yuv420p");
-                let filter = software_video_filter(pix_fmt);
-                cmd.arg("-vf").arg(&filter);
-                cmd.args(["-profile:v", "high", "-level", "51"]);
-                tracing::info!(
-                    threads = %threads,
-                    filter = %filter,
-                    "Configured low-impact software HLS video transcode"
-                );
-            }
-        } else {
-            // Default software encoding fallback
-            let filter = software_video_filter("yuv420p");
-            cmd.arg("-vf").arg(&filter);
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset:v",
-                "veryfast",
-                "-profile:v",
-                "high",
-                "-tune:v",
-                "zerolatency",
-                "-level",
-                "51",
-            ]);
-            tracing::info!(
-                threads = %threads,
-                filter = %filter,
-                "Configured low-impact software HLS video transcode"
-            );
-        }
-
-        // Fixed GOP for HLS V2 segment alignment
-        // Note: sc_threshold only works with software encoders
-        let gop = config.gop_frames.to_string();
-        if !is_hw_encoder {
-            cmd.args(["-sc_threshold", "0"]);
-        }
-        cmd.args(["-g", &gop, "-keyint_min", &gop]);
+        configure_video_encoder_args(&mut cmd, config, &threads);
 
         // Bitrate control (can be scaled here if needed, sticking to config for now)
         let video_bitrate_num = config
@@ -678,7 +692,6 @@ impl HlsEngine {
 
         tracing::debug!("FFmpeg video command (HLS V2): {:?}", cmd);
 
-        #[allow(clippy::zombie_processes)]
         let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -703,8 +716,11 @@ impl HlsEngine {
         Ok(TranscodeProcess { inner: child })
     }
 
-    /// Transcode audio-only segment for HLS V2
-    /// Implements exact logic from ebml_933.js
+    /// Transcodes an audio-only HLS V2 segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if spawning the `ffmpeg` process fails.
     pub fn transcode_audio_segment(
         input_path: &str,
         start: f64,
@@ -779,7 +795,6 @@ impl HlsEngine {
 
         tracing::debug!("FFmpeg audio command (HLS V2): {:?}", cmd);
 
-        #[allow(clippy::zombie_processes)]
         let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -890,6 +905,69 @@ fn render_playlist(playlist: &m3u8_rs::Playlist) -> String {
     String::from_utf8(out).expect("m3u8-rs writes valid UTF-8")
 }
 
+fn configure_video_encoder_args(
+    cmd: &mut tokio::process::Command,
+    config: &TranscodeConfig,
+    threads: &str,
+) {
+    let is_hw_encoder = config
+        .hwaccel
+        .as_ref()
+        .is_some_and(super::hwaccel::HwAccelConfig::is_hardware);
+
+    if let Some(ref hw) = config.hwaccel {
+        cmd.args(["-c:v", &hw.encoder]);
+        for arg in &hw.extra_args {
+            cmd.arg(arg);
+        }
+
+        if hw.is_hardware() {
+            if config.is_high_bit_depth {
+                let pix_fmt = hw.pix_fmt.as_deref().unwrap_or("nv12");
+                cmd.arg("-pix_fmt").arg(pix_fmt);
+            } else if let Some(ref pix_fmt) = hw.pix_fmt {
+                cmd.arg("-pix_fmt").arg(pix_fmt);
+            }
+        } else {
+            let pix_fmt = hw.pix_fmt.as_deref().unwrap_or("yuv420p");
+            let filter = software_video_filter(pix_fmt);
+            cmd.arg("-vf").arg(&filter);
+            cmd.args(["-profile:v", "high", "-level", "51"]);
+            tracing::info!(
+                threads = %threads,
+                filter = %filter,
+                "Configured low-impact software HLS video transcode"
+            );
+        }
+    } else {
+        let filter = software_video_filter("yuv420p");
+        cmd.arg("-vf").arg(&filter);
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-preset:v",
+            "veryfast",
+            "-profile:v",
+            "high",
+            "-tune:v",
+            "zerolatency",
+            "-level",
+            "51",
+        ]);
+        tracing::info!(
+            threads = %threads,
+            filter = %filter,
+            "Configured low-impact software HLS video transcode"
+        );
+    }
+
+    let gop = config.gop_frames.to_string();
+    if !is_hw_encoder {
+        cmd.args(["-sc_threshold", "0"]);
+    }
+    cmd.args(["-g", &gop, "-keyint_min", &gop]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -990,7 +1068,7 @@ mod tests {
         assert_eq!(parsed.version, Some(3));
         assert!(parsed.end_list);
         assert_eq!(parsed.playlist_type, Some(m3u8_rs::MediaPlaylistType::Vod));
-        assert!(!parsed.segments.is_empty());
+        assert_ne!(parsed.segments, Vec::<m3u8_rs::MediaSegment>::new());
 
         let empty_probe = ProbeResult {
             duration: 0.0,

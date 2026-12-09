@@ -54,10 +54,10 @@ STDMETHODIMP RustExtractCallback::GetStream(UInt32 index, ISequentialOutStream *
     // Create output stream wrapping our Rust writer
     RustOutStream *stream = new RustOutStream(rust_callback_ptr);
     if (!stream) return E_OUTOFMEMORY;
-    
+
     CMyComPtr<ISequentialOutStream> streamPtr = stream;
     *outStream = streamPtr.Detach();
-    
+
     return S_OK;
 }
 STDMETHODIMP RustExtractCallback::PrepareOperation(Int32 /*askExtractMode*/) Z7_COM7F_E { return S_OK; }
@@ -68,20 +68,20 @@ STDMETHODIMP RustExtractCallback::CryptoGetTextPassword(BSTR * /*password*/) Z7_
 SevenZArchive* OpenArchive(void* rust_reader_ptr) {
     RustInStream* stream = new RustInStream(rust_reader_ptr);
     if (!stream) return nullptr;
-    
+
     // NArchive::N7z::CHandler is the 7z implementation
     NArchive::N7z::CHandler *specHandler = new NArchive::N7z::CHandler;
     CMyComPtr<IInArchive> archive = specHandler;
-    
+
     const UInt64 scanSize = 1 << 23; // default
-    
+
     // Open
     // We casts stream to IInStream*
     if (archive->Open(stream, &scanSize, NULL) != S_OK) {
         // Failed
-        return nullptr; 
+        return nullptr;
     }
-    
+
     SevenZArchive* wrapper = new SevenZArchive();
     wrapper->archive = archive;
     wrapper->fileStream = stream; // Keep reference
@@ -97,12 +97,12 @@ void CloseArchive(SevenZArchive* arch) {
 
 int ExtractEntry(SevenZArchive* arch, unsigned int index, void* rust_callback_ptr) {
     if (!arch || !arch->archive) return -1;
-    
+
     const UInt32 indices[] = { index };
-    
+
     RustExtractCallback* cb = new RustExtractCallback(rust_callback_ptr, index);
     CMyComPtr<IArchiveExtractCallback> cbPtr = cb;
-    
+
     return arch->archive->Extract(indices, 1, 0, cb);
 }
 
@@ -118,13 +118,13 @@ char* GetArchiveItemName(SevenZArchive* arch, unsigned int index) {
     NWindows::NCOM::CPropVariant prop;
     if (arch->archive->GetProperty(index, kpidPath, &prop) != S_OK) return nullptr;
     if (prop.vt != VT_BSTR) return nullptr;
-    
+
     // Convert BSTR (UTF-16) to UTF-8 without std::wstring
     if (!prop.bstrVal) return nullptr;
-    
+
     AString utf8Name = UnicodeStringToMultiByte(prop.bstrVal, CP_UTF8);
     int size_needed = utf8Name.Len() + 1;
-    
+
     char* str = (char*)malloc(size_needed);
     std::memcpy(str, (const char*)utf8Name, size_needed);
     return str;
@@ -154,7 +154,7 @@ unsigned long long GetArchiveItemSize(SevenZArchive* arch, unsigned int index) {
 
 int GetArchiveItemIndex(SevenZArchive* arch, const char* name) {
     if (!arch || !arch->archive || !name) return -1;
-    
+
     // Convert UTF-8 name to UTF-16
     UString target = MultiByteToUnicodeString(name, CP_UTF8);
 
@@ -174,4 +174,3 @@ int GetArchiveItemIndex(SevenZArchive* arch, const char* name) {
     }
     return -1;
 }
-

@@ -1,34 +1,45 @@
 #pragma once
 
+#include "BridgeTypes.h"
+
+#include <QImage>
 #include <QObject>
 #include <QString>
-#include <QVariantList>
+#include <QStringList>
+#include <QVector>
 #include <QtQml/qqmlregistration.h>
 
-#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
+
+namespace stremio::bridge {
+struct SessionHandle;
+} // namespace stremio::bridge
 
 namespace stremio::qt {
+
+class StremioImageProvider;
 
 class BridgeClient final : public QObject {
     Q_OBJECT
     QML_ELEMENT
     QML_SINGLETON
 
-    Q_PROPERTY(QString bridgeVersion READ bridgeVersion CONSTANT)
-    Q_PROPERTY(QString rustTarget READ rustTarget CONSTANT)
-    Q_PROPERTY(QString greeting READ greeting CONSTANT)
-    Q_PROPERTY(QString lastPong READ lastPong NOTIFY lastPongChanged)
-    Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
-    Q_PROPERTY(bool loadingUiThreadVerified READ loadingUiThreadVerified NOTIFY loadingChanged)
-    Q_PROPERTY(bool sessionReady READ sessionReady NOTIFY sessionStateChanged)
-    Q_PROPERTY(bool sessionShutDown READ sessionShutDown NOTIFY sessionStateChanged)
-    Q_PROPERTY(QString sessionStatus READ sessionStatus NOTIFY sessionStateChanged)
-    Q_PROPERTY(QString sessionError READ sessionError NOTIFY sessionStateChanged)
-    Q_PROPERTY(bool profilePickerOpen READ profilePickerOpen NOTIFY profilePickerChanged)
-    Q_PROPERTY(QString profilePickerError READ profilePickerError NOTIFY profilePickerChanged)
-    Q_PROPERTY(QVariantList localProfiles READ localProfiles NOTIFY localProfilesChanged)
-    Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY localProfilesChanged)
+    Q_PROPERTY(QString bridgeVersion READ bridgeVersion CONSTANT FINAL)
+    Q_PROPERTY(QString rustTarget READ rustTarget CONSTANT FINAL)
+    Q_PROPERTY(QString greeting READ greeting CONSTANT FINAL)
+    Q_PROPERTY(QString lastPong READ lastPong NOTIFY lastPongChanged FINAL)
+    Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged FINAL)
+    Q_PROPERTY(bool loadingUiThreadVerified READ loadingUiThreadVerified NOTIFY loadingChanged FINAL)
+    Q_PROPERTY(bool sessionReady READ sessionReady NOTIFY sessionStateChanged FINAL)
+    Q_PROPERTY(bool sessionShutDown READ sessionShutDown NOTIFY sessionStateChanged FINAL)
+    Q_PROPERTY(QString sessionStatus READ sessionStatus NOTIFY sessionStateChanged FINAL)
+    Q_PROPERTY(QString sessionError READ sessionError NOTIFY sessionStateChanged FINAL)
+    Q_PROPERTY(QString globalError READ globalError NOTIFY globalErrorChanged FINAL)
+    Q_PROPERTY(QString serverUrl READ serverUrl NOTIFY serverStatusChanged FINAL)
+    Q_PROPERTY(QString serverStatus READ serverStatus NOTIFY serverStatusChanged FINAL)
 
 public:
     explicit BridgeClient(QObject* parent = nullptr);
@@ -44,29 +55,157 @@ public:
     bool sessionShutDown() const;
     QString sessionStatus() const;
     QString sessionError() const;
-    bool profilePickerOpen() const;
-    QString profilePickerError() const;
-    QVariantList localProfiles() const;
-    QString selectedProfileId() const;
+    QString globalError() const;
+    QString serverUrl() const;
+    QString serverStatus() const;
 
     Q_INVOKABLE QString ping(const QString& message);
     Q_INVOKABLE void startSession();
-    Q_INVOKABLE void selectProfile(const QString& profileId, const QString& pin);
     Q_INVOKABLE void shutdownSession();
+    Q_INVOKABLE void clearGlobalError();
+    Q_INVOKABLE void openExternalUrl(const QString& url);
+    Q_INVOKABLE void playClipboardUrl();
+    Q_INVOKABLE void dispatchFocusSync();
+    Q_INVOKABLE void syncNow();
+    Q_INVOKABLE void setLogicalWidth(float width);
+
+    // Internal C++ collaboration APIs for sibling controllers and providers.
+    void setImageProvider(StremioImageProvider* provider);
+    bool requestImageAsync(std::uint64_t requestId, const QString& url);
+    bool withSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
+    bool withActiveSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
+    bool copyTextToClipboard(const QString& text) const;
+
+    void replayProfilesState() const;
+    void replayAuthState() const;
+    void replayNavigationState() const;
+    std::optional<NavigationSnapshotState> lastNavigation() const;
+    void replayBoardState() const;
+    void replayDiscoverState() const;
+    void replayLibraryState() const;
+    void replayCalendarState() const;
+    void replayDetailsState() const;
+    void replaySearchState() const;
+    void replayAddonsState() const;
 
 signals:
     void lastPongChanged();
     void loadingChanged();
     void sessionStateChanged();
-    void profilePickerChanged();
-    void localProfilesChanged();
+    void globalErrorChanged();
+    void serverStatusChanged();
+    void showWindowRequested();
+
+    // Forwarded Rust events consumed by focused controllers/models.
+    void localProfilesUpdated(const QVector<stremio::qt::ProfileEntry>& profiles, const QString& selectedId);
+    void profilePickerStateUpdated(bool open, const QString& error);
+    void profileManagerMessageReceived(const QString& message);
+    void profileSwitchedCleanup();
+
+    void authUpdated(const stremio::qt::AuthState& state);
+    void authLoadingChanged(bool loading);
+    void authErrorReceived(const QString& error);
+    void guestLoginActivated();
+    void loggedOut();
+    void dataExportSynced(bool loading, int state, const QString& detail);
+
+    void navigationChanged(const stremio::qt::NavigationSnapshotState& state);
+    void selectTabRequested(int tab);
+
+    void boardSynced(const stremio::qt::BoardSyncState& state);
+
+    void discoverSynced(const stremio::qt::DiscoverSyncState& state);
+    void discoverHasNextPageChanged(bool hasNextPage);
+    void discoverResetScroll();
+
+    void librarySynced(const stremio::qt::LibrarySyncState& state);
+    void libraryMetaUpdated(bool hasNextPage, bool authenticated);
+    void libraryContinueWatchingModeChanged(bool enabled);
+    void libraryResetScroll();
+    void selectLibraryContinueWatchingRequested();
+
+    void calendarLoadingChanged(bool loading);
+    void calendarSynced(const stremio::qt::CalendarSyncState& state);
+
+    void detailsLoadingChanged(bool loading);
+    void detailsSynced(const stremio::qt::DetailsSyncState& state);
+    void detailsLibraryFlagsUpdated(bool isInLibrary, bool isWatched, bool notificationsEnabled);
+    void detailsActiveSeasonChanged(int season);
+    void detailsTrailerIdUpdated(const QString& selectionId);
+    void streamsSynced(const QVector<stremio::qt::StreamEntry>& streams, const QStringList& providers);
+    void detailsStreamLoadingCountChanged(int count);
+    void rankingSettingsUpdated(const QString& mode, bool showFiltered);
+    void ratingsCleared();
+    void ratingsUpdated(const stremio::qt::RatingsEntry& ratings);
+    void playerOpening(const stremio::qt::PlayerOpeningEntry& data);
+
+    void searchLocalSynced(const QVector<stremio::qt::SearchSuggestionEntry>& suggestions);
+    void searchSubmitted(const QString& query);
+    void searchResultsSynced(const stremio::qt::SearchResultsSyncState& state);
+
+    void addonsSynced(const stremio::qt::AddonsSyncState& state);
+    void addonDetailsSynced(const stremio::qt::AddonDetailsSyncState& state);
+    void openAddonDetailsRequested(const QString& transportUrl);
+    void communityAddonsLoading();
+    void communityAddonsLoaded(const QVector<stremio::qt::AddonItemEntry>& items, bool hasNextPage, bool append,
+                               std::uint64_t revision);
+    void communityAddonsUnavailable(const QString& message, std::uint64_t revision);
+    void communityAdultUnlocked();
 
 private:
-    void handleRustLoading(std::size_t receiver, bool loading);
-    void handleRustSessionStarted(std::size_t receiver, bool ok, const QString& error);
-    void handleRustLocalProfilesUpdated(std::size_t receiver, const QVariantList& profiles, const QString& selectedId);
-    void handleRustProfilePickerState(std::size_t receiver, bool open, const QString& error);
+    void handleRustLoading(bool loading);
+    void handleRustSessionStarted(bool ok, const QString& error);
     void handleRustQuit();
+    void handleRustShowWindow();
+    void handleRustErrorMessage(const QString& message, bool isCoreError);
+    void handleRustServerStatus(const QString& url, const QString& status);
+    void handleRustProfileSwitchedCleanup();
+    void handleRustSelectTab(int tab);
+    void handleRustLocalProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId);
+    void handleRustProfilePickerState(bool open, const QString& error);
+    void handleRustProfileManagerMessage(const QString& message);
+    void handleRustAuthUpdated(const AuthState& state);
+    void handleRustAuthLoading(bool loading);
+    void handleRustAuthError(const QString& error);
+    void handleRustGuestLogin();
+    void handleRustLoggedOut();
+    void handleRustDataExportSynced(bool loading, int state, const QString& detail);
+    void handleRustNavigationChanged(const NavigationSnapshotState& state);
+    void handleRustBoardSynced(const BoardSyncState& state);
+    void handleRustDiscoverSynced(const DiscoverSyncState& state);
+    void handleRustDiscoverHasNextPage(bool hasNextPage);
+    void handleRustDiscoverResetScroll();
+    void handleRustLibrarySynced(const LibrarySyncState& state);
+    void handleRustLibraryMeta(bool hasNextPage, bool authenticated);
+    void handleRustLibraryContinueWatchingMode(bool enabled);
+    void handleRustLibraryResetScroll();
+    void handleRustSelectLibraryContinueWatching();
+    void handleRustCalendarLoading(bool loading);
+    void handleRustCalendarSynced(const CalendarSyncState& state);
+    void handleRustDetailsLoading(bool loading);
+    void handleRustDetailsSynced(const DetailsSyncState& state);
+    void handleRustDetailsLibraryFlags(bool isInLibrary, bool isWatched, bool notificationsEnabled);
+    void handleRustDetailsActiveSeason(int season);
+    void handleRustDetailsTrailerId(const QString& selectionId);
+    void handleRustStreamsSynced(const QVector<StreamEntry>& streams, const QStringList& providers);
+    void handleRustDetailsStreamLoadingCount(int count);
+    void handleRustRankingSettings(const QString& mode, bool showFiltered);
+    void handleRustRatingsCleared();
+    void handleRustRatingsUpdated(const RatingsEntry& ratings);
+    void handleRustPlayerOpening(const PlayerOpeningEntry& data);
+    void handleRustSearchLocalSynced(const QVector<SearchSuggestionEntry>& suggestions);
+    void handleRustSearchSubmitted(const QString& query);
+    void handleRustSearchResultsSynced(const SearchResultsSyncState& state);
+    void handleRustAddonsSynced(const AddonsSyncState& state);
+    void handleRustAddonDetailsSynced(const AddonDetailsSyncState& state);
+    void handleRustOpenAddonDetails(const QString& transportUrl);
+    void handleRustCommunityAddonsLoading();
+    void handleRustCommunityAddonsLoaded(const QVector<AddonItemEntry>& items, bool hasNextPage, bool append,
+                                         std::uint64_t revision);
+    void handleRustCommunityAddonsUnavailable(const QString& message, std::uint64_t revision);
+    void handleRustCommunityAdultUnlocked();
+    void handleRustImageFetched(std::uint64_t requestId, bool ok, std::uint32_t width, std::uint32_t height,
+                                const QByteArray& rgba, const QString& error);
 
     struct Impl;
     std::unique_ptr<Impl> m_impl;
@@ -79,12 +218,19 @@ private:
     bool m_loadingUiThreadVerified = false;
     bool m_sessionReady = false;
     bool m_sessionShutDown = false;
+    // Guarded by m_impl->sessionMutex: set before startSession emits
+    // state signals, so a direct-connected reentrant start/shutdown
+    // handler cannot slip past the "no session yet" check.
+    bool m_sessionStarting = false;
+    bool m_startCancelled = false;
+    // Retained across sessions so each fresh callback gate can be
+    // initialized with the provider the app registered.
+    StremioImageProvider* m_imageProvider = nullptr;
     QString m_sessionStatus;
     QString m_sessionError;
-    bool m_profilePickerOpen = false;
-    QString m_profilePickerError;
-    QVariantList m_localProfiles;
-    QString m_selectedProfileId;
+    QString m_globalError;
+    QString m_serverUrl;
+    QString m_serverStatus;
 
     friend struct CallbackAccess;
 };

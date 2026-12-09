@@ -1,9 +1,9 @@
 //! Build script for async-rar
 //!
-//! Compiles the UnRAR C++ library and generates autocxx bindings.
+//! Compiles the `UnRAR` C++ library and generates `autocxx` bindings.
 //! Supports Windows, Linux, and macOS.
 //!
-//! UnRAR has complex include dependencies between cpp files, so we use
+//! `UnRAR` has complex include dependencies between cpp files, so we use
 //! a "unity build" approach with a single source file that includes
 //! everything in the correct order.
 
@@ -11,7 +11,8 @@
     clippy::unwrap_used,
     clippy::undocumented_unsafe_blocks,
     clippy::uninlined_format_args,
-    clippy::format_push_string
+    clippy::format_push_string,
+    reason = "Build script uses simple formatting and panics on toolchain discovery failure"
 )]
 
 use std::env;

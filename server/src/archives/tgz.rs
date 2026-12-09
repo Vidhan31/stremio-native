@@ -73,7 +73,7 @@ impl ArchiveReader for TgzHandler {
                 // Clone sync writer
                 let mut sync_writer = writer
                     .try_clone_sync()
-                    .map_err(|e| anyhow!("Failed to clone writer: {}", e))?;
+                    .map_err(|e| anyhow!("Failed to clone writer: {e}"))?;
 
                 // We iterate. This is slow for large TGZ but it's the only way.
                 for entry in archive.entries()? {

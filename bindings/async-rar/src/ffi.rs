@@ -1,15 +1,17 @@
-//! FFI bindings for UnRAR library using autocxx
+//! FFI bindings for `UnRAR` library using `autocxx`.
+//!
+//! This module generates Rust bindings from the `UnRAR` C++ headers.
 
 #![allow(
+    dead_code,
+    unsafe_op_in_unsafe_fn,
+    unused_imports,
     clippy::module_inception,
     clippy::upper_case_acronyms,
-    clippy::undocumented_unsafe_blocks
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "Generated autocxx FFI bindings and C ABI constants"
 )]
-#![allow(dead_code)]
-#![allow(unsafe_op_in_unsafe_fn)]
-#![allow(unused_imports)]
-//!
-//! This module generates Rust bindings from the UnRAR C++ headers.
 
 use autocxx::prelude::*;
 

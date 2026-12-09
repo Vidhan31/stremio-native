@@ -44,7 +44,7 @@ pub(crate) fn scan_background(root: String, index: LocalIndex, client: Client) -
                                 }
 
                                 let item = IndexItem {
-                                    id: format!("bt:{}", info_hash),
+                                    id: format!("bt:{info_hash}"),
                                     imdb_id: meta.imdb_id.clone(),
                                     metadata: meta,
                                     path: format!("torrent:{}", file.path),
@@ -77,7 +77,7 @@ pub(crate) fn scan_background(root: String, index: LocalIndex, client: Client) -
                             }
 
                             let id = if let Some(ref imdb) = meta.imdb_id {
-                                format!("local:{}", imdb)
+                                format!("local:{imdb}")
                             } else {
                                 String::new()
                             };
@@ -105,7 +105,7 @@ pub(crate) fn scan_background(root: String, index: LocalIndex, client: Client) -
 
                 // Allow insert() to handle local file ID generation (or set explicit local:imdb)
                 let id = if let Some(ref imdb) = meta.imdb_id {
-                    format!("local:{}", imdb)
+                    format!("local:{imdb}")
                 } else {
                     String::new() // fallback in insert
                 };

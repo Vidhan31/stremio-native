@@ -9,6 +9,12 @@ fn hex(color: RgbaColor) -> String {
     )
 }
 
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the alpha factor is clamped, scaled, and rounded to the u8 channel range"
+)]
 const fn with_alpha_factor(color: RgbaColor, factor: f32) -> RgbaColor {
     let alpha = (factor.clamp(0.0, 1.0) * 255.0).round() as u8;
     RgbaColor {
@@ -84,7 +90,7 @@ fn assign(theme: &mut ThemeConfig, key: &str, value: RgbaColor) -> bool {
         "background" => theme.background = encoded,
         "secondary_background" => theme.secondary_background = encoded,
         "card_background" => {
-            theme.modal_background = encoded.clone();
+            encoded.clone_into(&mut theme.modal_background);
             theme.card_background = encoded;
         }
         "card_border" => theme.card_border = encoded,
@@ -99,7 +105,7 @@ fn assign(theme: &mut ThemeConfig, key: &str, value: RgbaColor) -> bool {
         "text_secondary" => theme.text_secondary = encoded,
         "text_muted" => theme.text_muted = encoded,
         "overlay" => {
-            theme.overlay = encoded.clone();
+            encoded.clone_into(&mut theme.overlay);
             theme.control_background = encoded;
         }
         "divider" => theme.divider = encoded,

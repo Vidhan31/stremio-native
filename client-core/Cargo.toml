@@ -9,7 +9,6 @@ license = "GPL-3.0-only"
 stremio-core.workspace = true
 stream-server.workspace = true
 core-env = { path = "../core-env" }
-playback-mpv = { path = "../playback-mpv" }
 server-connector = { path = "../server-connector" }
 credential-store = { path = "../credential-store" }
 debrid = { path = "../debrid" }

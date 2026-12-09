@@ -4,12 +4,12 @@
 //! Supports OS-specific hardware encoders with automatic detection and fallback:
 //! - Windows: NVENC (NVIDIA), QSV (Intel)
 //! - Linux: NVENC, VAAPI, QSV, V4L2M2M
-//! - macOS: VideoToolbox
+//! - macOS: `VideoToolbox`
 
 /// Hardware encoder configuration
 #[derive(Debug, Clone)]
 pub struct HwAccelConfig {
-    /// Encoder name (e.g., "h264_nvenc", "libx264")
+    /// Encoder name (e.g., "`h264_nvenc`", "libx264")
     pub encoder: String,
     /// Hardware acceleration method (e.g., "cuda", "qsv", "vaapi")
     pub hwaccel: Option<String>,
@@ -28,146 +28,62 @@ impl Default for HwAccelConfig {
 }
 
 impl HwAccelConfig {
-    /// Select encoder based on transcode_profile setting
+    /// Select encoder based on `transcode_profile` setting
     ///
     /// # Arguments
-    /// * `available` - List of available hardware accelerators from probe_hwaccel()
+    /// * `available` - List of available hardware accelerators from `probe_hwaccel()`
     /// * `transcode_profile` - User's transcode profile setting (e.g., "hw:nvenc", "sw", "auto")
     ///
     /// # Profile format
     /// - `hw:nvenc` / `hw:nvidia` - NVIDIA NVENC
     /// - `hw:qsv` / `hw:intel` - Intel Quick Sync
     /// - `hw:vaapi` - VAAPI (Linux)
-    /// - `hw:videotoolbox` / `hw:vt` - VideoToolbox (macOS)
+    /// - `hw:videotoolbox` / `hw:vt` - `VideoToolbox` (macOS)
     /// - `hw:v4l2` - V4L2M2M (ARM/Raspberry Pi)
     /// - `sw` / `software` / `cpu` - Software encoding
     /// - `auto` / None - Auto-select best available
+    fn select_named_hardware(available: &[String], hw_type: &str) -> Option<Self> {
+        let (label, encoder_key, builder): (&str, &str, fn() -> Self) = match hw_type {
+            "nvenc" | "nvidia" | "cuda" => ("NVENC", "nvenc", Self::nvenc),
+            "qsv" | "intel" | "quicksync" => ("QSV", "qsv", Self::qsv),
+            "vaapi" => ("VAAPI", "vaapi", Self::vaapi),
+            "videotoolbox" | "vt" | "apple" => ("VideoToolbox", "videotoolbox", Self::videotoolbox),
+            "v4l2" | "v4l2m2m" => ("V4L2M2M", "v4l2m2m", Self::v4l2m2m),
+            _ => return None,
+        };
+        if encoder_listed(available, encoder_key) {
+            Some(builder())
+        } else {
+            tracing::warn!("{label} requested but not available, falling back to software");
+            Some(Self::software())
+        }
+    }
+
+    /// Selects an encoder configuration matching the user's `transcode_profile` setting.
     pub fn from_transcode_profile(available: &[String], transcode_profile: Option<&str>) -> Self {
         let profile = transcode_profile.map(str::to_lowercase);
 
         match profile.as_deref() {
-            // Hardware profiles
             Some(p) if p.starts_with("hw:") => {
                 let hw_type = &p[3..];
-                match hw_type {
-                    "nvenc" | "nvidia" | "cuda" => {
-                        if encoder_listed(available, "nvenc") {
-                            Self::nvenc()
-                        } else {
-                            tracing::warn!(
-                                "NVENC requested but not available, falling back to software"
-                            );
-                            Self::software()
-                        }
-                    }
-                    "qsv" | "intel" | "quicksync" => {
-                        if encoder_listed(available, "qsv") {
-                            Self::qsv()
-                        } else {
-                            tracing::warn!(
-                                "QSV requested but not available, falling back to software"
-                            );
-                            Self::software()
-                        }
-                    }
-                    "vaapi" => {
-                        if encoder_listed(available, "vaapi") {
-                            Self::vaapi()
-                        } else {
-                            tracing::warn!(
-                                "VAAPI requested but not available, falling back to software"
-                            );
-                            Self::software()
-                        }
-                    }
-                    "videotoolbox" | "vt" | "apple" => {
-                        if encoder_listed(available, "videotoolbox") {
-                            Self::videotoolbox()
-                        } else {
-                            tracing::warn!(
-                                "VideoToolbox requested but not available, falling back to software"
-                            );
-                            Self::software()
-                        }
-                    }
-                    "v4l2" | "v4l2m2m" => {
-                        if encoder_listed(available, "v4l2m2m") {
-                            Self::v4l2m2m()
-                        } else {
-                            tracing::warn!(
-                                "V4L2M2M requested but not available, falling back to software"
-                            );
-                            Self::software()
-                        }
-                    }
-                    _ => {
-                        tracing::warn!(
-                            "Unknown hardware profile '{}', falling back to auto",
-                            hw_type
-                        );
-                        Self::auto_select(available)
-                    }
-                }
+                Self::select_named_hardware(available, hw_type).unwrap_or_else(|| {
+                    tracing::warn!("Unknown hardware profile '{hw_type}', falling back to auto");
+                    Self::auto_select(available)
+                })
             }
-            // Software encoding
             Some("sw" | "software" | "cpu") => Self::software(),
-            // Auto-select
             Some("auto") | None => Self::auto_select(available),
-            // Accept bare hardware encoder names (nvenc, qsv, vaapi, etc.)
-            Some("nvenc" | "nvidia" | "cuda") => {
-                if encoder_listed(available, "nvenc") {
-                    Self::nvenc()
-                } else {
-                    tracing::warn!("NVENC requested but not available, falling back to software");
-                    Self::software()
-                }
-            }
-            Some("qsv" | "intel" | "quicksync") => {
-                if encoder_listed(available, "qsv") {
-                    Self::qsv()
-                } else {
-                    tracing::warn!("QSV requested but not available, falling back to software");
-                    Self::software()
-                }
-            }
-            Some("vaapi") => {
-                if encoder_listed(available, "vaapi") {
-                    Self::vaapi()
-                } else {
-                    tracing::warn!("VAAPI requested but not available, falling back to software");
-                    Self::software()
-                }
-            }
-            Some("videotoolbox" | "vt") => {
-                if encoder_listed(available, "videotoolbox") {
-                    Self::videotoolbox()
-                } else {
-                    tracing::warn!(
-                        "VideoToolbox requested but not available, falling back to software"
-                    );
-                    Self::software()
-                }
-            }
-            Some("v4l2" | "v4l2m2m") => {
-                if encoder_listed(available, "v4l2m2m") {
-                    Self::v4l2m2m()
-                } else {
-                    tracing::warn!("V4L2M2M requested but not available, falling back to software");
-                    Self::software()
-                }
-            }
-            // Unknown profile, try auto
-            Some(other) => {
-                tracing::warn!("Unknown transcode profile '{}', using auto", other);
+            Some(other) => Self::select_named_hardware(available, other).unwrap_or_else(|| {
+                tracing::warn!("Unknown transcode profile '{other}', using auto");
                 Self::auto_select(available)
-            }
+            }),
         }
     }
 
     /// Auto-select best available encoder.
     ///
     /// The "available" list can come from `ffmpeg -encoders`, which only proves
-    /// the encoder was compiled into FFmpeg. It does not prove that the local
+    /// the encoder was compiled into `FFmpeg`. It does not prove that the local
     /// GPU, driver, pixel formats, or session limits can actually open it. Auto
     /// mode therefore uses hardware only when the caller marks it as verified.
     /// Explicit profiles such as `hw:nvenc` still opt in to listed encoders.
@@ -245,7 +161,7 @@ impl HwAccelConfig {
         }
     }
 
-    /// VideoToolbox encoder (macOS)
+    /// `VideoToolbox` encoder (macOS)
     pub fn videotoolbox() -> Self {
         Self {
             encoder: "h264_videotoolbox".into(),

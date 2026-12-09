@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tracing::{debug, warn};
 
 /// In-memory cache for downloaded pieces
-/// Key: (info_hash, piece_index)
+/// Key: (`info_hash`, `piece_index`)
 /// Value: Raw piece data
 pub type PieceCache = Cache<(String, i32), Arc<Vec<u8>>>;
 
@@ -29,7 +29,7 @@ pub struct PieceCacheConfig {
 }
 
 impl PieceCacheConfig {
-    /// Create config from EngineCacheConfig
+    /// Create config from `EngineCacheConfig`
     pub fn from_engine_config(
         engine_config: &crate::backend::priorities::EngineCacheConfig,
         cache_path: PathBuf,
@@ -49,25 +49,30 @@ impl PieceCacheConfig {
 }
 
 /// Manages piece caching with memory-first, optional disk persistence
+#[derive(Debug)]
 pub struct PieceCacheManager {
     cache: PieceCache,
     config: PieceCacheConfig,
     /// Track which pieces have been written to disk
     disk_written: Arc<RwLock<HashSet<(String, i32)>>>,
-    /// Track in-flight read_piece requests to avoid duplicates
+    /// Track in-flight `read_piece` requests to avoid duplicates
     pending_requests: RwLock<HashSet<(String, i32)>>,
 }
 
 impl PieceCacheManager {
+    /// Creates a new [`PieceCacheManager`] using `config`.
     pub fn new(config: PieceCacheConfig) -> Self {
         // Moka cache with advanced eviction policies:
         // 1. Size-based: uses weigher with max_capacity for memory limit (if > 0)
         // 2. Time-to-idle: expire entries not accessed for 5 minutes
         // This ensures memory is freed for pieces not being actively streamed
+        let weigher = |_key: &(String, i32), value: &Arc<Vec<u8>>| {
+            u32::try_from(value.len()).unwrap_or(u32::MAX)
+        };
         let cache = if config.max_memory_bytes > 0 {
             // Bounded cache
             Cache::builder()
-                .weigher(|_key: &(String, i32), value: &Arc<Vec<u8>>| value.len() as u32)
+                .weigher(weigher)
                 .max_capacity(config.max_memory_bytes)
                 .time_to_idle(std::time::Duration::from_secs(300)) // 5 minute idle timeout
                 .support_invalidation_closures()
@@ -75,7 +80,7 @@ impl PieceCacheManager {
         } else {
             // Unbounded cache - only TTI eviction
             Cache::builder()
-                .weigher(|_key: &(String, i32), value: &Arc<Vec<u8>>| value.len() as u32)
+                .weigher(weigher)
                 .time_to_idle(std::time::Duration::from_secs(300)) // 5 minute idle timeout
                 .support_invalidation_closures()
                 .build()
@@ -209,7 +214,7 @@ impl PieceCacheManager {
     }
 
     /// Mark a piece as pending (returns false if already pending)
-    /// Used for request coalescing - prevents duplicate read_piece() calls
+    /// Used for request coalescing - prevents duplicate `read_piece()` calls
     pub fn mark_pending(&self, info_hash: &str, piece_idx: i32) -> bool {
         let key = (info_hash.to_lowercase(), piece_idx);
         let mut pending = self.pending_requests.write();

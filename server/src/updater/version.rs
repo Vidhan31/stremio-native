@@ -19,7 +19,7 @@ pub(crate) fn current_version() -> Version {
 /// GitHub tags may use 2, 3 or 4 numeric components:
 ///   - `v0.1`       → `0.1.0`
 ///   - `v0.1.7`     → `0.1.7`
-///   - `v0.1.7.2`   → `0.1.70002`  (patch = major_patch * 10000 + sub_patch)
+///   - `v0.1.7.2`   → `0.1.70002`  (patch = `major_patch` * 10000 + `sub_patch`)
 ///
 /// The 4-component encoding preserves ordering so that
 /// `0.1.7.2 > 0.1.7.1 > 0.1.7 (= 0.1.70000)`.
@@ -67,7 +67,7 @@ pub(crate) fn parse_release_tag(tag: &str) -> Option<Version> {
     }
 }
 
-/// Also encode the local CARGO_PKG_VERSION the same way so that
+/// Also encode the local `CARGO_PKG_VERSION` the same way so that
 /// comparisons against 4-component release tags are correct.
 ///
 /// `current_version()` already returns a valid 3-component semver

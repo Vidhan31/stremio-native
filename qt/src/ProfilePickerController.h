@@ -1,0 +1,88 @@
+#pragma once
+
+#include "BridgeTypes.h"
+#include "ProfileListModel.h"
+
+#include <QObject>
+#include <QPointer>
+#include <QString>
+#include <QtQml/qqmlregistration.h>
+
+class QJSEngine;
+class QQmlEngine;
+
+namespace stremio::qt {
+
+class BridgeClient;
+
+class ProfilePickerController final : public QObject {
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+
+    Q_PROPERTY(bool open READ open NOTIFY stateChanged FINAL)
+    Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY stateChanged FINAL)
+    Q_PROPERTY(QString managerMessage READ managerMessage NOTIFY managerMessageChanged FINAL)
+    Q_PROPERTY(bool managerIsSuccess READ managerIsSuccess NOTIFY managerMessageChanged FINAL)
+    Q_PROPERTY(bool managerIsWarning READ managerIsWarning NOTIFY managerMessageChanged FINAL)
+    Q_PROPERTY(quint64 managerMessageOperationId READ managerMessageOperationId NOTIFY managerMessageChanged FINAL)
+    Q_PROPERTY(quint64 lastSubmittedOperationId READ lastSubmittedOperationId NOTIFY managerOperationChanged FINAL)
+    Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(stremio::qt::ProfileListModel* profiles READ profiles CONSTANT FINAL)
+
+public:
+    explicit ProfilePickerController(BridgeClient* bridge, QObject* parent = nullptr);
+    static ProfilePickerController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
+
+    bool open() const;
+    QString errorMessage() const;
+    QString managerMessage() const;
+    bool managerIsSuccess() const;
+    bool managerIsWarning() const;
+    quint64 managerMessageOperationId() const;
+    quint64 lastSubmittedOperationId() const;
+    QString selectedProfileId() const;
+    QString selectedProfileName() const;
+    ProfileListModel* profiles() const;
+
+    Q_INVOKABLE void openPicker();
+    Q_INVOKABLE void closePicker();
+    Q_INVOKABLE void selectProfile(const QString& profileId, const QString& pin);
+    Q_INVOKABLE void createProfile(const QString& name, const QString& role, const QString& profilePin,
+                                   const QString& ownerPin);
+    Q_INVOKABLE void updateProfile(const QString& profileId, const QString& name, const QString& role,
+                                   const QString& newPin, bool clearPin, const QString& ownerPin);
+    Q_INVOKABLE void deleteProfile(const QString& profileId, const QString& ownerPin);
+    Q_INVOKABLE void clearError();
+    Q_INVOKABLE void clearManagerMessage();
+
+signals:
+    void stateChanged();
+    void profilesChanged();
+    void managerMessageChanged();
+    void managerOperationChanged();
+
+private:
+    quint64 beginManagerOperation();
+    void clearPendingManagerOperation();
+    void handleProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId);
+    void handlePickerState(bool open, const QString& error);
+    void handleManagerMessage(const QString& message);
+
+    QPointer<BridgeClient> m_bridge;
+    ProfileListModel* m_profilesModel = nullptr;
+    QString m_selectedProfileId;
+    QString m_selectedProfileName;
+    bool m_open = false;
+    QString m_errorMessage;
+    QString m_managerMessage;
+    bool m_managerIsSuccess = false;
+    bool m_managerIsWarning = false;
+    quint64 m_nextManagerOperationId = 0;
+    quint64 m_pendingManagerOperationId = 0;
+    quint64 m_managerMessageOperationId = 0;
+    quint64 m_lastSubmittedOperationId = 0;
+};
+
+} // namespace stremio::qt

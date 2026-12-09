@@ -33,6 +33,8 @@ pub enum InstanceStartup {
     Forwarded,
 }
 
+impl_opaque_debug!(PrimaryInstance, InstanceStartup);
+
 #[derive(Default)]
 struct StartupArguments {
     command: Option<String>,
@@ -189,7 +191,7 @@ fn decode_command(value: &str) -> anyhow::Result<AppCommand> {
 async fn read_bounded_line(reader: &mut (impl AsyncBufRead + Unpin)) -> anyhow::Result<String> {
     let mut line = String::new();
     let read = reader
-        .take((MAX_COMMAND_BYTES + 1) as u64)
+        .take(u64::try_from(MAX_COMMAND_BYTES + 1).expect("command size fits in u64"))
         .read_line(&mut line)
         .await?;
     if read == 0 || read > MAX_COMMAND_BYTES || !line.ends_with('\n') {
@@ -221,9 +223,10 @@ mod tests {
     }
 
     #[test]
-    fn instance_protocol_round_trips_open_command() -> anyhow::Result<()> {
+    fn instance_protocol_round_trips_open_command() {
         let command = AppCommand::Open("magnet:?xt=urn:btih:abc".to_owned());
-        assert_eq!(decode_command(&encode_command(&command)?)?, command);
-        Ok(())
+        let encoded = encode_command(&command).expect("command serialization succeeds");
+        let decoded = decode_command(&encoded).expect("command deserialization succeeds");
+        assert_eq!(decoded, command);
     }
 }

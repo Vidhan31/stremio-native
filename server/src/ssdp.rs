@@ -12,6 +12,10 @@ pub struct Device {
     pub address: String,
     pub port: u16,
     #[serde(rename = "type")]
+    #[expect(
+        clippy::struct_field_names,
+        reason = "Field name matches SSDP device_type terminology while serializing as type"
+    )]
     pub device_type: String,
     pub model: Option<String>,
 }

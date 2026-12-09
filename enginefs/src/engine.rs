@@ -22,17 +22,27 @@ type ProbeInflight = HashMap<usize, ProbeCell>;
 type OpensubHashCell = Arc<OnceCell<Result<String, EngineError>>>;
 type OpensubHashInflight = HashMap<usize, OpensubHashCell>;
 
-#[derive(serde::Deserialize, serde::Serialize)]
+/// Parsed season and episode numbers used to match series files in a torrent.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub struct SeriesInfo {
+    /// Season number, if specified.
     pub season: Option<usize>,
+    /// Episode number, if specified.
     pub episode: Option<usize>,
 }
 
+/// Per-torrent streaming state and media inspection coordinator.
+#[derive(Debug)]
 pub struct Engine<H: TorrentHandle> {
+    /// Lowercase hex info hash of the torrent.
     pub info_hash: String,
+    /// Backend torrent handle.
     pub handle: H,
+    /// Unix timestamp (seconds) when this torrent was last accessed.
     pub last_accessed: AtomicU64,
+    /// Count of active open file streams.
     pub active_streams: Arc<AtomicUsize>,
+    /// Cached `ffprobe` results keyed by file index.
     pub probe_cache: Mutex<HashMap<usize, crate::hls::ProbeResult>>,
     probe_inflight: Mutex<ProbeInflight>,
     opensub_hash_cache: Mutex<HashMap<usize, String>>,
@@ -43,6 +53,7 @@ pub struct Engine<H: TorrentHandle> {
 }
 
 impl<H: TorrentHandle> Engine<H> {
+    /// Creates a new [`Engine`] wrapping `handle` for `info_hash`.
     pub fn new_with_handle(handle: H, info_hash: &str) -> Self {
         Self {
             info_hash: info_hash.to_string(),
@@ -57,11 +68,17 @@ impl<H: TorrentHandle> Engine<H> {
         }
     }
 
+    /// Updates the last-accessed timestamp to the current time.
     pub fn touch(&self) {
         self.last_accessed
             .store(crate::now_secs(), Ordering::SeqCst);
     }
 
+    /// Probes the media file at `file_idx` (using cached results when available).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the probe times out or `ffprobe` fails.
     pub async fn get_probe_result(
         &self,
         file_idx: usize,
@@ -198,6 +215,7 @@ impl<H: TorrentHandle> Engine<H> {
         Ok(res)
     }
 
+    /// Finds a file index matching `regex_str` (currently unimplemented).
     pub fn find_file_by_regex(&self, regex_str: &str) -> Option<usize> {
         let _re = Regex::new(regex_str).ok()?;
         // Backend-specific metainfo lookup belongs in the backend layer.
@@ -205,6 +223,7 @@ impl<H: TorrentHandle> Engine<H> {
         None
     }
 
+    /// Heuristically selects the primary media file index in the torrent.
     pub async fn guess_file_index(
         &self,
         series_info: Option<&crate::engine::SeriesInfo>,
@@ -265,6 +284,7 @@ impl<H: TorrentHandle> Engine<H> {
             .map(|(idx, _, _)| idx)
     }
 
+    /// Returns current torrent and active-stream statistics.
     pub async fn get_statistics(&self) -> EngineStats {
         self.touch();
         let mut stats = self.handle.stats().await;
@@ -285,7 +305,13 @@ impl<H: TorrentHandle> Engine<H> {
             // the wanted set again. The per-file fraction is stable across those
             // priority changes (downloaded counts verified pieces in range).
             if file.length > 0 {
-                stats.stream_progress = (file.downloaded as f64 / file.length as f64).min(1.0);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::as_conversions,
+                    reason = "Coarse progress ratio for UI statistics"
+                )]
+                let ratio = file.downloaded as f64 / file.length as f64;
+                stats.stream_progress = ratio.min(1.0);
             }
 
             tracing::debug!(
@@ -306,6 +332,7 @@ impl<H: TorrentHandle> Engine<H> {
         stats
     }
 
+    /// Opens a stream handle for `file_idx` starting at `start_offset`.
     pub async fn get_file(
         self: &Arc<Self>,
         file_idx: usize,
@@ -325,6 +352,7 @@ impl<H: TorrentHandle> Engine<H> {
             .await
     }
 
+    /// Opens a stream handle for `file_idx` with an explicit [`PlaybackIntent`].
     pub async fn get_file_with_intent(
         self: &Arc<Self>,
         file_idx: usize,
@@ -425,6 +453,11 @@ impl<H: TorrentHandle> Engine<H> {
         Some(FileHandle::new(length, name, reader, Arc::clone(self)))
     }
 
+    /// Computes or returns the cached `OpenSubtitles` hash for `file_idx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the file is missing, unreadable, or hashing times out.
     pub async fn get_opensub_hash(self: &Arc<Self>, file_idx: usize) -> EngineResult<String> {
         if !self.handle.manages_playback_lifecycle() {
             return self.calculate_opensub_hash(file_idx).await;
@@ -492,15 +525,15 @@ impl<H: TorrentHandle> Engine<H> {
             EngineError::FileNotFound(format!("File handle {file_idx} unavailable"))
         })?;
 
-        let chunk_size = 65536u64;
-        let head_size = std::cmp::min(file_len, chunk_size);
-        let tail_size = std::cmp::min(file_len, chunk_size);
+        let chunk_size = 65_536_u64;
+        let head_size = usize::try_from(std::cmp::min(file_len, chunk_size)).unwrap_or(65_536);
+        let tail_size = head_size;
 
-        let mut head = vec![0u8; head_size as usize];
+        let mut head = vec![0u8; head_size];
         file.seek(std::io::SeekFrom::Start(0)).await?;
         file.read_exact(&mut head).await?;
 
-        let mut tail = vec![0u8; tail_size as usize];
+        let mut tail = vec![0u8; tail_size];
         let start_pos = file_len.saturating_sub(chunk_size);
         file.seek(std::io::SeekFrom::Start(start_pos)).await?;
         file.read_exact(&mut tail).await?;
@@ -524,6 +557,7 @@ impl<H: TorrentHandle> Engine<H> {
         Ok(format!("{hash:016x}"))
     }
 
+    /// Discovers external and embedded subtitle tracks for the active media file.
     pub async fn find_subtitle_tracks(&self) -> Vec<SubtitleTrack> {
         tracing::info!(
             "[SUBTITLES] find_subtitle_tracks called for info_hash={}",
@@ -621,12 +655,17 @@ impl<H: TorrentHandle> Engine<H> {
         tracks
     }
 
+    /// Returns per-peer statistics for the torrent.
     pub fn get_peer_stats(&self) -> Vec<PeerStat> {
         // Placeholder for now, handle stats() returns EngineStats which has peers count but not per-peer stats yet
         Vec::new()
     }
 
-    /// Extract embedded subtitle track to VTT format
+    /// Extract embedded subtitle track to VTT format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if `track_id` is invalid, the file is missing, or `ffmpeg` fails.
     pub async fn extract_embedded_subtitle(
         &self,
         file_idx: usize,

@@ -1,3 +1,5 @@
+//! Standalone Stremio streaming server binary.
+
 use fslock::LockFile;
 use stream_server::{ServerConfig, run};
 
@@ -5,6 +7,10 @@ use stream_server::{ServerConfig, run};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[expect(
+    clippy::print_stderr,
+    reason = "Binary exits before tracing is initialized"
+)]
 fn main() -> anyhow::Result<()> {
     let lock_path = std::env::temp_dir().join("stream-server.lock");
     let mut lockfile = LockFile::open(&lock_path)?;

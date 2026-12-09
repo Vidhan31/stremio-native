@@ -1,3 +1,5 @@
+//! Build script for `client-core`.
+
 fn normalize_build_version(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()

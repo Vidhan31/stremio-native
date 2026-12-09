@@ -8,6 +8,12 @@ const DISCORD_APP_ID: &str = "1452620752263319665";
 const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy)]
+enum ConnectAttempt {
+    IfDue,
+    Force,
+}
+
 #[derive(Clone)]
 struct ActivityState {
     state: String,
@@ -51,7 +57,11 @@ impl DiscordWorker {
                 if !was_enabled {
                     self.next_retry_at = Instant::now();
                 }
-                self.connect_if_due(!was_enabled);
+                self.connect_if_due(if was_enabled {
+                    ConnectAttempt::IfDue
+                } else {
+                    ConnectAttempt::Force
+                });
             }
             DiscordCommand::Disconnect => self.disconnect(),
             DiscordCommand::SetActivity(activity) => {
@@ -62,7 +72,7 @@ impl DiscordWorker {
                     // A media, pause, or resume transition is also a reconnect
                     // opportunity. The deadline prevents rapid state bursts from
                     // hammering Discord's IPC endpoint.
-                    self.connect_if_due(false);
+                    self.connect_if_due(ConnectAttempt::IfDue);
                 }
             }
             DiscordCommand::ClearActivity => {
@@ -83,11 +93,11 @@ impl DiscordWorker {
             .then(|| self.next_retry_at.saturating_duration_since(Instant::now()))
     }
 
-    fn connect_if_due(&mut self, force: bool) {
+    fn connect_if_due(&mut self, attempt: ConnectAttempt) {
         if !self.enabled || self.client.is_some() {
             return;
         }
-        if !force && Instant::now() < self.next_retry_at {
+        if matches!(attempt, ConnectAttempt::IfDue) && Instant::now() < self.next_retry_at {
             return;
         }
 
@@ -179,6 +189,8 @@ pub struct DiscordRpc {
     commands: Sender<DiscordCommand>,
 }
 
+impl_opaque_debug!(DiscordRpc);
+
 impl Default for DiscordRpc {
     fn default() -> Self {
         Self::new()
@@ -206,7 +218,7 @@ impl DiscordRpc {
                 if let Some(command) = command {
                     worker.handle(command);
                 }
-                worker.connect_if_due(false);
+                worker.connect_if_due(ConnectAttempt::IfDue);
             }
             worker.disconnect();
         });

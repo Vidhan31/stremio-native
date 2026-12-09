@@ -5,9 +5,12 @@ use url::Url;
 const UDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Probes HTTP and UDP torrent trackers by round-trip latency.
+#[derive(Debug)]
 pub struct TrackerProber;
 
 impl TrackerProber {
+    /// Probes `trackers` concurrently and returns them sorted fastest-first.
     pub async fn rank_trackers(trackers: Vec<String>) -> Vec<String> {
         let mut results = Vec::new();
 
@@ -25,7 +28,7 @@ impl TrackerProber {
                     results.push((tracker, duration));
                 } else {
                     // If probe failed, push to end with max duration
-                    results.push((tracker, Duration::from_secs(3600)));
+                    results.push((tracker, Duration::from_hours(1)));
                 }
             }
         }

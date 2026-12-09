@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
@@ -17,19 +18,25 @@ pub fn is_token_current(token: u64) -> bool {
     REQUEST_TOKEN.load(Ordering::Acquire) == token
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the request pipeline coordinates provider fan-out, stale-request cancellation, and one UI result"
+)]
 pub fn request(ui: UiHandle, external_id: String) {
     let token = REQUEST_TOKEN.fetch_add(1, Ordering::AcqRel) + 1;
     let id_changed = {
         let mut current = CURRENT_ENRICHMENT_ID
             .get_or_init(|| Mutex::new(String::new()))
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = *current != external_id;
-        *current = external_id.clone();
+        external_id.clone_into(&mut *current);
         changed
     };
     if id_changed && let Some(last) = LAST_REQUEST.get() {
-        *last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     tokio::spawn(async move {
@@ -47,7 +54,7 @@ pub fn request(ui: UiHandle, external_id: String) {
             let mut last = LAST_REQUEST
                 .get_or_init(|| Mutex::new(None))
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if last.as_ref() == Some(&request_key) {
                 return;
             }
@@ -81,8 +88,7 @@ pub fn request(ui: UiHandle, external_id: String) {
                         let watch_id = meta
                             .external_ids
                             .get("tmdb")
-                            .map(String::as_str)
-                            .unwrap_or(id.as_str());
+                            .map_or(id.as_str(), String::as_str);
                         provider
                             .watch_providers(watch_id, &region)
                             .await
@@ -106,13 +112,14 @@ pub fn request(ui: UiHandle, external_id: String) {
             };
             let mut part = kind.display_name().to_owned();
             if let Some(rating) = enriched.rating {
-                part.push_str(&format!(" ★ {rating:.1}"));
+                write!(&mut part, " ★ {rating:.1}").expect("writing to a String cannot fail");
             }
             if let Some(attribution) = enriched.attribution {
                 if attribution_url.is_empty() {
                     attribution_url = attribution.url;
                 }
-                part.push_str(&format!(" · {}", attribution.label));
+                write!(&mut part, " · {}", attribution.label)
+                    .expect("writing to a String cannot fail");
             }
             parts.push(part);
             for offer in watch {
@@ -122,11 +129,13 @@ pub fn request(ui: UiHandle, external_id: String) {
             }
             let mut summary = parts.join("  |  ");
             if !watch_names.is_empty() {
-                summary.push_str(&format!(
+                write!(
+                    &mut summary,
                     "  |  Where to watch ({}): {}",
                     region,
                     watch_names.join(", ")
-                ));
+                )
+                .expect("writing to a String cannot fail");
             }
             project_if_current(&ui, &external_id, token, summary, attribution_url.clone());
         }
@@ -138,11 +147,11 @@ pub fn clear() {
     *LAST_REQUEST
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *CURRENT_ENRICHMENT_ID
         .get_or_init(|| Mutex::new(String::new()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = String::new();
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = String::new();
 }
 
 fn project_if_current(
@@ -156,8 +165,7 @@ fn project_if_current(
         && CURRENT_ENRICHMENT_ID
             .get_or_init(|| Mutex::new(String::new()))
             .lock()
-            .map(|current| current.as_str() == external_id)
-            .unwrap_or(false);
+            .is_ok_and(|current| current.as_str() == external_id);
     if is_current {
         ui.emit(UiEvent::EnrichmentUpdated {
             external_id: external_id.to_owned(),

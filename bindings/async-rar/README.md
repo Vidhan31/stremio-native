@@ -44,11 +44,11 @@ use async_rar::list_entries;
 #[tokio::main]
 async fn main() -> async_rar::Result<()> {
     let entries = list_entries("archive.rar").await?;
-    
+
     for entry in entries {
         println!("{}: {} bytes", entry.name, entry.size);
     }
-    
+
     Ok(())
 }
 ```
@@ -85,14 +85,14 @@ use async_rar::AsyncRarArchive;
 #[tokio::main]
 async fn main() -> async_rar::Result<()> {
     let mut archive = AsyncRarArchive::open("archive.rar").await?;
-    
+
     // List entries
     let entries = archive.list_entries().await?;
     println!("Found {} entries", entries.len());
-    
+
     // Extract
     archive.extract_all("./output").await?;
-    
+
     Ok(())
 }
 ```

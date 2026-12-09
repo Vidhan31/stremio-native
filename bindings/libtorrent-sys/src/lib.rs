@@ -1,15 +1,20 @@
-//! Comprehensive FFI bindings to libtorrent-rasterbar via cxx
+//! Comprehensive FFI bindings to `libtorrent-rasterbar` via `cxx`.
 //!
-//! This crate provides safe Rust bindings to the full libtorrent C++ library API.
+//! This crate provides safe Rust bindings to the full `libtorrent` C++ library API.
 
 #![allow(
+    missing_docs,
+    missing_debug_implementations,
+    clippy::multiple_unsafe_ops_per_block,
+    clippy::missing_errors_doc,
     clippy::fn_params_excessive_bools,
     clippy::undocumented_unsafe_blocks,
     clippy::needless_pass_by_value,
     clippy::semicolon_if_nothing_returned,
     clippy::missing_safety_doc,
     clippy::uninlined_format_args,
-    clippy::must_use_candidate
+    clippy::must_use_candidate,
+    reason = "Generated cxx FFI bridge and C++ wrapper re-exports"
 )]
 
 #[cxx::bridge(namespace = "libtorrent_wrapper")]
@@ -33,7 +38,7 @@ mod ffi {
         enable_pex: bool,
         /// Enable LSD (Local Service Discovery)
         enable_lsd: bool,
-        /// Enable UPnP
+        /// Enable UOnP
         enable_upnp: bool,
         /// Enable NAT-PMP
         enable_natpmp: bool,
@@ -574,6 +579,12 @@ pub struct LibtorrentSession {
     inner: cxx::UniquePtr<ffi::Session>,
 }
 
+impl std::fmt::Debug for LibtorrentSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibtorrentSession").finish_non_exhaustive()
+    }
+}
+
 unsafe impl Send for LibtorrentSession {}
 unsafe impl Sync for LibtorrentSession {}
 
@@ -585,7 +596,7 @@ impl LibtorrentSession {
     }
 
     /// Create a new session with memory-only storage (no disk writes)
-    /// Use this when cache_size = 0 to avoid any disk I/O
+    /// Use this when `cache_size` = 0 to avoid any disk I/O
     pub fn new_memory_only(settings: SessionSettings) -> Result<Self, cxx::Exception> {
         let inner = ffi::create_session_memory_only(&settings)?;
         Ok(Self { inner })
@@ -717,6 +728,12 @@ impl Drop for LibtorrentSession {
 /// High-level wrapper around a torrent handle
 pub struct LibtorrentHandle {
     inner: cxx::UniquePtr<ffi::TorrentHandle>,
+}
+
+impl std::fmt::Debug for LibtorrentHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibtorrentHandle").finish_non_exhaustive()
+    }
 }
 
 unsafe impl Send for LibtorrentHandle {}
@@ -944,7 +961,7 @@ impl LibtorrentHandle {
         ffi::make_magnet_uri(&self.inner)
     }
 
-    /// Request piece data asynchronously (result comes via read_piece_alert)
+    /// Request piece data asynchronously (result comes via `read_piece_alert`)
     /// This is used for memory-first streaming - libtorrent reads the piece
     /// and sends the data via alert before/without disk I/O
     pub fn read_piece(&mut self, piece: i32) -> Result<(), cxx::Exception> {
@@ -957,7 +974,7 @@ pub fn version() -> String {
     ffi::libtorrent_version()
 }
 
-/// Parse a magnet URI into AddTorrentParams
+/// Parse a magnet URI into `AddTorrentParams`
 pub fn parse_magnet(uri: &str) -> Result<AddTorrentParams, cxx::Exception> {
     ffi::parse_magnet_uri(uri)
 }

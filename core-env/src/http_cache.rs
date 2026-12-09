@@ -403,7 +403,7 @@ fn directive_present(value: &str, directive: &str) -> bool {
         .any(|part| part == directive)
 }
 
-async fn read_entry(cache_key: &str) -> Result<Option<HttpCacheEntry>, String> {
+pub(crate) async fn read_entry(cache_key: &str) -> Result<Option<HttpCacheEntry>, String> {
     let conn = get_db_conn().await.map_err(|error| error.to_string())?;
     let mut rows = conn
         .query(
@@ -466,6 +466,7 @@ async fn write_response(
     )
     .await
     .map_err(|error| error.to_string())?;
+    drop(conn);
 
     if WRITES_SINCE_MAINTENANCE.fetch_add(1, Ordering::Relaxed) % MAINTENANCE_WRITE_INTERVAL
         == MAINTENANCE_WRITE_INTERVAL - 1
@@ -666,12 +667,13 @@ struct RevalidationGuard {
 impl RevalidationGuard {
     fn acquire(cache_key: String) -> Option<Self> {
         let revalidating = REVALIDATING.get_or_init(|| Mutex::new(HashSet::new()));
-        let mut revalidating = revalidating
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        revalidating
-            .insert(cache_key.clone())
-            .then_some(Self { cache_key })
+        let inserted = {
+            let mut revalidating = revalidating
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            revalidating.insert(cache_key.clone())
+        };
+        inserted.then(|| Self { cache_key })
     }
 }
 
@@ -787,7 +789,7 @@ mod tests {
             .expect("bind test server");
         let address = listener.local_addr().expect("test server address");
         let attempts = Arc::new(AtomicUsize::new(0));
-        let server_attempts = attempts.clone();
+        let server_attempts = Arc::clone(&attempts);
         let server = tokio::spawn(async move {
             for attempt in 0..=CATALOG_MAX_RETRIES {
                 let (mut stream, _) = listener.accept().await.expect("accept request");
@@ -851,5 +853,17 @@ mod tests {
 
         assert!(entry.should_revalidate(10_001));
         assert!(!entry.is_expired(10_001));
+    }
+
+    #[test]
+    fn duplicate_revalidation_guard_returns_none_without_deadlock() {
+        use super::RevalidationGuard;
+
+        let key = "test-revalidation-key".to_owned();
+        let first = RevalidationGuard::acquire(key.clone());
+        assert!(first.is_some());
+        assert!(RevalidationGuard::acquire(key.clone()).is_none());
+        drop(first);
+        assert!(RevalidationGuard::acquire(key).is_some());
     }
 }

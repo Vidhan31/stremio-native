@@ -30,6 +30,10 @@ pub(crate) struct ApplyAsset {
     pub sha256: String,
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Matches Windows installer CLI flag"
+)]
 pub(crate) fn prepare_apply_plan(
     staged: &StagedUpdate,
     allow_stop_stremio: bool,
@@ -167,9 +171,8 @@ fn stremio_dirs() -> Vec<PathBuf> {
     if let Some(value) = std::env::var_os("STREMIO_INSTALL_DIR") {
         return vec![PathBuf::from(value)];
     }
-    let local = match std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        Some(dir) => dir,
-        None => return Vec::new(),
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return Vec::new();
     };
     let candidates = [
         local.join("Programs").join("Stremio"),

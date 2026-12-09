@@ -11,11 +11,15 @@ use crate::error::{RarError, Result};
 use crate::ffi;
 
 // Callback function for UnRAR
+#[expect(
+    clippy::as_conversions,
+    reason = "UnRAR C callback ABI passes pointers as integer parameters"
+)]
 extern "C" fn rar_callback(msg: u32, user_data: isize, p1: isize, p2: isize) -> i32 {
     if msg == ffi::UCM_PROCESSDATA {
         // SAFETY: user_data was passed via RARSetCallback and points to a valid `&mut dyn FnMut(&[u8]) -> bool`.
         let callback = unsafe { &mut *(user_data as *mut &mut dyn FnMut(&[u8]) -> bool) };
-        let size = p2 as usize;
+        let size = usize::try_from(p2).unwrap_or(0);
         if size > 0 {
             // SAFETY: UnRAR provides a pointer to a readable buffer of `size` bytes when msg == UCM_PROCESSDATA.
             let data = unsafe { std::slice::from_raw_parts(p1 as *const u8, size) };
@@ -70,6 +74,7 @@ pub struct RarEntry {
 }
 
 /// A handle to an opened RAR archive (synchronous)
+#[derive(Debug)]
 pub struct RarArchive {
     handle: *mut std::ffi::c_void,
     path: String,
@@ -80,7 +85,11 @@ pub struct RarArchive {
 unsafe impl Send for RarArchive {}
 
 impl RarArchive {
-    /// Open a RAR archive
+    /// Open a RAR archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError`] if the path is invalid or `UnRAR` fails to open the archive.
     pub fn open(path: impl AsRef<Path>, mode: OpenMode) -> Result<Self> {
         let path_str = path.as_ref().to_str().ok_or(RarError::InvalidPath)?;
         let c_path = CString::new(path_str).map_err(|_| RarError::InvalidPath)?;
@@ -96,13 +105,15 @@ impl RarArchive {
         // Allocate comment buffer
         let mut comment_buf = vec![0u8; 65536];
         open_data.CmtBuf = comment_buf.as_mut_ptr().cast();
-        open_data.CmtBufSize = comment_buf.len() as u32;
+        open_data.CmtBufSize = u32::try_from(comment_buf.len()).unwrap_or(u32::MAX);
 
         // SAFETY: open_data has valid pointers to c_path and comment_buf alive across this call.
         let handle = unsafe { ffi::RAROpenArchiveEx_Wrapper(&raw mut open_data) };
 
         if handle.is_null() || open_data.OpenResult != 0 {
-            return Err(RarError::from_code(open_data.OpenResult as i32));
+            return Err(RarError::from_code(
+                i32::try_from(open_data.OpenResult).unwrap_or(ffi::RAR_UNKNOWN),
+            ));
         }
 
         Ok(Self {
@@ -111,7 +122,11 @@ impl RarArchive {
         })
     }
 
-    /// Set password for encrypted archives
+    /// Set password for encrypted archives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError::InvalidPath`] if `password` contains interior NUL bytes.
     pub fn set_password(&mut self, password: &str) -> Result<()> {
         let c_password = CString::new(password).map_err(|_| RarError::InvalidPath)?;
         // SAFETY: self.handle is a valid UnRAR handle and c_password is a valid null-terminated C string.
@@ -121,7 +136,11 @@ impl RarArchive {
         Ok(())
     }
 
-    /// List all entries in the archive
+    /// List all entries in the archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError`] if reading archive headers or skipping entries fails.
     pub fn list_entries(&mut self) -> Result<Vec<RarEntry>> {
         let mut entries = Vec::new();
 
@@ -182,7 +201,11 @@ impl RarArchive {
         Ok(entries)
     }
 
-    /// Extract all files to a destination directory
+    /// Extract all files to a destination directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError`] if `dest` is invalid or extraction fails.
     pub fn extract_all(&mut self, dest: impl AsRef<Path>) -> Result<()> {
         let dest_str = dest.as_ref().to_str().ok_or(RarError::InvalidPath)?;
         let c_dest = CString::new(dest_str).map_err(|_| RarError::InvalidPath)?;
@@ -226,7 +249,15 @@ impl RarArchive {
         &self.path
     }
 
-    /// Stream an entry's data via callback
+    /// Stream an entry's data via callback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RarError`] if the entry is not found or reading/processing fails.
+    #[expect(
+        clippy::as_conversions,
+        reason = "UnRAR C callback API requires pointer-to-integer user_data and function pointer cast"
+    )]
     pub fn stream_entry<F>(&mut self, entry_name: &str, mut callback: F) -> Result<()>
     where
         F: FnMut(&[u8]) -> bool,

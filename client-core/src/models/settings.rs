@@ -1,8 +1,19 @@
 use std::sync::Arc;
 
 use core_env::DesktopEnv;
-use playback_mpv::SpatialAudioMode;
 use server_connector::{AppServerConnector, ServerConnector};
+
+/// Spatial audio output mode exposed in player settings.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SpatialAudioMode {
+    /// Standard stereo / pass-through output.
+    #[default]
+    Disabled,
+    /// Binaural HRTF headphone downmix.
+    BinauralHrtf,
+    /// 7.1 virtual surround matrix.
+    SurroundMatrix,
+}
 use stremio_core::{
     models::{common::Loadable, data_export::DataExport},
     runtime::{
@@ -27,6 +38,10 @@ const SPATIAL_AUDIO_MODE_SETTING: &str = "spatial_audio_mode";
 /// settings on the active playback engine without depending on a UI toolkit.
 pub trait PlaybackSettingsPort: Send + Sync + 'static {
     fn set_spatial_audio_mode(&self, mode: SpatialAudioMode);
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the playback setting is a binary preference exposed by the native UI"
+    )]
     fn set_thumbnail_previews_enabled(&self, enabled: bool);
 }
 
@@ -362,7 +377,7 @@ fn legacy_language_code(value: &str) -> &str {
         "eu" | "baq" => "eus",
         "fa" | "per" => "fas",
         "fi" => "fin",
-        "fr" | "fre" => "fra",
+        "fr" | "fre" | "free" | "fra" => "fra",
         "he" => "heb",
         "hi" => "hin",
         "hr" | "scr" => "hrv",
@@ -418,30 +433,25 @@ fn find_interface_language(value: &str) -> Option<&'static InterfaceLanguage> {
 
 fn interface_language_code(value: &str) -> String {
     find_interface_language(value)
-        .map(|language| language.locale)
-        .unwrap_or_else(|| value.trim())
+        .map_or_else(|| value.trim(), |language| language.locale)
         .to_owned()
 }
 
 fn language_code(value: &str) -> String {
     find_interface_language(value)
-        .map(|language| language.code)
-        .unwrap_or_else(|| value.trim())
+        .map_or_else(|| value.trim(), |language| language.code)
         .to_owned()
 }
 
 fn language_display(value: &str) -> String {
     find_interface_language(value)
-        .map(|language| language.name)
-        .unwrap_or(value)
+        .map_or(value, |language| language.name)
         .to_owned()
 }
 
 #[must_use]
 pub fn map_interface_language_to_locale(value: &str) -> &'static str {
-    find_interface_language(value)
-        .map(|language| language.locale)
-        .unwrap_or("en-US")
+    find_interface_language(value).map_or("en-US", |language| language.locale)
 }
 
 /// Returns ordered interface language display names with the host locale promoted first.
@@ -463,8 +473,7 @@ pub fn interface_language_options() -> Vec<String> {
                     })
                 })
         })
-        .map(|language| language.locale)
-        .unwrap_or("en-US");
+        .map_or("en-US", |language| language.locale);
 
     let mut languages = INTERFACE_LANGUAGES.iter().collect::<Vec<_>>();
     languages.sort_by_key(|language| language.name.to_lowercase());
@@ -531,6 +540,8 @@ pub struct SettingsController {
     playback: Option<Arc<dyn PlaybackSettingsPort>>,
 }
 
+impl_opaque_debug!(SettingsController);
+
 impl SettingsController {
     /// Creates a new [`SettingsController`] and spawns initial async settings synchronization.
     #[must_use]
@@ -551,11 +562,10 @@ impl SettingsController {
             bridge.set_spatial_audio_mode(initial_spatial_audio_mode);
         }
 
-        let server_url = runtime
-            .model()
-            .ok()
-            .map(|model| model.ctx.profile.settings.streaming_server_url.to_string())
-            .unwrap_or_else(|| config.server_url.clone());
+        let server_url = runtime.model().ok().map_or_else(
+            || config.server_url.clone(),
+            |model| model.ctx.profile.settings.streaming_server_url.to_string(),
+        );
         let connector = Arc::new(AppServerConnector::new(server_url));
 
         let bootstrap = SettingsBootstrapView {
@@ -581,6 +591,10 @@ impl SettingsController {
         (controller, bootstrap)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "initial settings synchronization applies ordered persisted and profile-backed values to one UI session"
+    )]
     fn spawn_initial_sync(&self, initial_spatial_audio_mode: SpatialAudioMode) {
         {
             let ui = self.ui.clone();
@@ -827,6 +841,10 @@ impl SettingsController {
         self.ui.quit();
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_hardware_acceleration(&self, enabled: bool) {
         let mut cfg = self.config.clone();
         cfg.hardware_acceleration = enabled;
@@ -853,6 +871,10 @@ impl SettingsController {
         );
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_thumbnail_previews(&self, enabled: bool) {
         let mut config = crate::config::load_config();
         config.thumbnail_previews_enabled = enabled;
@@ -867,8 +889,7 @@ impl SettingsController {
         let authenticated = self
             .runtime
             .model()
-            .ok()
-            .is_some_and(|model| model.ctx.profile.auth.is_some());
+            .is_ok_and(|model| model.ctx.profile.auth.is_some());
         if !authenticated {
             self.ui.emit(UiEvent::DataExportSynced(DataExportSyncView {
                 loading: false,
@@ -888,10 +909,18 @@ impl SettingsController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_binge_watching(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| settings.binge_watching = value);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_discord_rpc_enabled(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| {
             settings.discord_rpc_enabled = value;
@@ -911,44 +940,76 @@ impl SettingsController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_tidb_show_intro(&self, value: bool) {
         let mut cfg = crate::config::load_config();
         cfg.tidb_show_intro = value;
         crate::config::save_config(&cfg);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_tidb_show_recap(&self, value: bool) {
         let mut cfg = crate::config::load_config();
         cfg.tidb_show_recap = value;
         crate::config::save_config(&cfg);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_tidb_show_credits(&self, value: bool) {
         let mut cfg = crate::config::load_config();
         cfg.tidb_show_credits = value;
         crate::config::save_config(&cfg);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_tidb_show_preview(&self, value: bool) {
         let mut cfg = crate::config::load_config();
         cfg.tidb_show_preview = value;
         crate::config::save_config(&cfg);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_hide_spoilers(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| settings.hide_spoilers = value);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_gamepad_support(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| settings.gamepad_support = value);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_play_in_background(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| {
-            settings.play_in_background = value
+            settings.play_in_background = value;
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_subtitles_auto_select(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| {
             settings.subtitles_auto_select = value;
@@ -969,6 +1030,10 @@ impl SettingsController {
         }
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_subtitles_bold(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| settings.subtitles_bold = value);
     }
@@ -1046,6 +1111,10 @@ impl SettingsController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_ass_subtitles_styling(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| {
             settings.ass_subtitles_styling = value;
@@ -1131,14 +1200,26 @@ impl SettingsController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_pause_on_minimize(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| settings.pause_on_minimize = value);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_quit_on_close(&self, value: bool) {
         update_profile_settings(&self.runtime, |settings| settings.quit_on_close = value);
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_seeding_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
@@ -1153,6 +1234,10 @@ impl SettingsController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_dht_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
@@ -1166,6 +1251,10 @@ impl SettingsController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_pex_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
@@ -1179,6 +1268,10 @@ impl SettingsController {
         });
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the native settings API exposes this preference as a binary setting"
+    )]
     pub fn change_lsd_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
@@ -1243,6 +1336,10 @@ impl SettingsController {
 
 /// Projects profile + streaming server settings into a UI-agnostic [`SettingsSyncView`].
 #[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Trakt authentication is a binary upstream state projected into the UI view"
+)]
 pub fn build_sync(
     settings: &ProfileSettings,
     user_id: &str,
@@ -1264,8 +1361,7 @@ pub fn build_sync(
         subtitles_language: settings
             .subtitles_language
             .as_deref()
-            .map(language_display)
-            .unwrap_or_else(|| "English".to_owned()),
+            .map_or_else(|| "English".to_owned(), language_display),
         hardware_acceleration: settings.hardware_decoding,
         binge_watching: settings.binge_watching,
         discord_rpc_enabled: settings.discord_rpc_enabled,
@@ -1284,8 +1380,7 @@ pub fn build_sync(
         audio_language: settings
             .audio_language
             .as_deref()
-            .map(language_display)
-            .unwrap_or_else(|| "English".to_owned()),
+            .map_or_else(|| "English".to_owned(), language_display),
         ass_subtitles_styling: settings.ass_subtitles_styling,
         subtitles_text_color: parse_rgba_hex(&settings.subtitles_text_color),
         subtitles_background_color: parse_rgba_hex(&settings.subtitles_background_color),
@@ -1303,14 +1398,27 @@ pub fn build_sync(
         }),
         pause_on_minimize: settings.pause_on_minimize,
         quit_on_close: settings.quit_on_close,
-        player_seek_step_seconds: settings.seek_time_duration as f32 / 1_000.0,
+        player_seek_step_seconds: seek_millis_to_seconds(settings.seek_time_duration),
         player_subtitle_size_percent: f32::from(settings.subtitles_size),
         player_subtitle_offset_percent: f32::from(settings.subtitles_offset),
     }
 }
 
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "the seek interval is an approximate UI value in seconds"
+)]
+fn seek_millis_to_seconds(milliseconds: u32) -> f32 {
+    milliseconds as f32 / 1_000.0
+}
+
 /// Emits [`UiEvent::SettingsSynced`] via `ui`.
 #[tracing::instrument(skip_all)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Trakt authentication is a binary upstream state projected into the UI view"
+)]
 pub fn sync(
     ui: &UiHandle,
     settings: &ProfileSettings,
@@ -1418,6 +1526,8 @@ mod tests {
     fn language_lookup_maps_legacy_and_locale_codes() {
         assert_eq!(map_interface_language_to_locale("eng"), "en-US");
         assert_eq!(map_interface_language_to_locale("fr"), "fr-FR");
+        assert_eq!(map_interface_language_to_locale("fre"), "fr-FR");
+        assert_eq!(map_interface_language_to_locale("fra"), "fr-FR");
         assert_eq!(language_display("deu"), "Deutsch");
     }
 

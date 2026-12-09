@@ -1,3 +1,5 @@
+//! `EngineFS`: torrent-backed virtual filesystem, piece cache, and HLS transcoder.
+
 use crate::engine::Engine;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -8,18 +10,25 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::debug;
 
+/// Torrent backend traits, configuration, and statistics models.
 pub mod backend;
+/// Per-torrent streaming state and media inspection coordinator.
 pub mod engine;
 pub mod error;
+/// Async readable/seekable torrent file stream handles.
 pub mod files;
+/// HLS media probing, playlist generation, and `ffmpeg` transcoding.
 pub mod hls;
+/// Hardware acceleration profile selection for HLS transcoding.
 pub mod hwaccel;
 pub mod metadata_cache;
 pub mod metadata_pins;
 pub mod piece_cache;
 pub mod piece_waiter;
 pub mod subtitles;
+/// HTTP and UDP tracker latency prober.
 pub mod tracker_prober;
+/// Persistent tracker list manager and refresh scheduler.
 pub mod trackers;
 
 // Re-export TrackerStorage and errors for use by server crate
@@ -43,6 +52,7 @@ static START_TIME: OnceLock<Instant> = OnceLock::new();
 
 type EngineRegistry<H> = Arc<RwLock<HashMap<String, Arc<Engine<H>>>>>;
 
+/// Returns monotonic seconds elapsed since process startup.
 pub fn now_secs() -> u64 {
     START_TIME.get_or_init(Instant::now).elapsed().as_secs()
 }
@@ -68,21 +78,36 @@ const DEFAULT_TRACKERS: &[&str] = &[
     "udp://ipv4.tracker.harry.lu:80/announce",
 ];
 
+/// Top-level `EngineFS` coordinator managing active torrent engines and stream leases.
 pub struct BackendEngineFS<B: TorrentBackend> {
+    /// Underlying torrent backend.
     pub backend: Arc<B>,
     engines: EngineRegistry<B::Handle>,
     tracker_manager: Arc<crate::trackers::TrackerManager>,
+    /// Directory used for piece disk caching.
     pub cache_dir: std::path::PathBuf,
+    /// Directory used for torrent downloads.
     pub download_dir: std::path::PathBuf,
+    /// Shared active-stream and playback-lease state.
     pub stream_state: Arc<RwLock<StreamState>>,
     priority_generation: Arc<AtomicU64>,
     /// When false, torrents are paused once their download completes.
     seeding_enabled: Arc<AtomicBool>,
 }
 
+impl<B: TorrentBackend> std::fmt::Debug for BackendEngineFS<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackendEngineFS")
+            .field("cache_dir", &self.cache_dir)
+            .field("download_dir", &self.download_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Shared state tracking active streams, HLS leases, and multi-file selections.
 #[derive(Debug, Clone, Default)]
 pub struct StreamState {
-    /// Track active streams per info_hash for legacy compatibility
+    /// Track active streams per `info_hash` for legacy compatibility
     pub active_streams: HashMap<String, usize>,
     /// Track active requests per specific streamed file so cleanup does not race probe retries.
     pub active_file_streams: HashMap<(String, usize), usize>,
@@ -96,81 +121,127 @@ pub struct StreamState {
     pub active_multifile_files: HashMap<String, MultiFileActiveSelection>,
 }
 
+/// Time-bounded keep-alive lease for HLS segment playback.
 #[derive(Debug, Clone)]
 pub struct PlaybackLease {
+    /// Monotonic timestamp (seconds) of the most recent segment activity.
     pub last_seen_secs: u64,
+    /// Monotonic timestamp (seconds) when this lease expires.
     pub expires_at_secs: u64,
 }
 
+/// Currently active file selection inside a multi-file torrent.
 #[derive(Debug, Clone)]
 pub struct MultiFileActiveSelection {
+    /// Selected file index.
     pub file_idx: usize,
+    /// Monotonic selection generation.
     pub generation: u64,
+    /// Diagnostic label for what triggered the selection.
     pub source: &'static str,
+    /// Monotonic timestamp (seconds) when the selection was last seen.
     pub last_seen_secs: u64,
 }
 
+/// Desired lifecycle mode for an active file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackMode {
+    /// Prioritize real-time streaming playback.
     Streaming,
+    /// Keep downloading in the background.
     KeepDownloading,
 }
 
+/// Diagnostic snapshot of active streams for a single `(info_hash, file_idx)`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActiveFileStreamSnapshot {
+    /// Torrent info hash.
     pub info_hash: String,
+    /// File index within the torrent.
     pub file_idx: usize,
+    /// Number of open stream handles.
     pub count: usize,
 }
 
+/// Diagnostic snapshot identifying the most recently active file.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActiveFileSnapshot {
+    /// Torrent info hash.
     pub info_hash: String,
+    /// File index within the torrent.
     pub file_idx: usize,
 }
 
+/// Diagnostic snapshot of an active HLS playback lease.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActivePlaybackLeaseSnapshot {
+    /// Torrent info hash.
     pub info_hash: String,
+    /// File index within the torrent.
     pub file_idx: usize,
+    /// Monotonic timestamp (seconds) of last activity.
     pub last_seen_secs: u64,
+    /// Remaining seconds until expiration.
     pub expires_in_secs: u64,
 }
 
+/// Diagnostic snapshot of a multi-file torrent's active file selection.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MultiFileActiveSelectionSnapshot {
+    /// Torrent info hash.
     pub info_hash: String,
+    /// Selected file index.
     pub file_idx: usize,
+    /// Monotonic selection generation.
     pub generation: u64,
+    /// Diagnostic source label.
     pub source: String,
+    /// Monotonic timestamp (seconds) of last activity.
     pub last_seen_secs: u64,
 }
 
+/// Aggregated stream, lease, and idle-torrent activity diagnostics.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StreamActivitySnapshot {
+    /// Process uptime in seconds.
     pub uptime_secs: u64,
+    /// Number of loaded torrent engines.
     pub engine_count: usize,
+    /// Total active open stream handles across all engines.
     pub engine_active_streams: usize,
+    /// Latest file priority generation counter.
     pub active_file_priority_generation: u64,
+    /// Legacy per-torrent active stream counts.
     pub active_streams: HashMap<String, usize>,
+    /// Per-file active stream counts.
     pub active_file_streams: Vec<ActiveFileStreamSnapshot>,
+    /// Most recently active file, if any.
     pub active_file: Option<ActiveFileSnapshot>,
+    /// Active HLS playback leases.
     pub active_playback_leases: Vec<ActivePlaybackLeaseSnapshot>,
+    /// Active multi-file selections.
     pub active_multifile_selections: Vec<MultiFileActiveSelectionSnapshot>,
+    /// Info hashes of torrents currently paused due to idle policy.
     pub idle_paused_torrents: Vec<String>,
 }
 
+/// Combined stream and backend memory diagnostics snapshot.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EngineDiagnosticsSnapshot {
+    /// Process uptime in seconds.
     pub uptime_secs: u64,
+    /// Stream activity summary.
     pub streams: StreamActivitySnapshot,
+    /// Backend memory and cache usage summary.
     pub memory: BackendMemoryDiagnostics,
 }
 
+/// Default [`BackendEngineFS`] specialization backed by `libtorrent`.
 #[cfg(feature = "libtorrent")]
 pub type EngineFS = BackendEngineFS<LibtorrentBackend>;
 
 impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
+    /// Creates a new [`BackendEngineFS`] wrapping `backend` and restored handles.
     pub fn new_with_backend(
         backend: B,
         restored_handles: HashMap<String, B::Handle>,
@@ -180,6 +251,11 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         Self::new_with_backend_and_storage(backend, restored_handles, cache_dir, download_dir, None)
     }
 
+    /// Creates a new [`BackendEngineFS`] with optional persistent tracker storage.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Spawns background tracker refresh and idle-torrent cleanup loops on startup"
+    )]
     pub fn new_with_backend_and_storage(
         backend: B,
         restored_handles: HashMap<String, B::Handle>,
@@ -517,6 +593,11 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         efs
     }
 
+    /// Adds a torrent from `source` with optional `extra_trackers`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the backend fails to add the torrent.
     pub async fn add_torrent(
         &self,
         source: TorrentSource,
@@ -555,6 +636,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         Ok(engine)
     }
 
+    /// Returns the engine for `info_hash`, if loaded, and updates its access timestamp.
     pub async fn get_engine(&self, info_hash: &str) -> Option<Arc<Engine<B::Handle>>> {
         let engines = self.engines.read().await;
         let engine = engines.get(&info_hash.to_lowercase()).cloned();
@@ -564,6 +646,11 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         engine
     }
 
+    /// Returns the existing engine for `info_hash`, or adds it as a magnet URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if adding the magnet torrent fails.
     pub async fn get_or_add_engine(&self, info_hash: &str) -> Result<Arc<Engine<B::Handle>>> {
         if let Some(engine) = self.get_engine(info_hash).await {
             return Ok(engine);
@@ -572,11 +659,13 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         self.add_torrent(TorrentSource::Url(magnet), None).await
     }
 
+    /// Removes the torrent engine for `info_hash` from the in-memory registry.
     pub async fn remove_engine(&self, info_hash: &str) {
         let mut engines = self.engines.write().await;
         engines.remove(&info_hash.to_lowercase());
     }
 
+    /// Returns statistics snapshots for all active torrent engines.
     pub async fn get_all_statistics(&self) -> HashMap<String, crate::backend::EngineStats> {
         let engines = self.engines.read().await;
         let mut stats = HashMap::new();
@@ -586,11 +675,13 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         stats
     }
 
+    /// Lists the info hashes of all currently loaded torrent engines.
     pub async fn list_engines(&self) -> Vec<String> {
         let engines = self.engines.read().await;
         engines.keys().cloned().collect()
     }
 
+    /// Builds a snapshot of active streams, HLS leases, and multi-file selections.
     pub async fn stream_activity_snapshot(&self) -> StreamActivitySnapshot {
         let engines = self.engines.read().await;
         let engine_count = engines.len();
@@ -669,6 +760,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         }
     }
 
+    /// Builds a combined stream-activity and backend-memory diagnostics snapshot.
     pub async fn diagnostics_snapshot(&self) -> EngineDiagnosticsSnapshot {
         let streams = self.stream_activity_snapshot().await;
         let memory = self.backend.memory_diagnostics().await;
@@ -682,6 +774,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
 
     /// Called when a stream starts for a torrent file.
     /// Several torrent files may be active at once; cleanup is per file stream.
+    /// Records that a direct HTTP stream has started for `(info_hash, file_idx)`.
     pub async fn on_stream_start(&self, info_hash: &str, file_idx: usize) {
         let info_hash = info_hash.to_lowercase();
         let native_lifecycle = self
@@ -773,6 +866,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         }
     }
 
+    /// Marks `file_idx` as the sole active file for a multi-file torrent during playback.
     pub async fn activate_multifile_file_for_playback(
         &self,
         info_hash: &str,
@@ -1227,6 +1321,10 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Delayed cleanup must atomically verify generation, active streams, and leases"
+    )]
     async fn schedule_file_cleanup_after(
         &self,
         info_hash: String,
@@ -1379,6 +1477,11 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
 
 #[cfg(feature = "libtorrent")]
 impl BackendEngineFS<LibtorrentBackend> {
+    /// Creates a new memory-backed `libtorrent` [`EngineFS`] instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the native `libtorrent` session fails to initialize.
     pub async fn new(
         root_dir: std::path::PathBuf,
         config: crate::backend::BackendConfig,
@@ -1386,10 +1489,15 @@ impl BackendEngineFS<LibtorrentBackend> {
         Self::new_with_storage(root_dir, config, None).await
     }
 
-    #[allow(
+    /// Creates a new memory-backed `libtorrent` [`EngineFS`] with tracker persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the native `libtorrent` session fails to initialize.
+    #[expect(
         clippy::unused_async,
-        clippy::used_underscore_binding,
-        clippy::unused_async_trait_impl
+        clippy::unused_async_trait_impl,
+        reason = "Async signature kept for API symmetry with async constructors"
     )]
     pub async fn new_with_storage(
         root_dir: std::path::PathBuf,
@@ -1410,7 +1518,16 @@ impl BackendEngineFS<LibtorrentBackend> {
         Ok(efs)
     }
 
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
+    /// Creates a new disk-backed `libtorrent` [`EngineFS`] with tracker persistence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the native `libtorrent` session fails to initialize.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "Async signature kept for API symmetry with async constructors"
+    )]
     pub async fn new_disk_backed(
         root_dir: std::path::PathBuf,
         config: crate::backend::BackendConfig,
@@ -1444,6 +1561,7 @@ impl BackendEngineFS<LibtorrentBackend> {
         self.backend.update_session_settings(profile, privacy).await;
     }
 
+    /// Updates the seeding policy for active and future torrents.
     pub fn set_seeding_enabled(&self, policy: impl Into<crate::backend::SeedingPolicy>) {
         let policy = policy.into();
         let enabled = policy.is_enabled();
@@ -1477,6 +1595,7 @@ impl BackendEngineFS<LibtorrentBackend> {
         }
     }
 
+    /// Returns `true` when seeding is enabled.
     pub fn seeding_enabled(&self) -> bool {
         self.seeding_enabled.load(Ordering::Relaxed)
     }
@@ -1516,7 +1635,10 @@ impl BackendEngineFS<LibtorrentBackend> {
     }
 
     /// Enable or disable streaming mode (limits uploads during streaming)
-    #[allow(clippy::fn_params_excessive_bools)]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Simple boolean toggle matching legacy streaming mode API"
+    )]
     pub async fn set_streaming_mode(&self, enabled: bool) {
         self.backend.set_streaming_mode(enabled).await;
     }
@@ -1601,7 +1723,7 @@ mod tests {
                     name: format!("video-{idx}.mkv"),
                     path: format!("video-{idx}.mkv"),
                     length: 100,
-                    offset: idx as u64 * 100,
+                    offset: u64::try_from(idx).unwrap_or(0) * 100,
                     downloaded: 50,
                     progress: 0.5,
                 })
@@ -1741,7 +1863,7 @@ mod tests {
         let counters = Arc::new(FakeCounters::default());
         let handle = FakeHandle {
             info_hash: TEST_HASH.to_string(),
-            counters: counters.clone(),
+            counters: Arc::clone(&counters),
             file_count,
         };
         let mut restored = HashMap::new();

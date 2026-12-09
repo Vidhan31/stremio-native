@@ -1,6 +1,6 @@
 //! Piece waiter registry for notification-based streaming
 //!
-//! Instead of polling have_piece(), streams register their waker here.
+//! Instead of polling `have_piece()`, streams register their waker here.
 //! Once piece bytes are cached and readable, we wake all waiters for that piece.
 
 use parking_lot::RwLock;
@@ -10,12 +10,14 @@ use std::task::Waker;
 type PieceKey = (String, i32);
 
 /// Registry of wakers waiting for specific pieces
+#[derive(Debug)]
 pub struct PieceWaiterRegistry {
-    /// Maps (info_hash, piece_idx) -> list of waiting wakers
+    /// Maps (`info_hash`, `piece_idx`) -> list of waiting wakers
     waiters: RwLock<HashMap<PieceKey, HashMap<usize, Waker>>>,
 }
 
 impl PieceWaiterRegistry {
+    /// Creates an empty piece waiter registry.
     pub fn new() -> Self {
         Self {
             waiters: RwLock::new(HashMap::new()),
@@ -23,7 +25,7 @@ impl PieceWaiterRegistry {
     }
 
     /// Register a waker to be notified when a piece finishes downloading
-    /// Synchronous - safe to call from poll_read
+    /// Synchronous - safe to call from `poll_read`
     pub fn register(&self, info_hash: &str, piece: i32, stream_id: usize, waker: Waker) {
         let key = (info_hash.to_lowercase(), piece);
         self.waiters
@@ -53,7 +55,6 @@ impl PieceWaiterRegistry {
     }
 
     /// Clear all waiters for a torrent (called when torrent is removed)
-    #[allow(dead_code)]
     pub fn clear_torrent(&self, info_hash: &str) {
         let info_hash_lower = info_hash.to_lowercase();
         self.waiters
@@ -70,17 +71,24 @@ impl PieceWaiterRegistry {
         });
     }
 
+    /// Returns current waiter counts across all tracked pieces.
     pub fn stats(&self) -> PieceWaiterStats {
         let waiters = self.waiters.read();
-        let keys = waiters.len() as u64;
-        let wakers = waiters.values().map(|v| v.len() as u64).sum();
+        let keys = u64::try_from(waiters.len()).unwrap_or(u64::MAX);
+        let wakers = waiters
+            .values()
+            .map(|v| u64::try_from(v.len()).unwrap_or(u64::MAX))
+            .sum();
         PieceWaiterStats { keys, wakers }
     }
 }
 
+/// Snapshot of active piece waiter counts.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct PieceWaiterStats {
+    /// Number of distinct `(info_hash, piece)` keys with active waiters.
     pub keys: u64,
+    /// Total number of registered stream wakers.
     pub wakers: u64,
 }
 
@@ -101,7 +109,7 @@ mod tests {
         let waker = Waker::noop().clone();
 
         registry.register("ABC", 7, 1, waker.clone());
-        registry.register("abc", 7, 1, waker.clone());
+        registry.register("abc", 7, 1, waker);
 
         let stats = registry.stats();
         assert_eq!(stats.keys, 1);

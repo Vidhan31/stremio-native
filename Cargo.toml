@@ -1,14 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "app",
     "client-core",
     "qt-bridge",
     "credential-store",
     "debrid",
     "media-integrations",
     "core-env",
-    "playback-mpv",
     "server-connector",
     "stream-ranking",
     "enginefs",
@@ -41,7 +39,6 @@ encoding_rs = "0.8.44"
 futures = "0.3.34"
 futures-util = "0.3.34"
 fluent-bundle = "0.16.0"
-glow = "0.18.0"
 http = "1.5.0"
 image = { version = "0.25.10", default-features = false }
 m3u8-rs = "6.0.1"
@@ -58,7 +55,7 @@ zip = { version = "9.7.3", default-features = false, features = ["deflate"] }
 slint = { version = "=1.19.0", default-features = false }
 # Keep the compiler aligned with the runtime and local renderer patch.
 slint-build = "=1.19.0"
-stremio-core = { git = "https://github.com/Vidhan31/stremio-core.git", rev = "7fb155ff838f1425d75b136c2373b6f70af3f108", features = ["derive", "analytics", "env-future-send"] }
+stremio-core = { git = "https://github.com/Stremio/stremio-core.git", rev = "feff147bc1be9585ecde5a902065704b8d7414d7", features = ["derive", "analytics", "env-future-send"] }
 stream-server = { path = "server", package = "server", default-features = false, features = ["libtorrent"] }
 sys-locale = "0.3.2"
 thiserror = "2.0.21"

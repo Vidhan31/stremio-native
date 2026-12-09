@@ -7,10 +7,10 @@ use crate::tracker_prober::TrackerProber;
 
 const DEFAULT_TRACKERS_URL: &str =
     "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt";
-const REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 3600); // 24 hours
+const REFRESH_INTERVAL: Duration = Duration::from_hours(24); // 24 hours
 const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(3600); // Check every hour
 
-/// Trait for tracker persistence (implemented by AppState or similar)
+/// Trait for tracker persistence (implemented by `AppState` or similar)
 /// This allows enginefs to persist trackers without depending on server crate
 pub trait TrackerStorage: Send + Sync {
     /// Get cached trackers from settings
@@ -23,10 +23,19 @@ pub trait TrackerStorage: Send + Sync {
     fn save_trackers(&self, trackers: Vec<String>, timestamp: i64);
 }
 
+/// Manages periodic fetching, caching, and refreshing of torrent tracker URLs.
 #[derive(Clone)]
 pub struct TrackerManager {
     trackers: Arc<RwLock<Vec<String>>>,
     storage: Option<Arc<dyn TrackerStorage>>,
+}
+
+impl std::fmt::Debug for TrackerManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackerManager")
+            .field("has_storage", &self.storage.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TrackerManager {
@@ -36,7 +45,7 @@ impl Default for TrackerManager {
 }
 
 impl TrackerManager {
-    /// Create a new TrackerManager without persistence (legacy behavior)
+    /// Create a new `TrackerManager` without persistence (legacy behavior)
     pub fn new() -> Self {
         let instance = Self {
             trackers: Arc::new(RwLock::new(Vec::new())),
@@ -69,7 +78,7 @@ impl TrackerManager {
         instance
     }
 
-    /// Create a new TrackerManager with persistence support
+    /// Create a new `TrackerManager` with persistence support
     pub fn new_with_storage(storage: Arc<dyn TrackerStorage>) -> Self {
         let instance = Self {
             trackers: Arc::new(RwLock::new(Vec::new())),
@@ -222,7 +231,11 @@ impl TrackerManager {
         }
     }
 
-    /// Force refresh trackers now (useful for manual refresh via API)
+    /// Force refresh trackers now (useful for manual refresh via API).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if fetching or parsing the remote tracker list fails.
     pub async fn force_refresh(&self) -> anyhow::Result<()> {
         if let Some(ref storage) = self.storage {
             // Reset last updated to force refresh

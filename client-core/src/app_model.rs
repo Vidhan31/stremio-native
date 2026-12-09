@@ -43,6 +43,8 @@ pub struct AppModel {
     pub streaming_server: StreamingServer,
 }
 
+impl_opaque_debug!(AppModel);
+
 pub fn format_rate(bytes_per_second: f64) -> String {
     const KIB: f64 = 1_024.0;
     const MIB: f64 = KIB * 1_024.0;

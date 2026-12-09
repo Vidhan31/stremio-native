@@ -3,13 +3,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use core_env::DesktopEnv;
 use stremio_core::{
     models::{
-        catalogs_with_extra::CatalogsWithExtra, continue_watching_preview::ContinueWatchingPreview,
+        catalogs_with_extra::CatalogsWithExtra, common::board_plan,
+        common::board_spotlight_requests, continue_watching_preview::ContinueWatchingPreview,
     },
     runtime::{
         Runtime, RuntimeAction,
         msg::{Action, ActionCtx, ActionLoad},
     },
-    types::{addon::Descriptor, streams::StreamsItemKey},
+    types::{
+        addon::Descriptor, content_settings::ContentSettingsBucket, profile::Profile,
+        streams::StreamsItemKey,
+    },
 };
 use url::Url;
 
@@ -27,6 +31,14 @@ use crate::{
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 
+pub fn clear_sync_state() {
+    if let Some(state) = LAST_SYNC_STATE.get() {
+        *state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 #[derive(Clone)]
 pub struct BoardController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
@@ -35,6 +47,8 @@ pub struct BoardController {
     ui_state: Arc<AppUiState>,
     catalog_loader: tokio::sync::mpsc::Sender<usize>,
 }
+
+impl_opaque_debug!(BoardController);
 
 impl BoardController {
     #[must_use]
@@ -84,6 +98,7 @@ impl BoardController {
     }
 
     pub fn see_all_continue_watching(&self) {
+        self.ui_state.mark_continue_watching_tab_entry();
         self.ui_state.set_continue_watching_mode(true);
         self.ui.emit(UiEvent::LibraryContinueWatchingMode(true));
         self.ui.emit(UiEvent::SelectLibraryContinueWatching);
@@ -105,6 +120,14 @@ impl BoardController {
             tracing::warn!(catalog_index, "cannot navigate to a missing Board catalog");
             return;
         };
+        crate::models::discover::clear_sync_state();
+        self.ui.emit(UiEvent::DiscoverResetScroll);
+        let transition = self
+            .navigation
+            .dispatch(crate::navigation::NavigationIntent::ClearDiscoverPreview);
+        if transition.changed {
+            self.ui.emit(UiEvent::NavigationChanged(transition.after));
+        }
         self.runtime.dispatch(RuntimeAction {
             field: None,
             action: Action::Load(ActionLoad::CatalogWithFilters(Some(
@@ -157,15 +180,15 @@ impl BoardController {
             );
             return;
         }
+        crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
         if let Some((media_type, video_id, _saved_stream)) = play_info {
             crate::models::details::load_meta_details_for_video(
                 &self.runtime,
-                id.clone(),
+                id,
                 Some(media_type),
                 video_id,
             );
         }
-        crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
     }
 
     pub fn dismiss_server_warning() {
@@ -194,13 +217,18 @@ impl BoardController {
 
 #[tracing::instrument(skip_all)]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the board view is assembled from interdependent catalog and continue-watching projections"
+)]
 pub fn build_sync(
     continue_watching: &ContinueWatchingPreview,
     board: &CatalogsWithExtra,
     addons: &[Descriptor],
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: &AppUiState,
 ) -> Option<BoardSyncView> {
-    let show_server_warning = runtime.model().ok().is_some_and(|model| {
+    let show_server_warning = runtime.model().is_ok_and(|model| {
         model
             .ctx
             .profile
@@ -213,7 +241,40 @@ pub fn build_sync(
             )
     });
 
+    // A consumed add-on pull may finish here only once the board plan
+    // reflects the refreshed add-ons: core emits the pull event before
+    // applying the new plan to the board, so an old (possibly empty) plan
+    // must not be exposed as complete in between.
+    let completed_sync_id = ui_state.profile_addons_pull_completed_sync_id();
+    let plan_matches = completed_sync_id.is_some()
+        && runtime.model().is_ok_and(|model| {
+            board_plan_matches(board, &model.ctx.profile, &model.ctx.content_settings)
+        });
+    let first_sync_complete = first_sync_complete(board, ui_state, plan_matches);
+    if let Some(sync_id) = completed_sync_id {
+        // A newer sync superseded the sync whose completion this
+        // projection was checked against: discard the stale
+        // projection before it updates the fingerprint or reaches
+        // the UI, and let the newer sync's own projection publish
+        // instead.
+        if ui_state.profile_addons_sync_superseded(sync_id) {
+            return None;
+        }
+        if first_sync_complete {
+            // Settle only the sync whose completion this plan was
+            // checked against, distinguishing a concurrent
+            // projector's settlement of that same sync (projection
+            // stays valid) from a superseding sync begun meanwhile
+            // (discard as above).
+            match ui_state.settle_profile_addons_sync_for(sync_id) {
+                crate::ui_state::ProfileAddonsSyncSettlement::Superseded => return None,
+                crate::ui_state::ProfileAddonsSyncSettlement::Settled
+                | crate::ui_state::ProfileAddonsSyncSettlement::AlreadySettled => {}
+            }
+        }
+    }
     let mut fingerprint = Fingerprint::new();
+    fingerprint.bool(first_sync_complete);
     fingerprint.bool(show_server_warning);
     for item in &continue_watching.items {
         let library_item = &item.library_item;
@@ -280,7 +341,7 @@ pub fn build_sync(
                 description: library_item.r#type.clone(),
                 show_checkmark: false,
                 show_progress: prog > 0.0,
-                progress_value: (prog / 100.0).clamp(0.0, 1.0) as f32,
+                progress_value: crate::models::progress_to_f32((prog / 100.0).clamp(0.0, 1.0)),
                 new_videos: i32::try_from(item.notifications.min(99)).unwrap_or(99),
                 can_play: library_item
                     .state
@@ -332,8 +393,151 @@ pub fn build_sync(
     }
 
     Some(BoardSyncView {
+        first_sync_complete,
         show_server_warning,
         continue_watching: continue_watching_items,
         sections,
     })
+}
+
+pub fn sync_from_runtime(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: &UiHandle,
+    ui_state: &AppUiState,
+) {
+    let snapshot = runtime.model().ok().map(|model| {
+        (
+            model.continue_watching_preview.clone(),
+            model.board.clone(),
+            model.ctx.profile.addons.clone(),
+        )
+    });
+    if let Some((continue_watching, board, addons)) = snapshot
+        && let Some(view) = build_sync(&continue_watching, &board, &addons, runtime, ui_state)
+    {
+        ui.emit(UiEvent::BoardSynced(view));
+    }
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "plan_matches is the board-plan gate for an already-completed pull"
+)]
+fn first_sync_complete(
+    board: &CatalogsWithExtra,
+    ui_state: &AppUiState,
+    plan_matches: bool,
+) -> bool {
+    board.selected.is_some()
+        && (!ui_state.profile_addons_sync_pending()
+            || (ui_state.profile_addons_pull_completed() && plan_matches))
+}
+
+/// Whether the board's catalog rows are the plan for `profile`'s current
+/// add-ons. Only rows core itself may omit are tolerated when missing:
+/// spotlight rows, and only while spotlight is enabled with catalog rows
+/// hidden. Every other planned row must be present, and no stale row may
+/// remain. A genuinely empty plan matches an empty board.
+fn board_plan_matches(
+    board: &CatalogsWithExtra,
+    profile: &Profile,
+    content_settings: &ContentSettingsBucket,
+) -> bool {
+    let Some(selected) = board.selected.as_ref() else {
+        return false;
+    };
+    if selected.r#type.is_some() || !selected.extra.is_empty() {
+        // Not the board selection: there is no board plan to await.
+        return true;
+    }
+    let expected = board_plan(profile, content_settings)
+        .into_iter()
+        .map(|(_, _, request)| request)
+        .collect::<Vec<_>>();
+    let actual = board
+        .catalogs
+        .iter()
+        .filter_map(|catalog| catalog.first())
+        .map(|page| page.request.clone())
+        .collect::<Vec<_>>();
+    if actual.iter().any(|request| !expected.contains(request)) {
+        return false;
+    }
+    // Core only computes spotlight requests (and only then hides those
+    // rows from the board) when spotlight is enabled; with catalog rows
+    // shown it omits nothing. Outside that combination no planned row is
+    // optional, so the default spotlight candidate must not be treated as
+    // omittable when spotlight is disabled.
+    let spotlight_settings = &profile.settings.board_spotlight;
+    let spotlight = if spotlight_settings.enabled && !spotlight_settings.show_catalog_rows {
+        board_spotlight_requests(profile, content_settings)
+    } else {
+        Vec::new()
+    };
+    expected
+        .iter()
+        .filter(|request| !actual.contains(request))
+        .all(|request| spotlight.contains(request))
+}
+
+/// Emits an empty, settled board without publishing the runtime model's
+/// board, whose contents belong to another profile. The current snapshot
+/// is still projected through [`build_sync`] (and discarded) so its
+/// fingerprint stays primed and a later identical projection is deduped.
+pub fn emit_cleared_sync(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: &UiHandle,
+    ui_state: &AppUiState,
+) {
+    let snapshot = runtime.model().ok().map(|model| {
+        (
+            model.continue_watching_preview.clone(),
+            model.board.clone(),
+            model.ctx.profile.addons.clone(),
+        )
+    });
+    let first_sync_complete = snapshot.as_ref().map_or_else(
+        || !ui_state.profile_addons_sync_pending(),
+        |(continue_watching, board, addons)| {
+            build_sync(continue_watching, board, addons, runtime, ui_state)
+                .map_or_else(|| board.selected.is_some(), |view| view.first_sync_complete)
+        },
+    );
+    ui.emit(UiEvent::BoardSynced(BoardSyncView {
+        first_sync_complete,
+        show_server_warning: false,
+        continue_watching: Vec::new(),
+        sections: Vec::new(),
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use stremio_core::models::catalogs_with_extra::{CatalogsWithExtra, Selected};
+
+    use super::first_sync_complete;
+    use crate::ui_state::AppUiState;
+
+    #[test]
+    fn empty_board_waits_for_profile_addons_to_settle() {
+        let ui_state = AppUiState::new();
+        ui_state.begin_profile_addons_sync();
+        let board = CatalogsWithExtra {
+            selected: Some(Selected {
+                r#type: None,
+                extra: vec![],
+            }),
+            ..Default::default()
+        };
+
+        assert!(!first_sync_complete(&board, &ui_state, true));
+
+        // The pull completed, but the old empty plan must not complete
+        // until it reflects the refreshed add-ons.
+        assert!(ui_state.arm_profile_addons_pull(None));
+        let outcome = ui_state.consume_addon_pull_completion(true);
+        assert!(outcome.board_sync_needed);
+        assert!(!first_sync_complete(&board, &ui_state, false));
+        assert!(first_sync_complete(&board, &ui_state, true));
+    }
 }

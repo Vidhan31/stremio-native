@@ -14,9 +14,10 @@ use anyhow::Context as _;
 use core_env::DesktopEnv;
 use stremio_core::{
     constants::{
-        DISMISSED_EVENTS_STORAGE_KEY, LIBRARY_RECENT_STORAGE_KEY, LIBRARY_STORAGE_KEY,
-        NOTIFICATIONS_STORAGE_KEY, PROFILE_STORAGE_KEY, SEARCH_HISTORY_STORAGE_KEY,
-        STREAMING_SERVER_URLS_STORAGE_KEY, STREAMS_STORAGE_KEY,
+        CONTENT_SETTINGS_STORAGE_KEY, DISMISSED_EVENTS_STORAGE_KEY, LIBRARY_RECENT_STORAGE_KEY,
+        LIBRARY_STORAGE_KEY, NOTIFICATIONS_STORAGE_KEY, PROFILE_STORAGE_KEY,
+        SEARCH_HISTORY_STORAGE_KEY, STREAM_PRESETS_STORAGE_KEY, STREAMING_SERVER_URLS_STORAGE_KEY,
+        STREAMS_STORAGE_KEY,
     },
     models::{
         calendar::Calendar,
@@ -65,7 +66,6 @@ use crate::{
         search::SearchController,
         settings::{SettingsBootstrapView, SettingsController},
     },
-    mpv_integration::{self, NativePlayback, NativePlaybackBridge},
     navigation::{NavigationController, NavigationIntent, Tab},
     network_tools, paths,
     playback::PlaybackSelections,
@@ -84,6 +84,8 @@ pub struct StartupStorage {
     pub profile: stremio_core::types::profile::Profile,
     pub library: stremio_core::types::library::LibraryBucket,
     pub streams_bucket: stremio_core::types::streams::StreamsBucket,
+    pub content_settings: stremio_core::types::content_settings::ContentSettingsBucket,
+    pub stream_presets: stremio_core::types::stream_presets::StreamPresetsBucket,
     pub server_urls: stremio_core::types::server_urls::ServerUrlsBucket,
     pub notifications: stremio_core::types::notifications::NotificationsBucket,
     pub search_history: stremio_core::types::search_history::SearchHistoryBucket,
@@ -104,6 +106,25 @@ pub struct SessionStartOptions {
 
 static PENDING_CREDENTIAL_RETRY_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Rust's saturating float-to-integer cast preserves the validated bandwidth setting semantics"
+)]
+fn mbps_to_bytes_per_second(mbps: f64) -> u64 {
+    (mbps * 1_000_000.0 / 8.0) as u64
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "the displayed bandwidth value is approximate to one decimal place"
+)]
+fn format_bandwidth_mbps(bytes_per_second: u64) -> String {
+    format!("{:.1}", bytes_per_second as f64 * 8.0 / 1_000_000.0)
+}
 
 async fn run_pending_credential_delete_retry_loop() {
     for delay_secs in [15_u64, 30, 60, 120] {
@@ -160,7 +181,6 @@ fn maybe_flush_pending_credential_deletes() {
 #[derive(Clone)]
 pub struct ProfileController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-    playback: Option<NativePlaybackBridge>,
     playback_selections: Arc<PlaybackSelections>,
     navigation: NavigationController,
     download_manager: Arc<DownloadManager>,
@@ -173,6 +193,14 @@ pub struct ProfileController {
 }
 
 impl ProfileController {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "profile switching is one ordered workflow spanning authorization, persistence, runtime replacement, and UI projection"
+    )]
+    #[expect(
+        clippy::single_match_else,
+        reason = "the token and tokenless arms dispatch different core actions in one ordered workflow"
+    )]
     pub fn select_profile(&self, profile_id: &str, pin: &str) {
         let Ok(target_id) = profiles::ProfileId::parse(profile_id.to_owned()) else {
             return;
@@ -195,7 +223,6 @@ impl ProfileController {
         }
 
         let runtime = Arc::clone(&self.runtime);
-        let playback = self.playback.clone();
         let playback_selections = Arc::clone(&self.playback_selections);
         let navigation = self.navigation.clone();
         let download_manager = Arc::clone(&self.download_manager);
@@ -208,11 +235,24 @@ impl ProfileController {
 
         tokio::spawn(async move {
             let _switch_guard = switch_lock.lock().await;
+            // Generation this selection armed (if it got that far):
+            // the failure path below may only release its own barrier,
+            // never a still-running earlier switch's.
+            let mut armed_generation: Option<u64> = None;
             let result = async {
                 let previous_id = profiles::active_profile_id().await?;
-                if previous_id == target_id {
-                    return Ok::<_, anyhow::Error>((previous_id, None, false));
+                if previous_id == target_id
+                    && !ui_state.failed_profile_restore_matches(
+                        target_id.as_str(),
+                        ui_state.profile_generation(),
+                    )
+                {
+                    return Ok::<_, anyhow::Error>((previous_id, None, None, 0, false));
                 }
+                // (When a failed restore for this already-persisted
+                // profile is still owed, fall through: the normal
+                // switch path re-prepares its secrets/scope and
+                // reconciles instead of no-oping.)
                 let all_profiles = profiles::list_profiles().await?;
                 let target = all_profiles
                     .iter()
@@ -228,47 +268,195 @@ impl ProfileController {
                 let prepared_secure = secure_settings::prepare_profile(target_id.as_str(), None)
                     .await
                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                // Arm the refresh barrier before the persisted
+                // selection and storage scope change: from here until
+                // the target account is installed (or rollback
+                // finishes) a manual refresh must not dispatch against
+                // the still-installed outgoing account, because its
+                // storage writes would resolve under the target scope.
+                let generation = ui_state.arm_switch_barrier();
+                armed_generation = Some(generation);
                 profiles::set_active_profile(&target_id).await?;
-                secure_settings::commit_prepared_profile(prepared_secure);
-                core_env::set_active_profile_scope(target_id.as_str());
+                // The persisted selection committed: this successor
+                // now owns the switch barrier and the predecessor
+                // arm snapshot is no longer restorable.
+                ui_state.commit_switch_arm(generation);
+                // Secrets commit + scope write under the transition
+                // lock, serialized against failed-switch rollback.
+                ui_state.commit_prepared_profile_scope(prepared_secure, target_id.as_str());
                 if let Err(error) = download_manager.pause_profile(previous_id.as_str()).await {
                     tracing::warn!(%error, "could not pause every previous-profile download");
                 }
                 let token = target_core_profile.auth_key().cloned();
-                Ok((previous_id, token, true))
+                let switch_uid = target_core_profile.uid();
+                Ok((previous_id, token, switch_uid, generation, true))
             }
             .await;
 
             match result {
-                Ok((_previous_id, _token, false)) => {
+                Ok((_previous_id, _token, _target_uid, _generation, false)) => {
                     ui.emit(UiEvent::ProfilePickerState {
                         open: false,
                         error: String::new(),
                     });
                 }
-                Ok((_previous_id, token, true)) => {
-                    if let Some(playback) = playback.as_ref() {
-                        playback.stop_for_profile_switch();
-                    }
+                Ok((previous_id, token, switch_uid, generation, true)) => {
                     playback_selections.clear();
                     metadata_enrichment::clear();
                     community_addons.reset_for_profile_switch();
                     crate::models::addons::clear_pending_order();
+                    let ranking_mode_str = profiles::setting(&target_id, "stream-ranking-mode")
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "Smart".to_owned());
+                    let ranking_mode = match ranking_mode_str.as_str() {
+                        "Quality" => stream_ranking::RankingMode::Quality,
+                        "Smallest" => stream_ranking::RankingMode::Smallest,
+                        "Seeders" => stream_ranking::RankingMode::Seeders,
+                        "Original" => stream_ranking::RankingMode::Original,
+                        _ => stream_ranking::RankingMode::Smart,
+                    };
+                    playback_selections.set_ranking_mode(ranking_mode);
+                    let show_filtered = matches!(
+                        profiles::setting(&target_id, "stream-show-filtered").await,
+                        Ok(Some(value)) if value == "true"
+                    );
+                    playback_selections.set_show_filtered(show_filtered);
+                    ui.emit(UiEvent::RankingSettings {
+                        mode: ranking_mode_str,
+                        show_filtered,
+                    });
+                    models::calendar::clear_sync_state();
+                    models::board::clear_sync_state();
+                    ui_state.set_guest_mode(false);
+                    // The generation was already advanced and the
+                    // projection barrier armed before the persisted
+                    // selection/scope change (see `arm_switch_barrier`
+                    // above), so a queued pre-switch model update in
+                    // between cannot cache the old profile's auth under
+                    // the new generation. Cancelling the auth attempt
+                    // now keeps its barrier held until it settles.
+                    let cancelled_auth = ui_state.cancel_auth_attempt();
+                    ui_state.begin_profile_addons_sync();
                     ui.emit(UiEvent::ProfileSwitchedCleanup);
                     let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
                     ui.emit(UiEvent::NavigationChanged(transition.after));
 
-                    runtime.dispatch(RuntimeAction {
-                        field: None,
-                        action: match token {
-                            Some(token) => {
-                                Action::Ctx(ActionCtx::PullUserFromAPI { token: Some(token) })
-                            }
-                            None => Action::Ctx(ActionCtx::Logout),
-                        },
+                    ui.emit(UiEvent::ProfilePickerState {
+                        open: false,
+                        error: String::new(),
                     });
+                    let has_token = token.is_some();
+                    if has_token {
+                        // The previous account is still installed until the pull
+                        // finishes; defer library/notification sync and the
+                        // add-on pull until then (see the UserPulledFromAPI
+                        // handling in the event loop), so neither reads the
+                        // outgoing account's key under the new local scope.
+                        ui_state.begin_post_user_pull_sync(
+                            generation,
+                            switch_uid,
+                            Some(previous_id.as_str().to_owned()),
+                        );
+                    }
+                    let mut tokenless_addon_ready = false;
+                    match token {
+                        Some(token) => {
+                            // Serialize behind any in-flight user pull (e.g. a
+                            // refresh started before the switch): core reports
+                            // no request identity on completion, so the queued
+                            // pull is dispatched by the event loop only once
+                            // the in-flight completion has been consumed.
+                            let dispatch_runtime = Arc::clone(&runtime);
+                            let dispatch_token = token.clone();
+                            ui_state.claim_switch_user_pull_and_dispatch(
+                                token,
+                                generation,
+                                target_id.as_str(),
+                                move || {
+                                    dispatch_runtime.dispatch(RuntimeAction {
+                                        field: None,
+                                        action: Action::Ctx(ActionCtx::PullUserFromAPI {
+                                            token: Some(dispatch_token),
+                                        }),
+                                    });
+                                },
+                            );
+                        }
+                        None => {
+                            // Retire the superseded switch ticket as this
+                            // tokenless selection starts: no token pull
+                            // will resolve it, and the generation check
+                            // inside keeps a newer switch's ticket safe.
+                            ui_state.begin_tokenless_profile_selection(target_id.as_str());
+                            // A cancelled login still running in core must
+                            // settle before the logout: dispatching Logout
+                            // now would suppress its completion and let a
+                            // later identical retry be completed by the old
+                            // attempt. Registration is atomic against the
+                            // attempt's settlement — if it already settled
+                            // after the cancel above, deferring would strand
+                            // a flag no completion consumes, so dispatch the
+                            // guest logout immediately instead, unless the
+                            // settle handler already dispatched one.
+                            // The guest logout is owned as pending
+                            // state, dispatched only when no switch
+                            // pull is in flight and no cancelled login
+                            // is running: core would otherwise accept
+                            // a superseded explicit-token pull's result
+                            // after the logout and install that account
+                            // under the guest scope. The pull-completion
+                            // and auth-settle handlers dispatch it (and
+                            // the add-on pull below) when it becomes
+                            // ready.
+                            ui_state.store_pending_guest_logout(generation);
+                            let tokenless_logout_deferred = cancelled_auth.is_some()
+                                && ui_state.defer_logout_until_auth_settles();
+                            if tokenless_logout_deferred {
+                                // The settle handler dispatches the
+                                // (local-only) guest logout and then
+                                // claims/dispatches the add-on pull.
+                            } else if ui_state.take_logout_dispatched_on_auth_settle(generation) {
+                                // Only a logout dispatched for this
+                                // selection's generation satisfies it.
+                                ui_state.clear_pending_guest_logout_for(generation);
+                                tokenless_addon_ready = true;
+                            } else {
+                                let dispatch_runtime = Arc::clone(&runtime);
+                                let dispatch_ui_state = Arc::clone(&ui_state);
+                                tokenless_addon_ready = ui_state
+                                    .dispatch_pending_guest_logout_if_ready(move || {
+                                        crate::event_loop::dispatch_local_guest_logout(
+                                            &dispatch_runtime,
+                                        );
+                                        dispatch_ui_state
+                                            .note_logout_dispatched_on_auth_settle(generation);
+                                    });
+                            }
+                        }
+                    }
+                    if !has_token && tokenless_addon_ready {
+                        // The guest logout was dispatched first (here
+                        // or by the cancelled attempt's settle
+                        // handler), so core installs the default
+                        // profile before processing this pull; its
+                        // completion settles the add-on loading state.
+                        // When the logout is not ready yet, the pull
+                        // is neither claimed nor queued here: the
+                        // obligation stays with the pending guest
+                        // logout, whose dispatch sites claim/dispatch
+                        // it once the guest profile is installed.
+                        if ui_state.arm_profile_addons_pull(None) {
+                            runtime.dispatch(RuntimeAction {
+                                field: Some(AppModelField::Ctx),
+                                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+                            });
+                        }
+                    }
                     trigger_initial_load(&runtime);
                     ui_state.set_addon_details_open(false);
+                    refresh_profile_projection(&ui, None).await;
 
                     let _ = download_manager.resume_profile(target_id.as_str()).await;
                     downloads::project_active_profile(ui.clone()).await;
@@ -277,11 +465,112 @@ impl ProfileController {
                     maybe_flush_pending_credential_deletes();
                 }
                 Err(error) => {
+                    // Release only the barrier this selection armed,
+                    // and only if it armed one: failing before arming
+                    // (e.g. a wrong PIN for a later profile) must not
+                    // clear an earlier switch's still-active barrier.
+                    if let Some(generation) = armed_generation
+                        && !ui_state.rollback_failed_switch_arm(generation)
+                    {
+                        // Already committed (or superseded): fall back
+                        // to releasing only this generation's marker.
+                        ui_state.release_switch_pending_for(generation);
+                        ui_state.end_auth_projection_barrier_for(generation);
+                    }
                     ui.emit(UiEvent::ProfilePickerState {
                         open: true,
                         error: error.to_string(),
                     });
                 }
+            }
+        });
+    }
+
+    pub fn open_picker(&self) {
+        let ui = self.ui.clone();
+        tokio::spawn(async move {
+            refresh_profile_projection(&ui, None).await;
+            ui.emit(UiEvent::ProfilePickerState {
+                open: true,
+                error: String::new(),
+            });
+        });
+    }
+
+    pub fn close_picker(&self) {
+        self.ui.emit(UiEvent::ProfilePickerState {
+            open: false,
+            error: String::new(),
+        });
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "clear_pin mirrors a distinct checkbox in the legacy profile editor API"
+    )]
+    pub fn update_profile(
+        &self,
+        profile_id: &str,
+        name: &str,
+        role: &str,
+        new_pin: &str,
+        clear_pin: bool,
+        owner_pin: &str,
+    ) {
+        let limiter = Arc::clone(&self.limiter);
+        let ui = self.ui.clone();
+        let profile_id = profile_id.to_owned();
+        let name = name.to_owned();
+        let new_pin = new_pin.to_owned();
+        let owner_pin = owner_pin.to_owned();
+        let role = role.to_owned();
+        tokio::spawn(async move {
+            let result: Result<(), profiles::ProfileError> = async {
+                let profile_id = profiles::ProfileId::parse(profile_id)?;
+                let role = match role.as_str() {
+                    "Owner" => profiles::ProfileRole::Owner,
+                    "Kids" => profiles::ProfileRole::Kids,
+                    "Standard" => profiles::ProfileRole::Standard,
+                    _ => return Err(profiles::ProfileError::InvalidRole),
+                };
+                let pin_update = if clear_pin {
+                    profiles::ProfilePinUpdate::Clear
+                } else if !new_pin.is_empty() {
+                    profiles::ProfilePinUpdate::Set(&new_pin)
+                } else {
+                    profiles::ProfilePinUpdate::Keep
+                };
+                profiles::validate_profile_edit(&name, pin_update)?;
+                // Deferred enrollment: if no owner has a PIN yet, the
+                // supplied PIN becomes the enrollment candidate, but
+                // it is committed only after the edit succeeds — a
+                // rejected edit (e.g. demoting the last owner) must
+                // not leave a newly enrolled PIN behind.
+                let authorization =
+                    profiles::authorize_owner_pin_deferred(&owner_pin, &limiter).await?;
+                // The edit and any first-time owner PIN enrollment
+                // commit in one transaction: success is reported only
+                // after both writes commit, and a failure of either
+                // leaves both unchanged.
+                let enroll_pin = match &authorization {
+                    profiles::OwnerPinAuthorization::Enroll(_) => Some(owner_pin.as_str()),
+                    profiles::OwnerPinAuthorization::Verified(_) => None,
+                };
+                profiles::update_profile_with_pin_and_owner_enrollment(
+                    &profile_id,
+                    &name,
+                    role,
+                    None,
+                    pin_update,
+                    enroll_pin,
+                )
+                .await?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => refresh_profile_projection(&ui, Some("Profile updated".to_owned())).await,
+                Err(error) => ui.emit(UiEvent::ProfileManagerError(error.to_string())),
             }
         });
     }
@@ -317,6 +606,10 @@ impl ProfileController {
         });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "profile deletion coordinates authorization, cleanup, runtime state, and UI projection"
+    )]
     pub fn delete_profile(&self, profile_id: &str, owner_pin: &str) {
         let limiter = Arc::clone(&self.limiter);
         let ui = self.ui.clone();
@@ -392,8 +685,8 @@ impl ProfileController {
                         "failed to remove integration credentials after deleting profile"
                     );
                     cleanup_incomplete = true;
-                } else if !integration_refs.is_empty() {
-                    if let Err(error) = core_env::resolve_pending_credential_refs(
+                } else if !integration_refs.is_empty()
+                    && let Err(error) = core_env::resolve_pending_credential_refs(
                         profile_id.as_str(),
                         &integration_refs,
                     )
@@ -406,7 +699,6 @@ impl ProfileController {
                         );
                         cleanup_incomplete = true;
                     }
-                }
                 if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await {
                     tracing::warn!(
                         %error,
@@ -420,7 +712,7 @@ impl ProfileController {
             .await;
             match result {
                 Ok(false) => {
-                    refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await
+                    refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await;
                 }
                 Ok(true) => {
                     schedule_pending_credential_delete_retry();
@@ -431,7 +723,7 @@ impl ProfileController {
                                 .to_owned(),
                         ),
                     )
-                    .await
+                    .await;
                 }
                 Err(error) => ui.emit(UiEvent::ProfileManagerError(error.to_string())),
             }
@@ -561,35 +853,35 @@ impl IntegrationController {
                             profile.as_str(),
                             debrid::ProviderKind::RealDebrid,
                         )
-                        .await?
+                        .await?;
                     }
                     "AllDebrid" => {
                         integrations::disconnect_debrid(
                             profile.as_str(),
                             debrid::ProviderKind::AllDebrid,
                         )
-                        .await?
+                        .await?;
                     }
                     "Premiumize" => {
                         integrations::disconnect_debrid(
                             profile.as_str(),
                             debrid::ProviderKind::Premiumize,
                         )
-                        .await?
+                        .await?;
                     }
                     "Debrid-Link" => {
                         integrations::disconnect_debrid(
                             profile.as_str(),
                             debrid::ProviderKind::DebridLink,
                         )
-                        .await?
+                        .await?;
                     }
                     "TorBox" => {
                         integrations::disconnect_debrid(
                             profile.as_str(),
                             debrid::ProviderKind::TorBox,
                         )
-                        .await?
+                        .await?;
                     }
                     "TMDB" | "OMDb" | "MDBList" | "Fanart.tv" | "RPDB" => {
                         integrations::disconnect_metadata_provider(
@@ -603,14 +895,14 @@ impl IntegrationController {
                             profile.as_str(),
                             integrations::NotificationKind::Webhook,
                         )
-                        .await?
+                        .await?;
                     }
                     "Telegram" => {
                         integrations::disconnect_notification(
                             profile.as_str(),
                             integrations::NotificationKind::Telegram,
                         )
-                        .await?
+                        .await?;
                     }
                     _ => return Err(anyhow::anyhow!("unknown integration provider")),
                 }
@@ -642,6 +934,10 @@ pub struct OperationsController {
 }
 
 impl OperationsController {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "include_secrets is the backup form's independent checkbox value"
+    )]
     pub fn create_backup(&self, path: &str, include_secrets: bool, passphrase: &str) {
         let ui = self.ui.clone();
         let path = PathBuf::from(path);
@@ -842,7 +1138,7 @@ impl OperationsController {
         }
         let mut config = config::load_config();
         config.region = region.trim().to_ascii_uppercase();
-        config.download_bandwidth_limit_bps = (mbps * 1_000_000.0 / 8.0) as u64;
+        config.download_bandwidth_limit_bps = mbps_to_bytes_per_second(mbps);
         self.downloads.set_bandwidth_limit(
             (config.download_bandwidth_limit_bps > 0)
                 .then_some(config.download_bandwidth_limit_bps),
@@ -1002,7 +1298,6 @@ impl OperationsController {
 pub struct StreamActionController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     playback_selections: Arc<PlaybackSelections>,
-    native_playback_bridge: Option<NativePlaybackBridge>,
     navigation: NavigationController,
     download_manager: Arc<DownloadManager>,
     ui: UiHandle,
@@ -1027,19 +1322,22 @@ impl StreamActionController {
         persist_profile_setting("stream-ranking-mode", ranking_mode_name(mode));
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "show is the direct value of the stream-filter visibility setting"
+    )]
     pub fn show_filtered_changed(&self, show: bool) {
         self.playback_selections.set_show_filtered(show);
         self.project_current_streams();
         persist_profile_setting("stream-show-filtered", if show { "true" } else { "false" });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stream selection is an ordered playback transaction with cancellation and UI state updates"
+    )]
     pub fn play_stream(&self, selection_id: &str) {
-        let switching_in_player = self.navigation.is_player_visible();
-        tracing::info!(
-            %selection_id,
-            native_playback_available = self.native_playback_bridge.is_some(),
-            "playback selection requested"
-        );
+        tracing::info!(%selection_id, "playback selection requested");
         let Some((selected, stream_name)) = self.playback_selections.resolve(selection_id) else {
             tracing::warn!(%selection_id, "playback selection expired");
             self.ui.emit(UiEvent::ErrorMessage(
@@ -1053,9 +1351,6 @@ impl StreamActionController {
                 .play_commit_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if switching_in_player && let Some(bridge) = self.native_playback_bridge.as_ref() {
-                bridge.prepare_stream_switch();
-            }
 
             let request_gen = self
                 .play_generation
@@ -1077,7 +1372,6 @@ impl StreamActionController {
         let navigation = self.navigation.clone();
         let play_generation = Arc::clone(&self.play_generation);
         let play_commit_lock = Arc::clone(&self.play_commit_lock);
-        let playback_bridge = self.native_playback_bridge.clone();
         tokio::spawn(async move {
             let selected = integrations::resolve_explicit_selection(selected).await;
 
@@ -1088,9 +1382,6 @@ impl StreamActionController {
                 return;
             }
             if navigation.snapshot().revision != expected_nav_revision {
-                if switching_in_player && let Some(bridge) = playback_bridge.as_ref() {
-                    bridge.clear_pending_stream_switch();
-                }
                 return;
             }
 
@@ -1164,9 +1455,6 @@ impl StreamActionController {
                     Some((title, is_series, video_id, poster))
                 })
             else {
-                if switching_in_player && let Some(bridge) = playback_bridge.as_ref() {
-                    bridge.clear_pending_stream_switch();
-                }
                 return;
             };
 
@@ -1289,16 +1577,14 @@ impl StreamActionController {
                             } => format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash)),
                             _ => String::new(),
                         });
-                if !link.is_empty() {
-                    if let Ok(mut cb) = clipboard.lock()
-                        && let Some(cb) = cb.as_mut()
-                    {
-                        let _ = cb.set_text(link);
-                    }
-                } else {
+                if link.is_empty() {
                     ui.emit(UiEvent::ErrorMessage(
                         "No magnet link available for this stream.".to_owned(),
                     ));
+                } else if let Ok(mut cb) = clipboard.lock()
+                    && let Some(cb) = cb.as_mut()
+                {
+                    let _ = cb.set_text(link);
                 }
             }
         });
@@ -1318,12 +1604,10 @@ impl StreamActionController {
                 (
                     model.ctx.profile.settings.clone(),
                     model.streaming_server.base_url.clone(),
-                    model
-                        .meta_details
-                        .selected
-                        .as_ref()
-                        .map(|selected| selected.meta_path.id.clone())
-                        .unwrap_or_else(|| "Stremio download".to_owned()),
+                    model.meta_details.selected.as_ref().map_or_else(
+                        || "Stremio download".to_owned(),
+                        |selected| selected.meta_path.id.clone(),
+                    ),
                 )
             };
 
@@ -1451,26 +1735,77 @@ impl StreamActionController {
     }
 }
 
+const FOCUS_SYNC_DEBOUNCE: Duration = Duration::from_secs(5);
+
 /// Controller for native window lifecycle events (focus sync, dropped `.torrent` files).
 #[derive(Clone)]
 pub struct WindowController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: Arc<AppUiState>,
+    ui: UiHandle,
 }
 
 impl WindowController {
     /// Synchronizes library, addons, profile, and notifications when the window regains focus.
     pub fn dispatch_focus_sync(&self) {
-        for action in [
-            ActionCtx::PullAddonsFromAPI,
-            ActionCtx::PullUserFromAPI { token: None },
-            ActionCtx::SyncLibraryWithAPI,
-            ActionCtx::PullNotifications,
-        ] {
-            self.runtime.dispatch(RuntimeAction {
-                field: Some(AppModelField::Ctx),
-                action: Action::Ctx(action),
-            });
+        if !self.ui_state.focus_sync_elapsed(FOCUS_SYNC_DEBOUNCE) {
+            return;
         }
+        self.sync_now();
+    }
+
+    /// Immediately synchronizes library, addons, profile, and notifications with the Stremio API.
+    pub fn sync_now(&self) {
+        // A failed-switch rollback that could not finish reconciling
+        // (persisted selection/cached secrets still disagree with
+        // the restored scope) gates all account work: Refresh
+        // retries the restoration itself first — reloading the
+        // previous profile's cached secrets and persisted-selection
+        // write — and only replays the retained sync once it
+        // succeeds. It must never dispatch API sync actions against
+        // the mismatched state.
+        if let Some((profile_id, generation)) = self.ui_state.take_failed_profile_restore() {
+            self.ui_state.request_pending_sync();
+            if crate::event_loop::restore_previous_profile_scope(
+                &self.runtime,
+                &self.ui,
+                &self.ui_state,
+                profile_id,
+                generation,
+            ) {
+                return;
+            }
+            // Superseded meanwhile: fall through to the retained
+            // request handling below.
+        }
+        // Serialize refresh pulls behind a pending profile-switch pull: core
+        // reports only an account UID on completion, which cannot separate a
+        // refresh (tokenless) pull from the switch pull when local profiles
+        // share an account. Retain the request instead of dropping it; the
+        // event loop runs it against the current profile once the switch
+        // resolves. The barrier also covers a failed switch's scope
+        // restoration, so the refresh cannot dispatch against the target
+        // profile's scope while the outgoing account is installed. The
+        // focus-sync debounce only advances when a refresh actually starts
+        // (see `dispatch_sync_now_actions`).
+        if self.ui_state.switch_barrier_active() {
+            self.ui_state.request_pending_sync();
+            // The switch may have resolved between the check above and
+            // retaining the request, in which case the event loop's
+            // deferred-refresh handling already ran and will not see this
+            // flag. Re-check: if the barrier is gone, take the retained flag
+            // and dispatch now; otherwise leave it for the event loop (or
+            // the restoration completion) to replay.
+            if !self.ui_state.switch_barrier_active() && self.ui_state.take_pending_sync() {
+                dispatch_sync_now_actions(&self.runtime, &self.ui_state);
+            }
+            return;
+        }
+        // Consume any retained flag this direct dispatch satisfies
+        // (e.g. retained through a failed rollback); a failed claim
+        // inside the dispatch re-retains it.
+        let _ = self.ui_state.take_pending_sync();
+        dispatch_sync_now_actions(&self.runtime, &self.ui_state);
     }
 
     /// Returns `true` when `path` is a `.torrent` file (case-insensitive).
@@ -1511,6 +1846,52 @@ impl WindowController {
     }
 }
 
+/// Dispatches one manual/focus refresh against the currently installed
+/// profile and advances the focus-sync debounce at that moment. The
+/// add-on pull is serialized behind any in-flight pull; when busy it is
+/// queued and dispatched by the event loop on its completion.
+pub(crate) fn dispatch_sync_now_actions(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: &AppUiState,
+) {
+    // Serialize admission + dispatch against profile scope/secrets
+    // commits (which take the same transition lock): a switch that
+    // wins the lock first makes the refresh claim below fail its
+    // barrier check and retain the request; a refresh that wins
+    // dispatches while the outgoing scope is still the one its
+    // actions were admitted under.
+    let _transition_guard = ui_state.profile_transition_lock();
+    let (has_auth, auth_key) = runtime.model().map_or((false, None), |model| {
+        (
+            model.ctx.profile.auth.is_some(),
+            model.ctx.profile.auth_key().cloned(),
+        )
+    });
+    // Serialize user pulls behind the one in-flight pull: when busy, the
+    // claim itself retains the whole refresh atomically (under the same
+    // lock that releases the slot), and the event loop replays it once
+    // the in-flight completion is consumed.
+    if has_auth && !ui_state.try_claim_refresh_user_pull() {
+        return;
+    }
+    ui_state.mark_sync_started();
+    let claim_addon_pull = ui_state.try_claim_standalone_addon_pull(auth_key);
+    for action in [
+        claim_addon_pull.then_some(ActionCtx::PullAddonsFromAPI),
+        has_auth.then_some(ActionCtx::PullUserFromAPI { token: None }),
+        has_auth.then_some(ActionCtx::SyncLibraryWithAPI),
+        has_auth.then_some(ActionCtx::PullNotifications),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::Ctx),
+            action: Action::Ctx(action),
+        });
+    }
+}
+
 /// Owns the running headless application runtime, embedded server, playback engines,
 /// and all UI-agnostic domain controllers.
 pub struct AppSession {
@@ -1522,7 +1903,6 @@ pub struct AppSession {
     pub playback_selections: Arc<PlaybackSelections>,
     pub download_manager: Arc<DownloadManager>,
     pub discord_rpc: Arc<discord::DiscordRpc>,
-    native_playback: Option<NativePlayback>,
     pub updater: UpdaterHandle,
     pub auth: AuthController,
     pub board: BoardController,
@@ -1549,9 +1929,24 @@ pub struct AppSession {
     download_ui_task: tokio::task::JoinHandle<()>,
 }
 
+impl_opaque_debug!(
+    StartupStorage,
+    SessionStartOptions,
+    ProfileController,
+    IntegrationController,
+    OperationsController,
+    StreamActionController,
+    WindowController,
+    AppSession,
+);
+
 impl AppSession {
     /// Runs asynchronous startup, profile preflight, storage hydration, embedded server
     /// launch, and runtime initialization, returning the live [`AppSession`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "startup stages share ownership and ordering constraints across runtime, server, and UI initialization"
+    )]
     pub async fn start(options: SessionStartOptions) -> anyhow::Result<Self> {
         let SessionStartOptions {
             ui,
@@ -1560,7 +1955,7 @@ impl AppSession {
             initial_command,
             commands,
             profile_selection_rx,
-            media_session,
+            media_session: _,
             updater_installer_request,
         } = options;
 
@@ -1584,6 +1979,10 @@ impl AppSession {
                 .await?;
 
         core_env::set_active_profile_scope(active_profile_id.as_str());
+        // Core loads this profile's account at startup: seed the
+        // last-installed tracker used as a failed switch's rollback
+        // target.
+        ui_state.note_profile_installed(active_profile_id.as_str());
         config::init_config().await;
         let mut config = config::load_config();
         download_manager.set_bandwidth_limit(
@@ -1618,10 +2017,7 @@ impl AppSession {
             operations_bandwidth_mbps: if config.download_bandwidth_limit_bps == 0 {
                 "0".to_owned()
             } else {
-                format!(
-                    "{:.1}",
-                    config.download_bandwidth_limit_bps as f64 * 8.0 / 1_000_000.0
-                )
+                format_bandwidth_mbps(config.download_bandwidth_limit_bps)
             },
             operations_backup_path: paths::get()
                 .root()
@@ -1655,7 +2051,7 @@ impl AppSession {
         tracing::info!("launching stream-server engine");
         let server_task = tokio::task::spawn_blocking(move || stream_server::start(server_cfg));
         let storage_task = tokio::spawn(load_startup_storage());
-        let playback_files_task = tokio::spawn(mpv_integration::prepare_playback_files());
+        let _playback_files_task = tokio::task::spawn(async {});
 
         let server_handle = server_task
             .await
@@ -1675,6 +2071,8 @@ impl AppSession {
             profile,
             library,
             streams_bucket,
+            content_settings,
+            stream_presets,
             server_urls,
             notifications,
             search_history,
@@ -1702,13 +2100,15 @@ impl AppSession {
                 profile,
                 library,
                 streams_bucket,
+                content_settings,
+                stream_presets,
                 server_urls,
                 notifications,
                 search_history,
                 dismissed_events,
             ),
-            auth_link: Default::default(),
-            data_export: Default::default(),
+            auth_link: stremio_core::models::link::Link::default(),
+            data_export: stremio_core::models::data_export::DataExport::default(),
             continue_watching_preview,
             board: CatalogsWithExtra::default(),
             discover: discover_model,
@@ -1717,14 +2117,14 @@ impl AppSession {
             search: CatalogsWithExtra::default(),
             local_search,
             calendar: Calendar::default(),
-            meta_details: Default::default(),
+            meta_details: stremio_core::models::meta_details::MetaDetails::default(),
             player: Player {
                 collect_seek_logs: true,
                 ..Default::default()
             },
             remote_addons,
             installed_addons,
-            addon_details: Default::default(),
+            addon_details: stremio_core::models::addon_details::AddonDetails::default(),
             streaming_server,
         };
 
@@ -1767,61 +2167,16 @@ impl AppSession {
             show_filtered,
         });
 
-        let hardware_decoding = runtime
-            .model()
-            .ok()
-            .map(|model| model.ctx.profile.settings.hardware_decoding)
-            .unwrap_or(config.hardware_acceleration);
-        let prepared_playback_files = match playback_files_task.await {
-            Ok(Ok(files)) => Some(files),
-            Ok(Err(error)) => {
-                tracing::error!(%error, "native MPV file preparation failed");
-                None
-            }
-            Err(error) => {
-                tracing::error!(%error, "native MPV file preparation task stopped");
-                None
-            }
-        };
-        let native_playback = prepared_playback_files.and_then(|prepared_files| {
-            match NativePlayback::start(
-                ui.clone(),
-                &runtime,
-                hardware_decoding,
-                Arc::clone(&discord_rpc),
-                Arc::clone(&media_session),
-                tokio::runtime::Handle::current(),
-                prepared_files,
-            ) {
-                Ok(playback) => Some(playback),
-                Err(error) => {
-                    tracing::error!(%error, "native MPV playback is unavailable");
-                    None
-                }
-            }
-        });
-        let native_playback_bridge = native_playback.as_ref().map(NativePlayback::bridge);
-
-        let (hover_preview_enabled, preview_player) = match native_playback_bridge.as_ref() {
-            Some(bridge) => {
-                let previews = bridge.previews();
-                (previews.is_enabled(), previews)
-            }
-            None => (
-                false,
-                crate::preview_player::PreviewPlayer::new(false, ui.clone()),
-            ),
-        };
         ui.emit(UiEvent::HoverPreviewConfig {
-            enabled: hover_preview_enabled,
-            delay_ms: i32::try_from(config.hover_trailer_preview_delay_ms)
-                .unwrap_or(DEFAULT_HOVER_PREVIEW_DELAY_MS as i32),
+            enabled: false,
+            delay_ms: i32::try_from(config.hover_trailer_preview_delay_ms).unwrap_or_else(|_| {
+                i32::try_from(DEFAULT_HOVER_PREVIEW_DELAY_MS).unwrap_or(i32::MAX)
+            }),
         });
 
         let hover_preview = HoverPreviewController::new(
             Arc::clone(&runtime),
             Arc::clone(&playback_selections),
-            preview_player,
             navigation.clone(),
             ui.clone(),
         );
@@ -1832,7 +2187,6 @@ impl AppSession {
             ui.clone(),
             Arc::clone(&ui_state),
             Arc::clone(&playback_selections),
-            native_playback_bridge.clone(),
             navigation.clone(),
             Arc::clone(&discord_rpc),
         );
@@ -1864,7 +2218,7 @@ impl AppSession {
             ui.clone(),
             Arc::clone(&ui_state),
         );
-        let switch_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let switch_lock = ui_state.profile_switch_lock();
         let addons = AddonsController::new(
             Arc::clone(&runtime),
             navigation.clone(),
@@ -1874,10 +2228,7 @@ impl AppSession {
         );
         let community_addons = CommunityAddonsController::new();
         let details = DetailsController::new(Arc::clone(&runtime), navigation.clone(), ui.clone());
-        let playback_port: Option<Arc<dyn crate::models::settings::PlaybackSettingsPort>> =
-            native_playback_bridge.clone().map(|bridge| {
-                Arc::new(bridge) as Arc<dyn crate::models::settings::PlaybackSettingsPort>
-            });
+        let playback_port: Option<Arc<dyn crate::models::settings::PlaybackSettingsPort>> = None;
         let (settings, settings_bootstrap) = SettingsController::new(
             Arc::clone(&runtime),
             config.clone(),
@@ -1890,7 +2241,6 @@ impl AppSession {
 
         let profiles_controller = ProfileController {
             runtime: Arc::clone(&runtime),
-            playback: native_playback_bridge.clone(),
             playback_selections: Arc::clone(&playback_selections),
             navigation: navigation.clone(),
             download_manager: Arc::clone(&download_manager),
@@ -1921,7 +2271,6 @@ impl AppSession {
         let streams_controller = StreamActionController {
             runtime: Arc::clone(&runtime),
             playback_selections: Arc::clone(&playback_selections),
-            native_playback_bridge,
             navigation: navigation.clone(),
             download_manager: Arc::clone(&download_manager),
             ui: ui.clone(),
@@ -1933,6 +2282,8 @@ impl AppSession {
         };
         let window_controller = WindowController {
             runtime: Arc::clone(&runtime),
+            ui_state: Arc::clone(&ui_state),
+            ui: ui.clone(),
         };
 
         let mut download_progress = download_manager.subscribe();
@@ -1958,6 +2309,23 @@ impl AppSession {
             let plugin_dir = paths::get().plugins().to_path_buf();
             crate::plugins::PluginManager::new(ui.clone(), plugin_dir)
         };
+
+        // Track the initial add-on refresh explicitly so the board stays in
+        // its loading state (instead of flashing an empty state) until it
+        // settles. The stored account is already installed at startup, and
+        // for a guest core answers the pull synchronously with its official
+        // add-ons, so every path settles through the pull's completion.
+        ui_state.begin_profile_addons_sync();
+        let startup_auth_key = runtime
+            .model()
+            .ok()
+            .and_then(|model| model.ctx.profile.auth_key().cloned());
+        if ui_state.arm_profile_addons_pull(startup_auth_key) {
+            runtime.dispatch(RuntimeAction {
+                field: Some(AppModelField::Ctx),
+                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
+            });
+        }
 
         if let Ok(initial_tab) = Tab::try_from(navigation.active_tab_index()) {
             sync_tab_from_model(initial_tab, &runtime, &navigation, &ui, &ui_state);
@@ -1989,7 +2357,6 @@ impl AppSession {
             playback_selections,
             download_manager,
             discord_rpc,
-            native_playback,
             updater,
             auth,
             board,
@@ -2017,20 +2384,6 @@ impl AppSession {
         })
     }
 
-    /// Returns a cloneable handle onto the native playback bridge when initialized.
-    #[must_use]
-    pub fn playback_bridge(&self) -> Option<NativePlaybackBridge> {
-        self.native_playback.as_ref().map(NativePlayback::bridge)
-    }
-
-    /// Returns the OpenGL `RenderSource` for embedding the video surface into a frontend.
-    #[must_use]
-    pub fn render_source(&self) -> Option<playback_mpv::RenderSource> {
-        self.native_playback
-            .as_ref()
-            .map(NativePlayback::render_source)
-    }
-
     /// Returns a sender for dispatching Lua plugin events when plugins are enabled.
     #[cfg(feature = "plugins")]
     #[must_use]
@@ -2049,21 +2402,18 @@ impl AppSession {
     }
 
     /// Shuts down updaters, background tasks, MPV, `stream-server`, and Turso checkpoints.
-    pub fn shutdown(mut self) -> anyhow::Result<()> {
+    /// Shuts down background tasks, the embedded server, and checkpoints the database.
+    pub fn shutdown(self) -> anyhow::Result<()> {
         self.updater.shutdown();
         self.command_task.abort();
         self.event_loop_task.abort();
         self.download_ui_task.abort();
-        let playback_result = match self.native_playback.take() {
-            Some(playback) => playback.shutdown(),
-            None => Ok(()),
-        };
         if let Err(error) = self.server_handle.shutdown() {
             tracing::warn!(%error, "stream-server was already stopped");
         }
         let server_result = self.server_handle.join();
 
-        let mut first_error = playback_result.err();
+        let mut first_error: Option<anyhow::Error> = None;
         match server_result {
             Ok(Some(source)) => tracing::info!(?source, "stream-server stopped"),
             Ok(None) => tracing::info!("stream-server stopped"),
@@ -2129,7 +2479,9 @@ pub fn trigger_initial_load(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
                     request: LibraryRequest {
                         r#type: None,
                         sort: Sort::LastWatched,
-                        page: Default::default(),
+                        page:
+                            stremio_core::models::library_with_filters::LibraryRequestPage::default(
+                            ),
                     },
                 },
             )),
@@ -2146,6 +2498,10 @@ pub fn trigger_initial_load(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
 }
 
 /// Synchronizes a single tab view immediately from the current runtime model snapshot.
+#[expect(
+    clippy::too_many_lines,
+    reason = "this exhaustive tab projection keeps related frontend state updates in one ordered dispatch"
+)]
 pub fn sync_tab_from_model(
     tab: Tab,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
@@ -2159,19 +2515,7 @@ pub fn sync_tab_from_model(
 
     match tab {
         Tab::Board => {
-            let snapshot = runtime.model().ok().map(|model| {
-                (
-                    model.continue_watching_preview.clone(),
-                    model.board.clone(),
-                    model.ctx.profile.addons.clone(),
-                )
-            });
-            if let Some((continue_watching, board, addons)) = snapshot
-                && let Some(view) =
-                    models::board::build_sync(&continue_watching, &board, &addons, runtime)
-            {
-                ui.emit(UiEvent::BoardSynced(view));
-            }
+            models::board::sync_from_runtime(runtime, ui, ui_state);
         }
         Tab::Discover | Tab::Movies | Tab::Shows | Tab::Anime | Tab::Kids => {
             models::discover::clear_sync_state();
@@ -2180,6 +2524,7 @@ pub fn sync_tab_from_model(
                     &discover,
                     runtime,
                     navigation,
+                    ui,
                     ui_state.logical_width(),
                 );
                 if let Some(view) = maybe_view {
@@ -2202,7 +2547,7 @@ pub fn sync_tab_from_model(
                     let ((has_next_page, authenticated), maybe_view) = models::library::build_sync(
                         &continue_watching_library,
                         runtime,
-                        true,
+                        models::library::LibraryViewMode::ContinueWatching,
                         logical_width,
                     );
                     if let Some(view) = maybe_view {
@@ -2214,8 +2559,12 @@ pub fn sync_tab_from_model(
                         });
                     }
                 } else {
-                    let ((has_next_page, authenticated), maybe_view) =
-                        models::library::build_sync(&library, runtime, false, logical_width);
+                    let ((has_next_page, authenticated), maybe_view) = models::library::build_sync(
+                        &library,
+                        runtime,
+                        models::library::LibraryViewMode::FullLibrary,
+                        logical_width,
+                    );
                     if let Some(view) = maybe_view {
                         ui.emit(UiEvent::LibrarySynced(view));
                     } else {
@@ -2295,6 +2644,8 @@ pub async fn load_startup_storage() -> StartupStorage {
         library_recent_result,
         library_result,
         streams_result,
+        content_settings_result,
+        stream_presets_result,
         server_urls_result,
         legacy_server_urls_result,
         notifications_result,
@@ -2307,6 +2658,12 @@ pub async fn load_startup_storage() -> StartupStorage {
         ),
         DesktopEnv::get_storage::<stremio_core::types::library::LibraryBucket>(LIBRARY_STORAGE_KEY),
         DesktopEnv::get_storage::<stremio_core::types::streams::StreamsBucket>(STREAMS_STORAGE_KEY),
+        DesktopEnv::get_storage::<stremio_core::types::content_settings::ContentSettingsBucket>(
+            CONTENT_SETTINGS_STORAGE_KEY
+        ),
+        DesktopEnv::get_storage::<stremio_core::types::stream_presets::StreamPresetsBucket>(
+            STREAM_PRESETS_STORAGE_KEY
+        ),
         DesktopEnv::get_storage::<stremio_core::types::server_urls::ServerUrlsBucket>(
             STREAMING_SERVER_URLS_STORAGE_KEY
         ),
@@ -2334,6 +2691,14 @@ pub async fn load_startup_storage() -> StartupStorage {
     }
     let streams_bucket = storage_value(STREAMS_STORAGE_KEY, streams_result)
         .unwrap_or_else(|| stremio_core::types::streams::StreamsBucket::new(profile.uid()));
+    let content_settings = storage_value(CONTENT_SETTINGS_STORAGE_KEY, content_settings_result)
+        .unwrap_or_else(|| {
+            stremio_core::types::content_settings::ContentSettingsBucket::new(profile.uid())
+        });
+    let stream_presets = storage_value(STREAM_PRESETS_STORAGE_KEY, stream_presets_result)
+        .unwrap_or_else(|| {
+            stremio_core::types::stream_presets::StreamPresetsBucket::new(profile.uid())
+        });
     let server_urls = storage_value(STREAMING_SERVER_URLS_STORAGE_KEY, server_urls_result)
         .or_else(|| storage_value("server_urls", legacy_server_urls_result))
         .unwrap_or_else(|| {
@@ -2365,6 +2730,8 @@ pub async fn load_startup_storage() -> StartupStorage {
         profile,
         library,
         streams_bucket,
+        content_settings,
+        stream_presets,
         server_urls,
         notifications,
         search_history,
@@ -2482,11 +2849,15 @@ fn profile_items(profiles: &[profiles::LocalProfile]) -> Vec<ProfileItemView> {
 }
 
 async fn refresh_profile_projection(ui: &UiHandle, status: Option<String>) {
+    let selected_id = profiles::active_profile_id()
+        .await
+        .ok()
+        .map(|id| id.as_str().to_owned());
     match profiles::list_profiles().await {
         Ok(list) => {
             ui.emit(UiEvent::LocalProfilesUpdated {
                 profiles: profile_items(&list),
-                selected_id: None,
+                selected_id,
             });
             ui.emit(UiEvent::ProfileManagerError(status.unwrap_or_default()));
         }
@@ -2533,6 +2904,10 @@ async fn load_profile_customization(ui: &UiHandle, profile: &profiles::ProfileId
     }
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "restore_ready is forwarded unchanged to the matching UI event field"
+)]
 fn emit_operations_status(ui: &UiHandle, message: String, restore_ready: bool) {
     ui.emit(UiEvent::OperationsStatus {
         message,

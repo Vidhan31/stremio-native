@@ -169,7 +169,7 @@ async fn memory_snapshot_for_state(state: &AppState) -> MemorySnapshot {
     for selection in &download_engine.streams.active_multifile_selections {
         active_disk_files.insert((selection.info_hash.clone(), selection.file_idx));
     }
-    let active_disk_downloads = active_disk_files.len() as u64;
+    let active_disk_downloads = u64::try_from(active_disk_files.len()).unwrap_or(u64::MAX);
 
     MemorySnapshot {
         process: process_memory_snapshot(),
@@ -326,15 +326,14 @@ pub(crate) async fn current_log(
     }
 
     let lines = query.lines.unwrap_or(500).clamp(1, 5000);
-    let path = match query.format.as_deref() {
-        Some("json") | Some("jsonl") => latest_log_with_extension(&state.log_dir, "jsonl"),
-        _ => {
-            let current = state.log_dir.join("server_current.log");
-            if current.exists() {
-                Some(current)
-            } else {
-                latest_log_with_extension(&state.log_dir, "log")
-            }
+    let path = if let Some("json" | "jsonl") = query.format.as_deref() {
+        latest_log_with_extension(&state.log_dir, "jsonl")
+    } else {
+        let current = state.log_dir.join("server_current.log");
+        if current.exists() {
+            Some(current)
+        } else {
+            latest_log_with_extension(&state.log_dir, "log")
         }
     };
 
@@ -475,6 +474,16 @@ pub(crate) fn tail_lines(path: &Path, max_lines: usize) -> std::io::Result<Vec<S
 }
 
 pub(crate) fn build_diagnostics_zip(state: &AppState) -> anyhow::Result<Vec<u8>> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DiagnosticManifest {
+        server_version: &'static str,
+        git_sha: &'static str,
+        process_id: u32,
+        log_dir: String,
+        settings_path: String,
+    }
+
     let cursor = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(cursor);
     let options = zip::write::SimpleFileOptions::default()
@@ -497,16 +506,6 @@ pub(crate) fn build_diagnostics_zip(state: &AppState) -> anyhow::Result<Vec<u8>>
     if let Ok(settings) = std::fs::read_to_string(&state.settings_path) {
         zip.start_file("settings.redacted.json", options)?;
         zip.write_all(redact_settings_json(&settings).as_bytes())?;
-    }
-
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct DiagnosticManifest {
-        server_version: &'static str,
-        git_sha: &'static str,
-        process_id: u32,
-        log_dir: String,
-        settings_path: String,
     }
 
     let manifest = DiagnosticManifest {

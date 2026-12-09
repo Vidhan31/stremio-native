@@ -1,7 +1,7 @@
 //! Locates (and, when necessary, downloads) the `yt-dlp` binary used to resolve
-//! YouTube stream URLs.
+//! `YouTube` stream URLs.
 //!
-//! YouTube rotates its player signature scheme every few weeks, so a copy of the
+//! `YouTube` rotates its player signature scheme every few weeks, so a copy of the
 //! extractor pinned at build time stops working long before the next server
 //! release. The binary is therefore treated as refreshable data rather than as a
 //! build artifact: it lives next to the other downloaded tools and is re-fetched
@@ -17,16 +17,20 @@ use tracing::{info, warn};
 /// Overrides discovery entirely; intended for packagers who ship their own copy.
 const PATH_OVERRIDE_ENV: &str = "STREMIO_YTDLP_PATH";
 
-/// Re-download the managed copy once it is older than this. YouTube breaks
+/// Re-download the managed copy once it is older than this. `YouTube` breaks
 /// extractors far more often than the server ships, so this is deliberately
 /// shorter than a typical release cycle.
-const REFRESH_AFTER: Duration = Duration::from_secs(168 * 3600);
+const REFRESH_AFTER: Duration = Duration::from_hours(168);
 
 /// Resolution touches the filesystem and the network, so it is serialised: a
 /// burst of trailer hovers would otherwise start one download per request.
 static RESOLVE_LOCK: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Returns a path to a usable `yt-dlp`, downloading it if there is no copy yet.
+///
+/// # Errors
+///
+/// Returns an error if `yt-dlp` cannot be discovered or downloaded.
 pub async fn resolve(config_dir: &Path) -> Result<PathBuf> {
     let mut cached = RESOLVE_LOCK.lock().await;
     if let Some(path) = cached.as_ref()
@@ -113,7 +117,7 @@ fn is_stale(path: &Path) -> bool {
         .is_ok_and(|age| age > REFRESH_AFTER)
 }
 
-/// Where the server keeps its own copy. Mirrors the FFmpeg setup's preference
+/// Where the server keeps its own copy. Mirrors the `FFmpeg` setup's preference
 /// order so both tools land in the same place on a given machine.
 fn managed_path(config_dir: &Path) -> Result<PathBuf> {
     let file_name = if cfg!(windows) {

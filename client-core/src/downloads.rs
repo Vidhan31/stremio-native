@@ -131,6 +131,8 @@ pub struct DownloadManager {
     bandwidth_gate: Arc<Mutex<std::time::Instant>>,
 }
 
+impl_opaque_debug!(DownloadManager);
+
 pub async fn list_jobs(profile_id: &str) -> Result<Vec<DownloadJob>, DownloadError> {
     let conn = crate::db::get_conn()
         .await
@@ -276,7 +278,7 @@ pub async fn project_active_profile(ui: UiHandle) {
         let active_id = crate::profiles::active_profile_id()
             .await
             .map_err(|_| DownloadError::Database)?;
-        profile_id = active_id.as_str().to_owned();
+        active_id.as_str().clone_into(&mut profile_id);
         list_jobs(active_id.as_str()).await
     }
     .await;
@@ -287,7 +289,7 @@ pub async fn project_active_profile(ui: UiHandle) {
                     let progress = job
                         .bytes_total
                         .filter(|total| *total > 0)
-                        .map(|total| job.bytes_downloaded as f32 / total as f32)
+                        .map(|total| download_fraction(job.bytes_downloaded, total))
                         .unwrap_or_default()
                         .clamp(0.0, 1.0);
                     let status = match job.state {
@@ -297,8 +299,7 @@ pub async fn project_active_profile(ui: UiHandle) {
                             "{} / {}",
                             format_bytes(job.bytes_downloaded),
                             job.bytes_total
-                                .map(format_bytes)
-                                .unwrap_or_else(|| "Unknown".to_owned())
+                                .map_or_else(|| "Unknown".to_owned(), format_bytes)
                         ),
                         DownloadState::Paused => "Paused".to_owned(),
                         DownloadState::Completed => "Completed".to_owned(),
@@ -580,11 +581,12 @@ impl DownloadManager {
                 return Ok(());
             }
             let chunk = chunk.map_err(|_| DownloadError::Network)?;
-            self.throttle(chunk.len() as u64).await;
+            let chunk_bytes = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            self.throttle(chunk_bytes).await;
             file.write_all(&chunk)
                 .await
                 .map_err(|_| DownloadError::Filesystem)?;
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            downloaded = downloaded.saturating_add(chunk_bytes);
             update_progress(&job.id, DownloadState::Downloading, downloaded, bytes_total).await?;
             let _ = self.progress.send(Some(DownloadProgress {
                 job_id: job.id.clone(),
@@ -609,6 +611,11 @@ impl DownloadManager {
         Ok(())
     }
 
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "bandwidth throttling only needs an approximate duration"
+    )]
     async fn throttle(&self, bytes: u64) {
         let limit = self.bandwidth_limit.load(Ordering::Acquire);
         if limit == 0 || bytes == 0 {
@@ -630,6 +637,8 @@ async fn persist_new_job(job: &DownloadJob) -> Result<(), DownloadError> {
     let conn = crate::db::get_conn()
         .await
         .map_err(|_| DownloadError::Database)?;
+    let bytes_downloaded = db_bytes(job.bytes_downloaded)?;
+    let bytes_total = job.bytes_total.map(db_bytes).transpose()?;
     conn.execute(
         "INSERT INTO download_jobs(
             id, profile_id, title, filename, destination, state, source_kind,
@@ -644,8 +653,8 @@ async fn persist_new_job(job: &DownloadJob) -> Result<(), DownloadError> {
             job.state.as_db(),
             job.source_kind.as_db(),
             job.credential_ref.expose_id(),
-            job.bytes_downloaded as i64,
-            job.bytes_total.map(|value| value as i64),
+            bytes_downloaded,
+            bytes_total,
             job.created_at,
             job.updated_at,
         ),
@@ -677,6 +686,13 @@ async fn load_job(job_id: &str) -> Result<DownloadJob, DownloadError> {
 }
 
 fn job_from_row(row: &turso::Row) -> Result<DownloadJob, DownloadError> {
+    let bytes_downloaded = row
+        .get::<i64>(8)
+        .map_err(|_| DownloadError::Database)?
+        .max(0);
+    let bytes_total = row
+        .get::<Option<i64>>(9)
+        .map_err(|_| DownloadError::Database)?;
     Ok(DownloadJob {
         id: row.get(0).map_err(|_| DownloadError::Database)?,
         profile_id: row.get(1).map_err(|_| DownloadError::Database)?,
@@ -688,14 +704,10 @@ fn job_from_row(row: &turso::Row) -> Result<DownloadJob, DownloadError> {
         credential_ref: CredentialRef::new(
             row.get::<String>(7).map_err(|_| DownloadError::Database)?,
         )?,
-        bytes_downloaded: row
-            .get::<i64>(8)
-            .map_err(|_| DownloadError::Database)?
-            .max(0) as u64,
-        bytes_total: row
-            .get::<Option<i64>>(9)
-            .map_err(|_| DownloadError::Database)?
-            .map(|value| value.max(0) as u64),
+        bytes_downloaded: u64::try_from(bytes_downloaded)
+            .expect("non-negative i64 values fit in u64"),
+        bytes_total: bytes_total
+            .map(|value| u64::try_from(value.max(0)).expect("non-negative i64 values fit in u64")),
         error_code: row.get(10).map_err(|_| DownloadError::Database)?,
         created_at: row.get(11).map_err(|_| DownloadError::Database)?,
         updated_at: row.get(12).map_err(|_| DownloadError::Database)?,
@@ -734,14 +746,16 @@ async fn update_progress(
         .await
         .map_err(|_| DownloadError::Database)?;
     let completed_at = (state == DownloadState::Completed).then(|| chrono::Utc::now().timestamp());
+    let downloaded = db_bytes(downloaded)?;
+    let total = total.map(db_bytes).transpose()?;
     conn.execute(
         "UPDATE download_jobs
          SET state = ?, bytes_downloaded = ?, bytes_total = ?, error_code = NULL,
              updated_at = ?, completed_at = ? WHERE id = ?",
         (
             state.as_db(),
-            downloaded as i64,
-            total.map(|value| value as i64),
+            downloaded,
+            total,
             chrono::Utc::now().timestamp(),
             completed_at,
             job_id,
@@ -750,6 +764,19 @@ async fn update_progress(
     .await
     .map_err(|_| DownloadError::Database)?;
     Ok(())
+}
+
+fn db_bytes(bytes: u64) -> Result<i64, DownloadError> {
+    i64::try_from(bytes).map_err(|_| DownloadError::Database)
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "download progress is a bounded display fraction"
+)]
+fn download_fraction(downloaded: u64, total: u64) -> f32 {
+    (downloaded as f32 / total as f32).clamp(0.0, 1.0)
 }
 
 fn parse_state(value: &str) -> DownloadState {
@@ -845,6 +872,11 @@ fn error_code(error: &DownloadError) -> &'static str {
     }
 }
 
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "human-readable byte formatting intentionally uses approximate floating-point units"
+)]
 fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
@@ -876,5 +908,19 @@ mod tests {
             part_path(Path::new("C:/Media/Movie.mkv")),
             PathBuf::from("C:/Media/Movie.mkv.part")
         );
+    }
+
+    #[test]
+    fn download_progress_is_a_bounded_fraction() {
+        assert_eq!(download_fraction(5, 10), 0.5);
+        assert_eq!(download_fraction(15, 10), 1.0);
+    }
+
+    #[test]
+    fn database_byte_counts_reject_values_outside_signed_integer_range() {
+        let largest_database_count =
+            u64::try_from(i64::MAX).expect("non-negative i64 values fit in u64");
+        assert_eq!(db_bytes(largest_database_count), Ok(i64::MAX));
+        assert_eq!(db_bytes(u64::MAX), Err(DownloadError::Database));
     }
 }

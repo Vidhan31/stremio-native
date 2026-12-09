@@ -81,6 +81,7 @@ pub enum NavigationIntent {
     SelectTab(Tab),
     OpenSearch { query: String },
     SelectDiscoverPreview { media_id: String },
+    ClearDiscoverPreview,
     OpenAddonDetails { transport_url: String },
     OpenDetails { media_id: String },
     OpenPlayer,
@@ -108,6 +109,7 @@ pub struct NavigationSnapshot {
     pub routes: Vec<Route>,
     pub revision: u64,
     pub discover_preview_id: Option<String>,
+    pub can_go_forward: bool,
 }
 
 impl NavigationSnapshot {
@@ -144,6 +146,10 @@ impl NavigationSnapshot {
         matches!(self.routes.last(), Some(Route::AddonDetails { .. }))
     }
 
+    pub fn can_go_back(&self) -> bool {
+        self.routes.len() > 1
+    }
+
     pub fn details_presentation(&self, media_id: &str) -> Option<DetailsPresentation> {
         if self.routes.iter().rev().any(
             |route| matches!(route, Route::Details { media_id: expected } if expected == media_id),
@@ -178,6 +184,8 @@ pub struct NavigationController {
     forward_history: Arc<Mutex<Vec<NavigationHistoryEntry>>>,
 }
 
+impl_opaque_debug!(NavigationController);
+
 impl NavigationController {
     pub fn new(initial_tab: i32) -> Self {
         let tab = Tab::try_from(initial_tab).unwrap_or_else(|invalid| {
@@ -189,6 +197,7 @@ impl NavigationController {
                 routes: vec![Route::Tab(tab)],
                 revision: 0,
                 discover_preview_id: None,
+                can_go_forward: false,
             })),
             forward_history: Arc::new(Mutex::new(Vec::new())),
         }
@@ -206,17 +215,25 @@ impl NavigationController {
         self.read_state().show_player()
     }
 
+    pub fn can_go_forward(&self) -> bool {
+        self.read_state().can_go_forward
+    }
+
     pub fn details_presentation(&self, media_id: &str) -> Option<DetailsPresentation> {
         self.read_state().details_presentation(media_id)
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "keep the public owned-intent API while preserving it for transition logging"
+    )]
     pub fn dispatch(&self, intent: NavigationIntent) -> NavigationTransition {
         let mut state = self.write_state();
         let before = state.clone();
         let changed = match &intent {
             NavigationIntent::Back => {
                 let history_entry = NavigationHistoryEntry::from(&*state);
-                let changed = reduce(&mut state, intent.clone());
+                let changed = reduce(&mut state, &intent);
                 if changed {
                     self.lock_forward_history().push(history_entry);
                 }
@@ -235,7 +252,7 @@ impl NavigationController {
                 true
             }
             _ => {
-                let changed = reduce(&mut state, intent.clone());
+                let changed = reduce(&mut state, &intent);
                 if changed {
                     self.lock_forward_history().clear();
                 }
@@ -245,6 +262,7 @@ impl NavigationController {
         if changed {
             state.revision = state.revision.wrapping_add(1);
         }
+        state.can_go_forward = !self.lock_forward_history().is_empty();
         let after = state.clone();
         drop(state);
 
@@ -268,26 +286,26 @@ impl NavigationController {
     fn read_state(&self) -> RwLockReadGuard<'_, NavigationSnapshot> {
         self.state
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn write_state(&self) -> RwLockWriteGuard<'_, NavigationSnapshot> {
         self.state
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_forward_history(&self) -> std::sync::MutexGuard<'_, Vec<NavigationHistoryEntry>> {
         self.forward_history
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
-fn reduce(state: &mut NavigationSnapshot, intent: NavigationIntent) -> bool {
+fn reduce(state: &mut NavigationSnapshot, intent: &NavigationIntent) -> bool {
     match intent {
         NavigationIntent::SelectTab(tab) => {
-            let routes = vec![Route::Tab(tab)];
+            let routes = vec![Route::Tab(*tab)];
             let preview = tab
                 .is_discovery()
                 .then(|| state.discover_preview_id.clone())
@@ -301,7 +319,9 @@ fn reduce(state: &mut NavigationSnapshot, intent: NavigationIntent) -> bool {
         }
         NavigationIntent::OpenSearch { query } => {
             state.routes.truncate(usize::from(!state.routes.is_empty()));
-            state.routes.push(Route::Search { query });
+            state.routes.push(Route::Search {
+                query: query.clone(),
+            });
             state.discover_preview_id = None;
             true
         }
@@ -311,7 +331,14 @@ fn reduce(state: &mut NavigationSnapshot, intent: NavigationIntent) -> bool {
             {
                 return false;
             }
-            state.discover_preview_id = Some(media_id);
+            state.discover_preview_id = Some(media_id.clone());
+            true
+        }
+        NavigationIntent::ClearDiscoverPreview => {
+            if state.discover_preview_id.is_none() {
+                return false;
+            }
+            state.discover_preview_id = None;
             true
         }
         NavigationIntent::OpenAddonDetails { transport_url } => {
@@ -321,7 +348,9 @@ fn reduce(state: &mut NavigationSnapshot, intent: NavigationIntent) -> bool {
             while matches!(state.routes.last(), Some(Route::AddonDetails { .. })) {
                 state.routes.pop();
             }
-            state.routes.push(Route::AddonDetails { transport_url });
+            state.routes.push(Route::AddonDetails {
+                transport_url: transport_url.clone(),
+            });
             true
         }
         NavigationIntent::OpenDetails { media_id } => {
@@ -331,7 +360,9 @@ fn reduce(state: &mut NavigationSnapshot, intent: NavigationIntent) -> bool {
             ) {
                 state.routes.pop();
             }
-            state.routes.push(Route::Details { media_id });
+            state.routes.push(Route::Details {
+                media_id: media_id.clone(),
+            });
             true
         }
         NavigationIntent::OpenPlayer => {
@@ -463,6 +494,20 @@ mod tests {
 
         assert!(transition.changed);
         assert_eq!(transition.after.routes, expected);
+        assert!(!transition.after.can_go_forward);
+    }
+
+    #[test]
+    fn back_transition_snapshot_includes_forward_availability() {
+        let navigation = NavigationController::new(Tab::Board.index());
+        navigation.dispatch(NavigationIntent::OpenDetails {
+            media_id: "movie-a".to_owned(),
+        });
+
+        let transition = navigation.dispatch(NavigationIntent::Back);
+
+        assert!(transition.after.can_go_forward);
+        assert!(navigation.snapshot().can_go_forward);
     }
 
     #[test]

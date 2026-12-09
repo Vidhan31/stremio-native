@@ -78,15 +78,13 @@ impl ProxyTarget {
                 }
             }
 
-            if !target_url_str.is_empty() {
-                if !path_seg.is_empty() {
-                    if !target_url_str.ends_with('/') {
-                        target_url_str.push('/');
-                    }
-                    target_url_str.push_str(path_seg);
-                }
-            } else {
+            if target_url_str.is_empty() {
                 target_url_str = rest.to_string();
+            } else if !path_seg.is_empty() {
+                if !target_url_str.ends_with('/') {
+                    target_url_str.push('/');
+                }
+                target_url_str.push_str(path_seg);
             }
         }
 
@@ -121,7 +119,9 @@ pub(crate) async fn proxy_handler(
         Err(err) => return (StatusCode::BAD_REQUEST, err).into_response(),
     };
 
-    let mut req_builder = state.proxy_http_client.request(method, target.url.clone());
+    let mut req_builder = state
+        .proxy_http_client
+        .request(method.clone(), target.url.clone());
 
     for header_name in ALLOWED_REQUEST_HEADERS {
         if let Some(value) = headers.get(header_name) {
@@ -129,69 +129,110 @@ pub(crate) async fn proxy_handler(
         }
     }
 
-    for (name, value) in target.custom_headers {
+    for (name, value) in &target.custom_headers {
         req_builder = req_builder.header(name, value);
     }
 
-    let response = match req_builder.send().await {
-        Ok(resp) => resp,
+    let upstream_response = match req_builder.send().await {
+        Ok(reply) => reply,
         Err(e) => return (StatusCode::BAD_GATEWAY, format!("Proxy error: {e}")).into_response(),
     };
 
-    let status = response.status();
-    let mut res_builder = Response::builder().status(status);
+    proxy_response(upstream_response, method, &target).await
+}
 
-    let res_headers = response.headers().clone();
+async fn proxy_response(
+    upstream_response: reqwest::Response,
+    method: Method,
+    target: &ProxyTarget,
+) -> Response {
+    let status = upstream_response.status();
+    let mut reply_builder = Response::builder().status(status);
+
+    let res_headers = upstream_response.headers().clone();
     let content_type = res_headers
         .get(header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    let is_playlist = target.url.path().ends_with(".m3u8")
-        || target.url.path().ends_with(".m3u")
+    let url_ext = std::path::Path::new(target.url.path())
+        .extension()
+        .and_then(|e| e.to_str());
+    let is_playlist = url_ext
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u"))
         || content_type.contains("mpegurl");
+    let should_rewrite_playlist = is_playlist && status != StatusCode::PARTIAL_CONTENT;
 
     for header_name in ALLOWED_RESPONSE_HEADERS {
         // Do not forward upstream Content-Length for playlists, as the rewritten playlist body size differs
-        if is_playlist && header_name == header::CONTENT_LENGTH {
+        if should_rewrite_playlist && header_name == header::CONTENT_LENGTH {
             continue;
         }
         if let Some(value) = res_headers.get(header_name) {
-            res_builder = res_builder.header(header_name.clone(), value);
+            reply_builder = reply_builder.header(header_name.clone(), value);
         }
     }
 
-    for (name, value) in target.custom_response_headers {
-        res_builder = res_builder.header(name, value);
+    for (name, value) in &target.custom_response_headers {
+        reply_builder = reply_builder.header(name, value);
     }
 
-    res_builder = res_builder
+    reply_builder = reply_builder
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
         .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "*");
 
-    if is_playlist {
-        let body = response.text().await.unwrap_or_default();
+    if should_rewrite_playlist && method == Method::HEAD {
+        if let Some(headers) = reply_builder.headers_mut() {
+            headers.remove(header::CONTENT_LENGTH);
+        }
+        return reply_builder.body(Body::empty()).map_or_else(
+            |e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to build proxy response: {e}"),
+                )
+                    .into_response()
+            },
+            IntoResponse::into_response,
+        );
+    }
+
+    if should_rewrite_playlist {
+        let body = match upstream_response.text().await {
+            Ok(body) => body,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed to read upstream playlist: {e}"),
+                )
+                    .into_response();
+            }
+        };
         let rewritten = rewrite_playlist(&body, &target.url);
-        res_builder = res_builder.header(header::CONTENT_LENGTH, rewritten.len());
-        return match res_builder.body(Body::from(rewritten)) {
-            Ok(res) => res.into_response(),
-            Err(e) => (
+        reply_builder = reply_builder.header(header::CONTENT_LENGTH, rewritten.len());
+        return reply_builder.body(Body::from(rewritten)).map_or_else(
+            |e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to build proxy response: {e}"),
+                )
+                    .into_response()
+            },
+            IntoResponse::into_response,
+        );
+    }
+
+    let stream = upstream_response.bytes_stream();
+    reply_builder.body(Body::from_stream(stream)).map_or_else(
+        |e| {
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to build proxy response: {e}"),
             )
-                .into_response(),
-        };
-    }
-
-    let stream = response.bytes_stream();
-    match res_builder.body(Body::from_stream(stream)) {
-        Ok(res) => res.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to build proxy response: {e}"),
-        )
-            .into_response(),
-    }
+                .into_response()
+        },
+        IntoResponse::into_response,
+    )
 }
 
 fn rewrite_uri(uri: &str, base_url: &Url) -> String {
@@ -257,6 +298,43 @@ fn rewrite_playlist(body: &str, base_url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    fn test_target(path: &str) -> ProxyTarget {
+        ProxyTarget {
+            url: Url::parse(&format!("http://example.test/{path}")).expect("valid test URL"),
+            custom_headers: HashMap::new(),
+            custom_response_headers: HashMap::new(),
+        }
+    }
+
+    async fn upstream_response(method: Method, raw_response: &'static str) -> reqwest::Response {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local upstream");
+        let address = listener.local_addr().expect("local upstream address");
+
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept local request");
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await;
+            stream
+                .write_all(raw_response.as_bytes())
+                .await
+                .expect("write local response");
+            stream.shutdown().await.expect("close local response");
+        });
+
+        reqwest::Client::new()
+            .request(method, format!("http://{address}/playlist.m3u8"))
+            .send()
+            .await
+            .expect("receive local upstream response")
+    }
 
     #[test]
     fn test_proxy_target_parse_standard_query() {
@@ -324,5 +402,81 @@ mod tests {
         assert!(
             rewritten_media.contains("/proxy/?d=https%3A%2F%2Fcdn.example.com%2Fmedia%2Fseg0.m4s")
         );
+    }
+
+    #[tokio::test]
+    async fn head_playlist_omits_unknown_rewritten_content_length() {
+        let upstream = upstream_response(
+            Method::HEAD,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: 93\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        let response = proxy_response(upstream, Method::HEAD, &test_target("playlist.m3u8")).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+        assert!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("read response body")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn head_non_playlist_preserves_upstream_content_length() {
+        let upstream = upstream_response(
+            Method::HEAD,
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+
+        let response = proxy_response(upstream, Method::HEAD, &test_target("video.mp4")).await;
+
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH),
+            Some(&"1024".parse().expect("valid header value"))
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_playlist_response_preserves_range_headers_and_body() {
+        let upstream = upstream_response(
+            Method::GET,
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: 30\r\nContent-Range: bytes 0-29/100\r\nConnection: close\r\n\r\n#EXTM3U\n#EXTINF:4,\nsegment.ts\n",
+        )
+        .await;
+
+        let response = proxy_response(upstream, Method::GET, &test_target("playlist.m3u8")).await;
+
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers().get(header::CONTENT_RANGE),
+            Some(&"bytes 0-29/100".parse().expect("valid range header"))
+        );
+        assert_eq!(
+            response.headers().get(header::CONTENT_LENGTH),
+            Some(&"30".parse().expect("valid content length"))
+        );
+        assert_eq!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("read response body"),
+            "#EXTM3U\n#EXTINF:4,\nsegment.ts\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_upstream_playlist_returns_gateway_error() {
+        let upstream = upstream_response(
+            Method::GET,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: 20\r\nConnection: close\r\n\r\n#EXTM3U",
+        )
+        .await;
+
+        let response = proxy_response(upstream, Method::GET, &test_target("playlist.m3u8")).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     }
 }

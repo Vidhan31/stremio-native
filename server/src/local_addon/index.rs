@@ -13,7 +13,7 @@ pub struct IndexItem {
     pub file_idx: Option<usize>,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct LocalIndex {
     // Map IMDB ID -> List of Files (VideoMetadata + Path)
     // Helps aggregating episodes for a series
@@ -35,7 +35,7 @@ impl LocalIndex {
         let key = if !item.id.is_empty() {
             item.id.clone()
         } else if let Some(ref imdb) = item.imdb_id {
-            format!("local:{}", imdb)
+            format!("local:{imdb}")
         } else {
             // Fallback for non-identified items: Hash the path to be deterministic!
             let mut hasher = std::collections::hash_map::DefaultHasher::new();

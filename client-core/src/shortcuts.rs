@@ -52,6 +52,10 @@ pub enum HotkeyBehavior {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "keyboard modifiers are independent flags in the shortcut serialization format"
+)]
 pub struct KeyChord {
     pub key: String,
     #[serde(default)]
@@ -321,9 +325,15 @@ pub fn save_config(config: &HotkeyConfig) -> std::io::Result<()> {
     fs::write(config_path(), encoded)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlayerMenuState {
+    Open,
+    Closed,
+}
+
 #[must_use]
-pub fn should_dispatch(binding: &HotkeyBinding, player_menu_open: bool) -> bool {
-    !player_menu_open
+pub fn should_dispatch(binding: &HotkeyBinding, player_menu_state: PlayerMenuState) -> bool {
+    player_menu_state == PlayerMenuState::Closed
         || binding.context != HotkeyContext::Player
         || binding.action == HotkeyAction::CloseOverlayOrPlayer
 }
@@ -525,7 +535,7 @@ mod tests {
                 HotkeyBinding {
                     action: HotkeyAction::ToggleMute,
                     context: HotkeyContext::Player,
-                    chord: chord.clone(),
+                    chord,
                     behavior: HotkeyBehavior::Press,
                 },
             ],
@@ -572,7 +582,7 @@ mod tests {
             behavior: HotkeyBehavior::Press,
         };
 
-        assert!(!should_dispatch(&binding, true));
+        assert!(!should_dispatch(&binding, PlayerMenuState::Open));
     }
 
     #[test]
@@ -584,6 +594,6 @@ mod tests {
             behavior: HotkeyBehavior::Press,
         };
 
-        assert!(should_dispatch(&binding, true));
+        assert!(should_dispatch(&binding, PlayerMenuState::Open));
     }
 }

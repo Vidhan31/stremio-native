@@ -1,3 +1,5 @@
+//! HTTP error types and Axum response conversion for `server`.
+
 use axum::{
     Json,
     http::StatusCode,
@@ -5,47 +7,64 @@ use axum::{
 };
 use std::borrow::Cow;
 
+/// JSON error wrapper returned by HTTP API endpoints.
 #[derive(Debug, serde::Serialize)]
 pub struct ErrorEnvelope {
+    /// Error payload.
     pub error: ErrorDetail,
 }
 
+/// Inner error message payload.
 #[derive(Debug, serde::Serialize)]
 pub struct ErrorDetail {
+    /// Human-readable error description.
     pub message: String,
 }
 
+/// Application error type mapped to HTTP status codes.
 #[derive(Debug)]
 pub enum AppError {
+    /// Resource was not found (`404`).
     NotFound(String),
+    /// Request parameters or body were invalid (`400`).
     BadRequest(String),
+    /// Byte range header was invalid or out of bounds (`416`).
     RangeNotSatisfiable(String),
+    /// Upstream or torrent operation timed out (`504`).
     Timeout(String),
+    /// Feature or endpoint is unsupported (`501`).
     Unsupported(Cow<'static, str>),
+    /// Unexpected internal server error (`500`).
     Internal(anyhow::Error),
 }
 
 impl AppError {
+    /// Creates a `404 Not Found` error.
     pub fn not_found(msg: impl Into<String>) -> Self {
         Self::NotFound(msg.into())
     }
 
+    /// Creates a `400 Bad Request` error.
     pub fn bad_request(msg: impl Into<String>) -> Self {
         Self::BadRequest(msg.into())
     }
 
+    /// Creates a `416 Range Not Satisfiable` error.
     pub fn range_not_satisfiable(msg: impl Into<String>) -> Self {
         Self::RangeNotSatisfiable(msg.into())
     }
 
+    /// Creates a `504 Gateway Timeout` error.
     pub fn timeout(msg: impl Into<String>) -> Self {
         Self::Timeout(msg.into())
     }
 
+    /// Creates a `501 Not Implemented` error.
     pub fn unsupported(feature: impl Into<Cow<'static, str>>) -> Self {
         Self::Unsupported(feature.into())
     }
 
+    /// Creates a `500 Internal Server Error`.
     pub fn internal(err: impl Into<anyhow::Error>) -> Self {
         Self::Internal(err.into())
     }
@@ -133,4 +152,5 @@ impl From<std::io::Error> for AppError {
     }
 }
 
+/// Convenience `Result` alias defaulting to [`AppError`].
 pub type AppResult<T = Response> = Result<T, AppError>;

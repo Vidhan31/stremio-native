@@ -84,6 +84,8 @@ pub struct UpdaterHandle {
     scheduled_check: Arc<ScheduledCheckGuard>,
 }
 
+impl_opaque_debug!(InstallerRequest, InstallerLauncher, UpdaterHandle);
+
 impl InstallerRequest {
     fn queue(&self, installer: PathBuf) -> Result<()> {
         self.0
@@ -116,7 +118,7 @@ impl UpdaterHandle {
         let ui = self.ui.clone();
         tokio::spawn(async move {
             if let Some(update) = updater.available_update() {
-                project_available_update(&ui, update);
+                project_available_update(&ui, &update);
             } else {
                 updater.check(&ui, CheckKind::Manual).await;
             }
@@ -182,13 +184,13 @@ impl Updater {
         self.busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
-            .map(|_| BusyGuard(self.busy.clone()))
+            .map(|_| BusyGuard(Arc::clone(&self.busy)))
     }
 
     fn available_update(&self) -> Option<AvailableUpdate> {
         self.available
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -196,7 +198,7 @@ impl Updater {
         *self
             .available
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = update;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = update;
     }
 
     async fn check(&self, ui: &UiHandle, kind: CheckKind) {
@@ -232,7 +234,7 @@ impl Updater {
                     UpdateActionKind::ViewUpdate,
                     true,
                 );
-                project_available_update(ui, update);
+                project_available_update(ui, &update);
             }
             Ok(None) => {
                 self.set_available(None);
@@ -461,6 +463,10 @@ fn release_notes_text(release: &Release) -> String {
     }
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "enabled is forwarded directly to the frontend update-settings view"
+)]
 fn project_settings(
     ui: &UiHandle,
     state: UpdateSettingsState,
@@ -476,7 +482,7 @@ fn project_settings(
     }));
 }
 
-fn project_available_update(ui: &UiHandle, update: AvailableUpdate) {
+fn project_available_update(ui: &UiHandle, update: &AvailableUpdate) {
     ui.emit(UiEvent::UpdateDialogAvailable(UpdateAvailableView {
         version: display_version(update.release.version()).to_owned(),
         notes_markdown: release_notes_text(&update.release),

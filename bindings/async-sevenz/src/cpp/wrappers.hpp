@@ -16,13 +16,13 @@ class RustInStream : public IInStream, public CMyUnknownImp
 {
 public:
     // Ptr to Rust callback/trait object?
-    void* rust_reader_ptr; 
-    
+    void* rust_reader_ptr;
+
     Z7_COM_UNKNOWN_IMP_1(IInStream)
 public:
     Z7_COM7F_IMF(Read(void *data, UInt32 size, UInt32 *processedSize));
     Z7_COM7F_IMF(Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition));
-    
+
     RustInStream(void* ptr) : rust_reader_ptr(ptr) {}
     virtual ~RustInStream() {}
 };
@@ -33,7 +33,7 @@ class RustExtractCallback : public IArchiveExtractCallback, public ICryptoGetTex
 public:
     void* rust_callback_ptr;
     UInt32 targetIndex;
-    
+
     Z7_COM_UNKNOWN_IMP_2(IArchiveExtractCallback, ICryptoGetTextPassword)
 
     // IProgress
@@ -60,7 +60,7 @@ public:
 struct SevenZArchive {
     CMyComPtr<IInArchive> archive;
     CMyComPtr<IInStream> fileStream;
-    
+
     SevenZArchive() {}
 };
 

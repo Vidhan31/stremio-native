@@ -1,3 +1,5 @@
+//! Debrid provider clients, availability caching, and stream link resolution.
+
 use std::{
     sync::{Arc, LazyLock},
     time::Duration,
@@ -11,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
-const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const CACHE_TTL: Duration = Duration::from_mins(5);
 const CACHE_CAPACITY: u64 = 4_096;
 const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 2;
 const IDLE_POOL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,17 +50,24 @@ pub fn invalidate_availability_cache() {
     AVAILABILITY_CACHE.invalidate_all();
 }
 
+/// Supported debrid providers.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
+    /// Real-Debrid service.
     RealDebrid,
+    /// `AllDebrid` service.
     AllDebrid,
+    /// Premiumize service.
     Premiumize,
+    /// Debrid-Link service.
     DebridLink,
+    /// `TorBox` service.
     TorBox,
 }
 
 impl ProviderKind {
+    /// All supported debrid providers in display order.
     pub const ALL: [Self; 5] = [
         Self::RealDebrid,
         Self::AllDebrid,
@@ -67,6 +76,7 @@ impl ProviderKind {
         Self::TorBox,
     ];
 
+    /// Human-readable display name for this provider.
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::RealDebrid => "Real-Debrid",
@@ -88,52 +98,77 @@ impl ProviderKind {
     }
 }
 
+/// Cached-availability status reported by a debrid provider.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DebridAvailability {
+    /// Content is cached and ready for instant streaming.
     Cached,
+    /// Content is not currently cached.
     Uncached,
+    /// Cache status could not be determined.
     Unknown,
 }
 
+/// Account metadata returned by a debrid provider.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AccountStatus {
+    /// Account username or email, if reported.
     pub username: Option<String>,
+    /// Whether the account has an active premium subscription.
     pub premium: bool,
+    /// Optional Unix timestamp when premium expires.
     pub expires_at: Option<i64>,
 }
 
+/// Unrestricted direct download/streaming link resolved by a debrid provider.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResolvedLink {
+    /// Resolved HTTP(S) media URL.
     pub url: String,
+    /// Optional resolved file name.
     pub filename: Option<String>,
+    /// Optional resolved file size in bytes.
     pub size_bytes: Option<u64>,
 }
 
+/// Errors returned by [`DebridProvider`] operations.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum DebridError {
+    /// Credential lookup failed.
     #[error("credential vault operation failed: {0}")]
     Credential(#[from] CredentialError),
+    /// Provider HTTP request timed out.
     #[error("provider request timed out")]
     Timeout,
+    /// Provider rejected the configured credential.
     #[error("provider rejected the credential")]
     Unauthorized,
+    /// Provider is temporarily unavailable or rate-limiting.
     #[error("provider is temporarily unavailable")]
     Unavailable,
+    /// Provider returned an unexpected or malformed payload.
     #[error("provider returned an invalid response")]
     InvalidResponse,
+    /// Input hash or link is unsupported by this provider.
     #[error("source cannot be resolved by this provider")]
     Unsupported,
 }
 
+/// Asynchronous interface to a debrid service.
 #[async_trait]
 pub trait DebridProvider: Send + Sync {
+    /// Returns the provider kind implemented by this client.
     fn kind(&self) -> ProviderKind;
+    /// Fetches the current account status.
     async fn account_status(&self) -> Result<AccountStatus, DebridError>;
+    /// Checks whether `hash` is cached on the provider.
     async fn availability(&self, hash: &str) -> Result<DebridAvailability, DebridError>;
+    /// Resolves `source` (magnet or link) into a direct streaming URL.
     async fn resolve(&self, source: &str) -> Result<ResolvedLink, DebridError>;
 }
 
+/// HTTP-backed [`DebridProvider`] using [`CredentialStore`] for API tokens.
 #[derive(Clone)]
 pub struct HttpDebridProvider {
     kind: ProviderKind,
@@ -142,7 +177,20 @@ pub struct HttpDebridProvider {
     client: Client,
 }
 
+impl std::fmt::Debug for HttpDebridProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpDebridProvider")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 impl HttpDebridProvider {
+    /// Creates a new [`HttpDebridProvider`] using the shared HTTP client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DebridError::Unavailable`] if the shared HTTP client failed to initialize.
     pub fn new(
         kind: ProviderKind,
         credential_ref: CredentialRef,
@@ -170,7 +218,7 @@ impl HttpDebridProvider {
         let response = tokio::time::timeout(REQUEST_TIMEOUT, request.send())
             .await
             .map_err(|_| DebridError::Timeout)?
-            .map_err(map_transport_error)?;
+            .map_err(|error| map_transport_error(&error))?;
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(DebridError::Unauthorized),
             status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
@@ -200,8 +248,7 @@ impl DebridProvider for HttpDebridProvider {
     async fn account_status(&self) -> Result<AccountStatus, DebridError> {
         let token = self.token().await?;
         let path = match self.kind {
-            ProviderKind::RealDebrid => "/user",
-            ProviderKind::AllDebrid => "/user",
+            ProviderKind::RealDebrid | ProviderKind::AllDebrid => "/user",
             ProviderKind::Premiumize => "/account/info",
             ProviderKind::DebridLink => "/account/infos",
             ProviderKind::TorBox => "/user/me",
@@ -279,7 +326,7 @@ fn normalized_hash(hash: &str) -> Result<String, DebridError> {
     }
 }
 
-fn map_transport_error(error: reqwest::Error) -> DebridError {
+fn map_transport_error(error: &reqwest::Error) -> DebridError {
     if error.is_timeout() {
         DebridError::Timeout
     } else {
@@ -400,7 +447,7 @@ mod tests {
         let first = AvailabilityCacheKey {
             provider: ProviderKind::RealDebrid,
             credential_ref: CredentialRef::new("debrid/profile-a").expect("valid reference"),
-            hash: hash.clone(),
+            hash,
         };
         let other_provider = AvailabilityCacheKey {
             provider: ProviderKind::AllDebrid,
@@ -432,8 +479,8 @@ mod tests {
             credential_ref: CredentialRef::new("debrid/single-flight").expect("valid ref"),
             hash: "a".repeat(40),
         };
-        let first_requests = requests.clone();
-        let second_requests = requests.clone();
+        let first_requests = Arc::clone(&requests);
+        let second_requests = Arc::clone(&requests);
         let first = cache.try_get_with(key.clone(), async move {
             first_requests.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(25)).await;

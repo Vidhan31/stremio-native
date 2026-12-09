@@ -45,6 +45,8 @@ pub struct PaginationGate {
     states: Mutex<HashMap<PaginationScope, GateState>>,
 }
 
+impl_opaque_debug!(PaginationGate);
+
 impl PaginationGate {
     pub fn observe(&self, scope: PaginationScope, identity: Option<PaginationIdentity>) {
         let mut states = self

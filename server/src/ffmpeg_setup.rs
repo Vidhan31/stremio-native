@@ -10,6 +10,7 @@ const JELLYFIN_FFMPEG_DIR_URL: &str =
 const POINTER_URL: &str =
     "https://repo.jellyfin.org/files/ffmpeg/windows/latest-7.x/win64/win64-clang-gpl.txt";
 
+/// Error returned when a usable `ffmpeg` binary cannot be located or installed.
 #[derive(Debug)]
 pub struct MissingFfmpegError {
     details: String,
@@ -22,6 +23,7 @@ impl MissingFfmpegError {
         }
     }
 
+    /// Returns the human-readable failure details.
     pub fn details(&self) -> &str {
         &self.details
     }
@@ -74,7 +76,7 @@ pub(crate) async fn setup_ffmpeg() -> Result<()> {
     let bin_dir = install_dir.join("bin");
 
     match download_and_install(&install_dir).await {
-        Ok(_) => {
+        Ok(()) => {
             info!("FFmpeg installed successfully to {:?}", install_dir);
             add_to_path(&bin_dir);
             Ok(())
@@ -203,14 +205,18 @@ async fn download_and_install(install_dir: &Path) -> Result<()> {
     let pointer_response = reqwest::get(POINTER_URL).await?.error_for_status()?;
     let pointer_text = pointer_response.text().await?;
     let zip_filename = pointer_text.trim();
-    if zip_filename.is_empty() || !zip_filename.ends_with(".zip") {
+    if zip_filename.is_empty()
+        || !std::path::Path::new(zip_filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
         return Err(anyhow::anyhow!(
-            "Invalid zip filename in pointer file: '{}'",
-            zip_filename
+            "Invalid zip filename in pointer file: '{zip_filename}'"
         ));
     }
 
-    let zip_url = format!("{}{}", JELLYFIN_FFMPEG_DIR_URL, zip_filename);
+    let zip_url = format!("{JELLYFIN_FFMPEG_DIR_URL}{zip_filename}");
     let zip_path = temp_dir.path().join("ffmpeg.zip");
 
     info!("Downloading Jellyfin FFmpeg from {}...", zip_url);
@@ -277,9 +283,7 @@ fn extract_ffmpeg(zip_path: &Path, target_dir: &Path) -> Result<()> {
         Ok(())
     } else {
         Err(anyhow::anyhow!(
-            "FFmpeg archive did not contain required binaries: ffmpeg={}, ffprobe={}",
-            extracted_ffmpeg,
-            extracted_ffprobe
+            "FFmpeg archive did not contain required binaries: ffmpeg={extracted_ffmpeg}, ffprobe={extracted_ffprobe}"
         ))
     }
 }
@@ -310,16 +314,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore]
+    #[ignore = "Requires network access to download ffmpeg"]
     async fn test_download_and_install_jellyfin_ffmpeg() {
         let temp_dir = tempfile::tempdir().unwrap();
         let install_dir = temp_dir.path().join("ffmpeg_install");
         let result = download_and_install(&install_dir).await;
-        assert!(
-            result.is_ok(),
-            "Failed to download and install: {:?}",
-            result
-        );
+        assert!(result.is_ok(), "Failed to download and install: {result:?}");
 
         let bin_dir = install_dir.join("bin");
         assert!(bin_dir.join("ffmpeg.exe").exists(), "ffmpeg.exe not found");

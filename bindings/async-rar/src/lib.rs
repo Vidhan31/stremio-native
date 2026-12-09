@@ -1,9 +1,13 @@
-//! async-rar: Async Rust bindings for UnRAR
+//! `async-rar`: Async Rust bindings for `UnRAR`.
 //!
 //! This crate provides safe, async Rust bindings for extracting RAR archives
-//! using the UnRAR C++ library.
+//! using the `UnRAR` C++ library.
 
-#![allow(unreachable_pub, clippy::unwrap_used)]
+#![allow(
+    unreachable_pub,
+    clippy::unwrap_used,
+    reason = "Re-exports FFI module items and uses unwrap in doctests"
+)]
 //!
 //! # Example
 //!
@@ -32,7 +36,7 @@
 //!
 //! # Cross-Platform Support
 //!
-//! This crate supports Windows, Linux, and macOS. The UnRAR library is
+//! This crate supports Windows, Linux, and macOS. The `UnRAR` library is
 //! compiled from source as part of the build process.
 
 mod archive;

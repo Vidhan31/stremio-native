@@ -404,7 +404,7 @@ pub async fn configure_debrid(
         )
         .await?;
     debrid::invalidate_availability_cache();
-    let client = HttpDebridProvider::new(provider, reference.clone(), store.clone())?;
+    let client = HttpDebridProvider::new(provider, reference.clone(), Arc::clone(store))?;
     let status = match client.account_status().await {
         Ok(status) => status,
         Err(error) => {
@@ -437,7 +437,7 @@ pub async fn configure_metadata_provider(
         .await?;
     media_integrations::invalidate_response_cache();
     let provider_client =
-        HttpMetadataProvider::new(provider, Some(reference.clone()), store.clone())?;
+        HttpMetadataProvider::new(provider, Some(reference.clone()), Arc::clone(store))?;
     let validation_id = match provider {
         media_integrations::ProviderKind::Fanart => "278",
         _ => "tt0111161",
@@ -504,7 +504,6 @@ pub async fn configured_integration_names(
             "metadata:rpdb" => "RPDB",
             "webhook" => "Webhook",
             "telegram" => "Telegram",
-            "theintrodb" => continue,
             _ => continue,
         };
         names.push(display.to_owned());
@@ -566,7 +565,7 @@ pub async fn enabled_metadata_providers(
         providers.push(Arc::new(HttpMetadataProvider::new(
             provider,
             reference,
-            store.clone(),
+            Arc::clone(store),
         )?));
     }
     for provider in [
@@ -576,7 +575,7 @@ pub async fn enabled_metadata_providers(
         providers.push(Arc::new(HttpMetadataProvider::new(
             provider,
             None,
-            store.clone(),
+            Arc::clone(store),
         )?));
     }
     Ok(providers)
@@ -620,7 +619,7 @@ pub async fn enabled_debrid_providers(
         providers.push(Arc::new(HttpDebridProvider::new(
             provider,
             reference,
-            store.clone(),
+            Arc::clone(store),
         )?));
     }
     Ok(providers)
@@ -658,6 +657,10 @@ pub async fn resolve_explicit_selection(mut selected: Selected) -> Selected {
     selected
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "enabled is persisted directly to the integration's SQLite state column"
+)]
 async fn persist_integration(
     profile_id: &str,
     provider: ProviderKind,

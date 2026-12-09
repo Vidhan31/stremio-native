@@ -1,3 +1,5 @@
+//! Third-party metadata provider clients, response caching, and rate limiting.
+
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock},
@@ -16,7 +18,7 @@ type EnrichmentRequest<'a> = (String, QueryParameters<'a>);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const RESPONSE_CACHE_CAPACITY: u64 = 16 * 1024 * 1024;
-const RESPONSE_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const RESPONSE_CACHE_TTL: Duration = Duration::from_hours(1);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 2;
 const IDLE_POOL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,20 +77,30 @@ pub fn invalidate_response_cache() {
     RESPONSE_CACHE.invalidate_all();
 }
 
+/// Supported third-party metadata and enrichment providers.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
+    /// The Movie Database (`TMDB`).
     Tmdb,
+    /// Open Movie Database (`OMDb`).
     Omdb,
+    /// `MDBList` aggregation service.
     Mdblist,
+    /// Fanart.tv artwork service.
     Fanart,
+    /// Rating Poster Database (`RPDB`).
     Rpdb,
+    /// Kitsu anime database.
     Kitsu,
+    /// `AniZip` anime mapping service.
     AniZip,
+    /// Trakt metadata and lists service.
     Trakt,
 }
 
 impl ProviderKind {
+    /// Human-readable display name for this provider.
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Tmdb => "TMDB",
@@ -102,6 +114,7 @@ impl ProviderKind {
         }
     }
 
+    /// Canonical homepage URL for provider attribution.
     pub const fn attribution_url(self) -> &'static str {
         match self {
             Self::Tmdb => "https://www.themoviedb.org/",
@@ -143,78 +156,124 @@ impl ProviderKind {
     }
 }
 
+/// Normalized metadata enrichment payload returned by a [`MetadataProvider`].
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct EnrichedMeta {
+    /// Source provider that produced this payload.
     pub provider: Option<ProviderKind>,
+    /// Plot overview or synopsis.
     pub overview: Option<String>,
+    /// Normalized rating score.
     pub rating: Option<f64>,
+    /// Total vote count.
     pub votes: Option<u64>,
+    /// Poster image URL.
     pub poster: Option<String>,
+    /// Backdrop/background image URL.
     pub background: Option<String>,
+    /// Clearlogo image URL.
     pub logo: Option<String>,
+    /// Credited cast members.
     pub cast: Vec<PersonCredit>,
+    /// Credited crew members.
     pub crew: Vec<PersonCredit>,
+    /// External provider IDs mapped by provider key.
     pub external_ids: HashMap<String, String>,
+    /// Attribution notice required by the provider.
     pub attribution: Option<Attribution>,
 }
 
+/// Cast or crew credit returned by a [`MetadataProvider`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PersonCredit {
+    /// Provider-specific person identifier.
     pub id: String,
+    /// Person's display name.
     pub name: String,
+    /// Character name, department, or role.
     pub role: String,
+    /// Optional portrait image URL.
     pub image: Option<String>,
 }
 
+/// Streaming/purchase availability entry for a title in a region.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WatchProviderResult {
+    /// Display name of the streaming or storefront service.
     pub provider_name: String,
+    /// Optional service logo URL.
     pub logo: Option<String>,
+    /// Optional deep link to the provider page.
     pub link: Option<String>,
+    /// Monetization category of the offer.
     pub kind: WatchOfferKind,
+    /// ISO 3166-1 region code.
     pub region: String,
 }
 
+/// Monetization model for a [`WatchProviderResult`].
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WatchOfferKind {
+    /// Included with a subscription service.
     Subscription,
+    /// Free to watch without ads.
     Free,
+    /// Free with advertisements.
     Ads,
+    /// Available to rent.
     Rent,
+    /// Available to purchase.
     Buy,
 }
 
+/// Provider attribution metadata displayed alongside enriched items.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Attribution {
+    /// Human-readable attribution label.
     pub label: String,
+    /// Link to the provider's site.
     pub url: String,
+    /// Optional artwork licensing notice.
     pub artwork_license: Option<String>,
 }
 
+/// Errors returned by [`MetadataProvider`] operations.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ProviderError {
+    /// Credential store lookup failed.
     #[error("provider credential operation failed: {0}")]
     Credential(#[from] CredentialError),
+    /// Provider requires an API key that was not configured.
     #[error("provider credential is required")]
     CredentialRequired,
+    /// Provider rejected the configured API key.
     #[error("provider rejected the credential")]
     Unauthorized,
+    /// Provider rate limit was exceeded.
     #[error("provider request was rate limited")]
     RateLimited,
+    /// Provider could not be reached or returned a server error.
     #[error("provider is unavailable")]
     Unavailable,
+    /// Provider returned malformed or oversized JSON.
     #[error("provider response is invalid")]
     InvalidResponse,
+    /// Requested operation is not supported by this provider.
     #[error("provider does not support this operation")]
     Unsupported,
 }
 
+/// Asynchronous metadata enrichment and watch-provider interface.
 #[async_trait]
 pub trait MetadataProvider: Send + Sync {
+    /// Returns the provider kind implemented by this client.
     fn kind(&self) -> ProviderKind;
+    /// Fetches enriched metadata for `external_id`.
     async fn enrich(&self, external_id: &str) -> Result<EnrichedMeta, ProviderError>;
+    /// Fetches person details for `person_id`.
     async fn person(&self, person_id: &str) -> Result<PersonCredit, ProviderError>;
+    /// Fetches regional watch-provider offers for `external_id`.
     async fn watch_providers(
         &self,
         external_id: &str,
@@ -222,6 +281,7 @@ pub trait MetadataProvider: Send + Sync {
     ) -> Result<Vec<WatchProviderResult>, ProviderError>;
 }
 
+/// HTTP-backed [`MetadataProvider`] with rate limiting and response caching.
 #[derive(Clone)]
 pub struct HttpMetadataProvider {
     kind: ProviderKind,
@@ -230,7 +290,22 @@ pub struct HttpMetadataProvider {
     client: Client,
 }
 
+impl std::fmt::Debug for HttpMetadataProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpMetadataProvider")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 impl HttpMetadataProvider {
+    /// Creates a new [`HttpMetadataProvider`] for `kind`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::CredentialRequired`] if `kind` requires an API key
+    /// and `credential_ref` is `None`, or [`ProviderError::Unavailable`] if the
+    /// shared HTTP client failed to initialize.
     pub fn new(
         kind: ProviderKind,
         credential_ref: Option<CredentialRef>,
@@ -306,10 +381,9 @@ impl HttpMetadataProvider {
                     status if !status.is_success() => return Err(ProviderError::Unavailable),
                     _ => {}
                 }
-                if response
-                    .content_length()
-                    .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-                {
+                if response.content_length().is_some_and(|length| {
+                    length > u64::try_from(MAX_RESPONSE_BYTES).unwrap_or(u64::MAX)
+                }) {
                     return Err(ProviderError::InvalidResponse);
                 }
                 let bytes = response
@@ -323,7 +397,7 @@ impl HttpMetadataProvider {
                 })
             })
             .await
-            .map(|cached| cached.value.clone())
+            .map(|cached| cached.value)
             .map_err(|error| (*error).clone())
     }
 
@@ -368,7 +442,7 @@ impl MetadataProvider for HttpMetadataProvider {
     }
 
     async fn enrich(&self, external_id: &str) -> Result<EnrichedMeta, ProviderError> {
-        let (url, query) = enrichment_request(self.kind, external_id)?;
+        let (url, query) = enrichment_request(self.kind, external_id);
         let value = self
             .fetch(format!("enrich:{external_id}"), url, &query)
             .await?;
@@ -414,11 +488,8 @@ impl MetadataProvider for HttpMetadataProvider {
     }
 }
 
-fn enrichment_request(
-    kind: ProviderKind,
-    external_id: &str,
-) -> Result<EnrichmentRequest<'_>, ProviderError> {
-    let request = match kind {
+fn enrichment_request(kind: ProviderKind, external_id: &str) -> EnrichmentRequest<'_> {
+    match kind {
         ProviderKind::Tmdb => (
             format!("https://api.themoviedb.org/3/find/{external_id}"),
             vec![("external_source", "imdb_id")],
@@ -451,8 +522,7 @@ fn enrichment_request(
             format!("https://api.trakt.tv/search/imdb/{external_id}"),
             Vec::new(),
         ),
-    };
-    Ok(request)
+    }
 }
 
 fn normalize_enrichment(
@@ -634,10 +704,10 @@ mod tests {
 
         assert_eq!(
             request,
-            Ok((
+            (
                 "https://api.mdblist.com/imdb/movie/tt0111161".to_owned(),
                 Vec::new()
-            ))
+            )
         );
     }
 
@@ -752,8 +822,8 @@ mod tests {
             credential_ref: None,
             operation: "enrich:single-flight".to_owned(),
         };
-        let first_requests = requests.clone();
-        let second_requests = requests.clone();
+        let first_requests = Arc::clone(&requests);
+        let second_requests = Arc::clone(&requests);
         let first = cache.try_get_with(key.clone(), async move {
             first_requests.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(25)).await;

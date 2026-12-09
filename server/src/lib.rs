@@ -1,3 +1,5 @@
+//! Embedded and standalone HTTP streaming server (`server` / `stream-server`).
+
 use anyhow::Context;
 use axum::{Router, extract::State, http::StatusCode, response::Redirect, routing::get};
 use enginefs::EngineFS;
@@ -13,15 +15,19 @@ use std::{
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+/// Default HTTP port for the local streaming server.
 pub const DEFAULT_HTTP_PORT: u16 = 11470;
+/// Default HTTPS port for the local streaming server.
 pub const DEFAULT_HTTPS_PORT: u16 = 12470;
 
+/// Global server state handle used by platform bridges.
 pub static GLOBAL_STATE: std::sync::LazyLock<std::sync::RwLock<Option<AppState>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
 
 #[cfg(target_os = "android")]
 pub mod jni;
 
+/// HTTP error types and Axum response conversion.
 pub mod error;
 pub use error::{AppError, AppResult};
 
@@ -38,25 +44,48 @@ pub mod ytdlp;
 
 pub use ffmpeg_setup::MissingFfmpegError;
 
+/// Configuration for starting an embedded or standalone [`ServerHandle`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Startup configuration mirrors distinct CLI/embedded feature flags"
+)]
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
+    /// Socket address to bind for HTTP requests.
     pub http_addr: SocketAddr,
+    /// Optional socket address for HTTPS requests.
     pub https_addr: Option<SocketAddr>,
+    /// Optional public base URL advertised to clients.
     pub public_base_url: Option<String>,
+    /// Configuration directory override.
     pub config_dir: Option<PathBuf>,
+    /// Cache directory override.
     pub cache_dir: Option<PathBuf>,
+    /// Initialize global tracing subscriber on startup.
     pub init_logging: bool,
+    /// Configure process-wide globals (e.g., panic hooks/state).
     pub manage_process_globals: bool,
+    /// Probe/prepare `ffmpeg` binaries on startup.
     pub setup_ffmpeg: bool,
+    /// Listen for `Ctrl-C` to trigger graceful shutdown.
     pub listen_for_ctrl_c: bool,
+    /// Print startup banner lines to stdout.
     pub print_startup: bool,
+    /// Force process exit if graceful shutdown times out.
     pub exit_process_on_shutdown_timeout: bool,
+    /// Allow update endpoint to exit the process for self-updates.
     pub enable_update_exit: bool,
+    /// Enable background piece cache cleaner.
     pub enable_cache_cleaner: bool,
+    /// Enable periodic memory diagnostics sampler.
     pub enable_memory_sampler: bool,
+    /// Enable SSDP/DLNA device discovery.
     pub enable_ssdp_discovery: bool,
+    /// Enable periodic GitHub release update checks.
     pub enable_background_update_checker: bool,
+    /// Enable background local media directory scanning.
     pub enable_local_addon_scan: bool,
+    /// Maximum duration to wait for graceful shutdown.
     pub graceful_shutdown_timeout: Duration,
 }
 
@@ -67,6 +96,7 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Returns a configuration suitable for embedding inside a desktop app.
     pub fn embedded() -> Self {
         Self {
             http_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_HTTP_PORT)),
@@ -90,6 +120,7 @@ impl ServerConfig {
         }
     }
 
+    /// Returns the default configuration for the standalone `server` binary.
     pub fn binary_default() -> Self {
         Self {
             http_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_HTTP_PORT)),
@@ -114,12 +145,17 @@ impl ServerConfig {
     }
 }
 
+/// Signal that triggered server shutdown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShutdownSource {
+    /// Process received `Ctrl-C`.
     CtrlC,
+    /// Caller invoked [`ServerHandle::shutdown`].
     External,
 }
 
+/// Handle to a running background streaming server thread.
+#[derive(Debug)]
 pub struct ServerHandle {
     http_addr: SocketAddr,
     bound_http_addr: SocketAddr,
@@ -128,23 +164,35 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    /// Returns the connectable HTTP socket address.
     pub fn http_addr(&self) -> SocketAddr {
         self.http_addr
     }
 
+    /// Returns the raw bound HTTP socket address.
     pub fn bound_http_addr(&self) -> SocketAddr {
         self.bound_http_addr
     }
 
+    /// Signals the background server to shut down gracefully.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server has already stopped.
     pub fn shutdown(&self) -> anyhow::Result<()> {
         match self.shutdown_tx.try_send(()) {
-            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(())) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
                 Err(anyhow::anyhow!("server is already stopped"))
             }
         }
     }
 
+    /// Waits for the server thread to exit and returns its shutdown source.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the server thread panicked or exited with an error.
     pub fn join(self) -> anyhow::Result<Option<ShutdownSource>> {
         self.join
             .join()
@@ -152,6 +200,11 @@ impl ServerHandle {
     }
 }
 
+/// Starts the streaming server on a dedicated background thread.
+///
+/// # Errors
+///
+/// Returns an error if spawning the thread fails or the server exits before becoming ready.
 pub fn start(cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::channel(1);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -164,19 +217,16 @@ pub fn start(cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
             rt.block_on(run(thread_cfg, shutdown_rx, Some(ready_tx)))
         })?;
 
-    let bound_http_addr = match ready_rx.blocking_recv() {
-        Ok(addr) => addr,
-        Err(_) => {
-            return match join.join() {
-                Ok(result) => match result {
-                    Ok(_) => Err(anyhow::anyhow!("server exited before reporting ready")),
-                    Err(err) => Err(err),
-                },
-                Err(_) => Err(anyhow::anyhow!(
-                    "server thread panicked before reporting ready"
-                )),
-            };
-        }
+    let Ok(bound_http_addr) = ready_rx.blocking_recv() else {
+        return match join.join() {
+            Ok(result) => match result {
+                Ok(_) => Err(anyhow::anyhow!("server exited before reporting ready")),
+                Err(err) => Err(err),
+            },
+            Err(_) => Err(anyhow::anyhow!(
+                "server thread panicked before reporting ready"
+            )),
+        };
     };
 
     Ok(ServerHandle {
@@ -187,6 +237,11 @@ pub fn start(cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
     })
 }
 
+/// Runs the streaming server until shutdown is signaled.
+///
+/// # Errors
+///
+/// Returns an error if binding the listener, initializing storage, or serving fails.
 pub async fn run(
     cfg: ServerConfig,
     external_shutdown_rx: tokio::sync::mpsc::Receiver<()>,
@@ -195,6 +250,10 @@ pub async fn run(
     run_inner(cfg, external_shutdown_rx, ready_tx).await
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Orchestrates listener binding, engine setup, background tasks, and graceful shutdown"
+)]
 async fn run_inner(
     cfg: ServerConfig,
     mut external_shutdown_rx: tokio::sync::mpsc::Receiver<()>,
@@ -208,7 +267,7 @@ async fn run_inner(
     let base_url = cfg
         .public_base_url
         .clone()
-        .unwrap_or_else(|| format!("http://{}", public_http_addr));
+        .unwrap_or_else(|| format!("http://{public_http_addr}"));
 
     let config_dir = match cfg.config_dir.clone() {
         Some(path) => path,
@@ -250,13 +309,12 @@ async fn run_inner(
         // (src/main.rs). Both must be listed or the lib rename silently filters
         // out every log line. `RUST_LOG` only overrides this when it is set to a
         // non-empty value; an unset or blank `RUST_LOG` keeps the default below.
-        const DEFAULT_LOG_FILTER: &str =
-            "server=info,stream_server=info,tower_http=info,enginefs=info";
+        let default_log_filter = "server=info,stream_server=info,tower_http=info,enginefs=info";
         let log_filter = std::env::var("RUST_LOG")
             .ok()
             .filter(|directives| !directives.trim().is_empty())
             .map_or_else(
-                || tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER),
+                || tracing_subscriber::EnvFilter::new(default_log_filter),
                 tracing_subscriber::EnvFilter::new,
             );
         let registry = tracing_subscriber::registry().with(log_filter);
@@ -338,13 +396,24 @@ async fn run_inner(
     let settings_arc = Arc::new(tokio::sync::RwLock::new(settings.clone()));
     let settings_path = config_dir.join("settings.json");
     let tracker_storage = Arc::new(state::TrackerStorageBridge::new(
-        settings_arc.clone(),
+        Arc::clone(&settings_arc),
         settings_path.clone(),
     ));
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::as_conversions,
+        reason = "Validated finite non-negative cache size in bytes"
+    )]
+    let cache_size_bytes = if settings.cache_size.is_finite() && settings.cache_size >= 0.0 {
+        settings.cache_size as u64
+    } else {
+        0
+    };
     let backend_config = enginefs::backend::BackendConfig {
         cache: enginefs::backend::priorities::EngineCacheConfig {
-            size: settings.cache_size as u64,
+            size: cache_size_bytes,
             enabled: true,
         },
         growler: enginefs::backend::Growler::default(),
@@ -386,10 +455,11 @@ async fn run_inner(
         },
     };
 
+    let tracker_storage_dyn: Arc<dyn enginefs::TrackerStorage> = tracker_storage;
     let (download_engine, download_engine_disk_backed) = match EngineFS::new_disk_backed(
         cache_dir.clone(),
         backend_config.clone(),
-        Some(tracker_storage.clone()),
+        Some(Arc::clone(&tracker_storage_dyn)),
     )
     .await
     {
@@ -402,19 +472,19 @@ async fn run_inner(
             let engine_fs = EngineFS::new_with_storage(
                 cache_dir.clone(),
                 backend_config,
-                Some(tracker_storage),
+                Some(tracker_storage_dyn),
             )
             .await?;
             (Arc::new(engine_fs), false)
         }
     };
-    let engine = download_engine.clone();
+    let engine = Arc::clone(&download_engine);
 
     let mut state = AppState::new_with_shared_settings_log_dir_and_download_engine(
         engine,
         download_engine,
         download_engine_disk_backed,
-        settings_arc.clone(),
+        Arc::clone(&settings_arc),
         config_dir.clone(),
         log_dir.clone(),
     );
@@ -442,17 +512,12 @@ async fn run_inner(
         background_tasks.push(diagnostics::start_memory_sampler(state.clone()));
     }
     if cfg.enable_background_update_checker {
-        background_tasks.push(
-            state
-                .updater
-                .clone()
-                .spawn_background_checker(state.clone()),
-        );
+        background_tasks.push(Arc::clone(&state.updater).spawn_background_checker(state.clone()));
     }
     if cfg.enable_ssdp_discovery {
         background_tasks.push(diagnostics::logging::spawn_logged(
             "ssdp-discovery",
-            crate::ssdp::start_discovery(state.devices.clone()),
+            crate::ssdp::start_discovery(Arc::clone(&state.devices)),
         ));
     }
 
@@ -470,8 +535,14 @@ async fn run_inner(
 
     tracing::info!("listening on {}", bound_http_addr);
     if cfg.print_startup {
-        println!("listening on {}", bound_http_addr);
-        println!("EngineFS server started at {}", base_url);
+        #[expect(
+            clippy::print_stdout,
+            reason = "Explicit CLI startup banner when print_startup is enabled"
+        )]
+        {
+            println!("listening on {bound_http_addr}");
+            println!("EngineFS server started at {base_url}");
+        }
     }
     if let Some(ready_tx) = ready_tx {
         let _ = ready_tx.send(bound_http_addr);
@@ -482,7 +553,7 @@ async fn run_inner(
     let listen_for_ctrl_c = cfg.listen_for_ctrl_c;
     let shutdown = async move {
         let source = tokio::select! {
-            _ = maybe_ctrl_c(listen_for_ctrl_c) => {
+            () = maybe_ctrl_c(listen_for_ctrl_c) => {
                 tracing::info!("Ctrl+C received, shutting down");
                 ShutdownSource::CtrlC
             }
@@ -540,33 +611,26 @@ async fn run_inner(
     let shutdown_source = tokio::select! {
         result = &mut server => {
             result?;
-            match shutdown_started_rx.try_recv() {
-                Ok(source) => Some(source),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => None,
-            }
+            shutdown_started_rx.try_recv().ok()
         }
         Ok(source) = &mut shutdown_started_rx => {
-            match tokio::time::timeout(cfg.graceful_shutdown_timeout, &mut server).await {
-                Ok(result) => {
-                    result?;
-                }
-                Err(_) => {
-                    if cfg.exit_process_on_shutdown_timeout {
-                        tracing::warn!(
-                            ?source,
-                            timeout_secs = cfg.graceful_shutdown_timeout.as_secs(),
-                            "Shutdown taking too long, forcing process exit"
-                        );
-                        std::process::exit(0);
-                    }
-
+            if let Ok(result) = tokio::time::timeout(cfg.graceful_shutdown_timeout, &mut server).await {
+                result?;
+            } else {
+                if cfg.exit_process_on_shutdown_timeout {
                     tracing::warn!(
                         ?source,
                         timeout_secs = cfg.graceful_shutdown_timeout.as_secs(),
-                        "Shutdown taking too long, dropping server future so restart can continue"
+                        "Shutdown taking too long, forcing process exit"
                     );
+                    std::process::exit(0);
                 }
+
+                tracing::warn!(
+                    ?source,
+                    timeout_secs = cfg.graceful_shutdown_timeout.as_secs(),
+                    "Shutdown taking too long, dropping server future so restart can continue"
+                );
             }
             Some(source)
         }
@@ -583,6 +647,10 @@ async fn run_inner(
     Ok(shutdown_source)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Simple boolean flag controlling Ctrl-C listener"
+)]
 async fn maybe_ctrl_c(enabled: bool) {
     if enabled {
         let _ = tokio::signal::ctrl_c().await;
@@ -603,6 +671,11 @@ fn connectable_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Builds the Axum HTTP [`Router`] with all streaming, local addon, and control routes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Centralized Axum route table registration"
+)]
 pub fn build_router(state: AppState) -> Router {
     fn peer_from_request(req: &axum::extract::Request) -> Option<SocketAddr> {
         req.extensions()
@@ -766,7 +839,6 @@ pub fn build_router(state: AppState) -> Router {
 async fn root_redirect(State(state): State<AppState>) -> Redirect {
     let encoded_url = urlencoding::encode(&state.base_url);
     Redirect::temporary(&format!(
-        "https://web.stremio.com/#/?streamingServer={}",
-        encoded_url
+        "https://web.stremio.com/#/?streamingServer={encoded_url}"
     ))
 }

@@ -1,4 +1,9 @@
-#![allow(clippy::module_inception, clippy::undocumented_unsafe_blocks)]
+#![allow(
+    clippy::module_inception,
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "Generated autocxx FFI bindings"
+)]
 
 use autocxx::prelude::*;
 use std::ffi::c_void;
@@ -60,10 +65,13 @@ pub unsafe extern "C" fn rust_read_cb(
 
     match resp_rx.recv() {
         Ok(ReaderResponse::Read(data)) => {
+            let bytes_to_copy =
+                std::cmp::min(usize::try_from(size).unwrap_or(usize::MAX), data.len());
             unsafe {
-                let bytes_to_copy = std::cmp::min(size as usize, data.len());
                 std::ptr::copy_nonoverlapping(data.as_ptr(), buf.cast::<u8>(), bytes_to_copy);
-                *processed = bytes_to_copy as u32;
+            }
+            unsafe {
+                *processed = u32::try_from(bytes_to_copy).unwrap_or(u32::MAX);
             }
             0 // S_OK
         }

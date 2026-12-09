@@ -1,12 +1,15 @@
+//! Build script for `async-sevenz`.
+
 #![allow(
     clippy::unwrap_used,
     clippy::undocumented_unsafe_blocks,
     clippy::uninlined_format_args,
-    clippy::format_push_string
+    clippy::format_push_string,
+    reason = "Build script uses simple formatting and panics on toolchain discovery failure"
 )]
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn find_llvm_path() -> Option<PathBuf> {
     if env::var("LIBCLANG_PATH").is_ok() {
@@ -74,21 +77,18 @@ fn find_include_paths() -> Vec<PathBuf> {
                 let p = PathBuf::from(format!(
                     r"{root}\Microsoft Visual Studio\{year}\{edition}\VC\Tools\MSVC"
                 ));
-                if p.exists() {
-                    // Find latest version
-                    if let Ok(entries) = std::fs::read_dir(&p) {
-                        if let Some(latest) = entries
-                            .filter_map(Result::ok)
-                            .filter(|e| e.path().is_dir())
-                            .map(|e| e.path())
-                            .max()
-                        {
-                            let include = latest.join("include");
-                            if include.exists() {
-                                msvc_path = Some(include);
-                                break;
-                            }
-                        }
+                if p.exists()
+                    && let Ok(entries) = std::fs::read_dir(&p)
+                    && let Some(latest) = entries
+                        .filter_map(Result::ok)
+                        .filter(|e| e.path().is_dir())
+                        .map(|e| e.path())
+                        .max()
+                {
+                    let include = latest.join("include");
+                    if include.exists() {
+                        msvc_path = Some(include);
+                        break;
                     }
                 }
             }
@@ -133,51 +133,40 @@ fn find_include_paths() -> Vec<PathBuf> {
     includes
 }
 
-fn main() {
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let is_windows = target_os == "windows";
-
+fn configure_windows_clang_env() -> Vec<String> {
     let mut extra_includes = Vec::new();
-
-    // Attempt to locate libclang on Windows if not set
-    if is_windows {
-        if let Some(path) = find_llvm_path() {
-            println!("cargo:rustc-env=LIBCLANG_PATH={}", path.display());
-            unsafe {
-                env::set_var("LIBCLANG_PATH", path);
-            }
-        }
-
-        // Find and set include paths for autocxx/bindgen
-        if env::var("INCLUDE").is_err() {
-            let includes_sys = find_include_paths();
-            let mut args = String::new();
-            for inc in includes_sys {
-                let p = inc.to_string_lossy();
-                extra_includes.push(format!("-I{p}"));
-                args.push_str(&format!("-I\"{p}\" "));
-            }
-            if !args.is_empty() {
-                println!("cargo:rustc-env=BINDGEN_EXTRA_CLANG_ARGS={args}");
-                // Also set env var for current process (autocxx build)
-                unsafe {
-                    env::set_var("BINDGEN_EXTRA_CLANG_ARGS", args);
-                }
-            }
+    if let Some(path) = find_llvm_path() {
+        println!("cargo:rustc-env=LIBCLANG_PATH={}", path.display());
+        unsafe {
+            env::set_var("LIBCLANG_PATH", path);
         }
     }
 
-    let root = PathBuf::from("vendor/7zip/CPP");
+    // Find and set include paths for autocxx/bindgen
+    if env::var("INCLUDE").is_err() {
+        let includes_sys = find_include_paths();
+        let mut args = String::new();
+        for inc in includes_sys {
+            let p = inc.to_string_lossy();
+            extra_includes.push(format!("-I{p}"));
+            args.push_str(&format!("-I\"{p}\" "));
+        }
+        if !args.is_empty() {
+            println!("cargo:rustc-env=BINDGEN_EXTRA_CLANG_ARGS={args}");
+            // Also set env var for current process (autocxx build)
+            unsafe {
+                env::set_var("BINDGEN_EXTRA_CLANG_ARGS", args);
+            }
+        }
+    }
+    extra_includes
+}
 
-    assert!(
-        root.exists(),
-        "7-Zip source not found at {}. Please provide it.",
-        root.display()
-    );
-
+fn compile_sevenz_cpp(root: &Path, target_os: &str) -> Vec<PathBuf> {
+    let is_windows = target_os == "windows";
     // Include paths
     let includes = vec![
-        root.clone(),
+        root.to_path_buf(),
         root.join("7zip"),
         root.join("Common"),
         root.parent().unwrap().join("C"), // Add ../C
@@ -273,6 +262,28 @@ fn main() {
     }
 
     builder.compile("sevenz_cpp");
+    includes
+}
+
+fn main() {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let is_windows = target_os == "windows";
+
+    let extra_includes = if is_windows {
+        configure_windows_clang_env()
+    } else {
+        Vec::new()
+    };
+
+    let root = PathBuf::from("vendor/7zip/CPP");
+
+    assert!(
+        root.exists(),
+        "7-Zip source not found at {}. Please provide it.",
+        root.display()
+    );
+
+    let includes = compile_sevenz_cpp(&root, &target_os);
 
     if is_windows {
         println!("cargo:rustc-link-lib=dylib=ole32");

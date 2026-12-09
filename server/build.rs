@@ -1,3 +1,5 @@
+//! Build script for `server`.
+
 fn main() {
     if let Ok(output) = std::process::Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
@@ -38,7 +40,7 @@ fn main() {
         res.set("OriginalFilename", &exe_name);
         res.set_icon_with_id("../icons/app.ico", "MAINICON");
         if let Err(e) = res.compile() {
-            eprintln!("Failed to compile Windows resources: {e}");
+            println!("cargo:warning=Failed to compile Windows resources: {e}");
         }
     }
 }

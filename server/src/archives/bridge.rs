@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "Sync-to-async bridge retained for synchronous archive readers"
+)]
 use std::io::{Error, ErrorKind, Read, Result as IoResult, Seek, SeekFrom};
 use tokio::sync::oneshot;
 
@@ -64,7 +67,9 @@ impl Seek for SyncReaderBridge {
 
         match response {
             BridgeResponse::Seek(res) => res,
-            _ => Err(Error::new(ErrorKind::InvalidData, "Invalid response type")),
+            BridgeResponse::Read(_) => {
+                Err(Error::new(ErrorKind::InvalidData, "Invalid response type"))
+            }
         }
     }
 }

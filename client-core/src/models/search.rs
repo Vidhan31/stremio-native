@@ -41,7 +41,10 @@ pub struct SearchController {
     ui_state: Arc<AppUiState>,
     catalog_loader: tokio::sync::mpsc::Sender<usize>,
     pending_local_search: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    local_search_execution: Arc<tokio::sync::Mutex<()>>,
 }
+
+impl_opaque_debug!(SearchController);
 
 impl SearchController {
     #[must_use]
@@ -59,6 +62,7 @@ impl SearchController {
             ui_state,
             catalog_loader,
             pending_local_search: Arc::new(Mutex::new(None)),
+            local_search_execution: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -66,33 +70,61 @@ impl SearchController {
         queue_visible_catalog(&self.catalog_loader, index);
     }
 
-    pub fn query_edited(&self, query: &str) {
+    pub fn query_edited(&self, query: &str, generation: u64) {
+        self.ui_state
+            .set_local_search_query(query.to_owned(), generation);
         let mut pending = self
             .pending_local_search
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(task) = pending.take() {
             task.abort();
         }
         let runtime = Arc::clone(&self.runtime);
+        let ui = self.ui.clone();
+        let ui_state = Arc::clone(&self.ui_state);
+        let local_search_execution = Arc::clone(&self.local_search_execution);
+        let request_query = query.to_owned();
         let query = query.trim().to_owned();
         *pending = Some(tokio::spawn(async move {
             tokio::time::sleep(LOCAL_SEARCH_DEBOUNCE).await;
-            runtime.dispatch(RuntimeAction {
-                field: Some(AppModelField::LocalSearch),
-                action: Action::Search(ActionSearch::Search {
-                    search_query: query,
-                    max_results: 5,
-                }),
-            });
+            let _ = run_if_local_search_current(
+                &local_search_execution,
+                &ui_state,
+                &request_query,
+                generation,
+                || {
+                    runtime.dispatch(RuntimeAction {
+                        field: Some(AppModelField::LocalSearch),
+                        action: Action::Search(ActionSearch::Search {
+                            search_query: query,
+                            max_results: 5,
+                        }),
+                    });
+                    let Ok(model) = runtime.model() else {
+                        return;
+                    };
+                    if !ui_state.is_local_search_current(&request_query, generation) {
+                        return;
+                    }
+                    if let Some(suggestions) =
+                        build_local_search_sync(&model.local_search, &request_query, generation)
+                    {
+                        ui.emit(UiEvent::SearchLocalSynced(suggestions));
+                    }
+                },
+            )
+            .await;
         }));
     }
 
-    pub fn submit_search(&self, query: &str) {
+    pub fn submit_search(&self, query: &str, generation: u64) {
+        self.ui_state
+            .set_local_search_query(query.to_owned(), generation);
         if let Some(task) = self
             .pending_local_search
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
             task.abort();
@@ -143,7 +175,17 @@ impl SearchController {
         });
     }
 
-    pub fn open_item(&self, id: String, media_type: String, video_id: String) {
+    pub fn open_item(&self, id: String, media_type: String, video_id: String, generation: u64) {
+        self.ui_state
+            .set_local_search_query(String::new(), generation);
+        if let Some(task) = self
+            .pending_local_search
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
         self.ui.emit(UiEvent::SearchLocalSynced(Vec::new()));
         crate::models::details::open_details_route(&self.ui, &self.runtime, &self.navigation, &id);
         crate::models::details::load_meta_details_for_video(
@@ -155,7 +197,25 @@ impl SearchController {
     }
 }
 
-pub fn build_local_search_sync(local_search: &LocalSearch) -> Option<Vec<SearchSuggestionView>> {
+async fn run_if_local_search_current<R>(
+    execution_lock: &tokio::sync::Mutex<()>,
+    ui_state: &AppUiState,
+    query: &str,
+    generation: u64,
+    action: impl FnOnce() -> R,
+) -> Option<R> {
+    let _guard = execution_lock.lock().await;
+    if !ui_state.is_local_search_current(query, generation) {
+        return None;
+    }
+    Some(action())
+}
+
+pub fn build_local_search_sync(
+    local_search: &LocalSearch,
+    query: &str,
+    generation: u64,
+) -> Option<Vec<SearchSuggestionView>> {
     let mut seen_queries = HashSet::with_capacity(local_search.search_results.len());
     let unique_results = local_search
         .search_results
@@ -164,6 +224,8 @@ pub fn build_local_search_sync(local_search: &LocalSearch) -> Option<Vec<SearchS
         .collect::<Vec<_>>();
 
     let mut fingerprint = Fingerprint::new();
+    fingerprint.str(query);
+    fingerprint.u64(generation);
     for item in &unique_results {
         fingerprint.str(&item.id);
         fingerprint.str(&item.r#type);
@@ -189,6 +251,8 @@ pub fn build_local_search_sync(local_search: &LocalSearch) -> Option<Vec<SearchS
                     .map(url::Url::to_string)
                     .unwrap_or_default(),
                 poster: crate::image_cache::get_poster_image(item.poster.as_ref()),
+                query: query.to_owned(),
+                generation,
             })
             .collect(),
     )
@@ -255,4 +319,51 @@ pub fn build_results_sync(
         loading,
         sections,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_search_generation_is_rejected_after_query_edit() {
+        let ui_state = AppUiState::new();
+        ui_state.set_local_search_query("new query".to_owned(), 4);
+        assert!(ui_state.is_local_search_current("new query", 4));
+
+        ui_state.set_local_search_query("newer query".to_owned(), 5);
+        assert!(!ui_state.is_local_search_current("new query", 4));
+        assert!(ui_state.is_local_search_current("newer query", 5));
+    }
+
+    #[tokio::test]
+    async fn stale_search_waiting_for_execution_lock_is_not_dispatched() {
+        let ui_state = Arc::new(AppUiState::new());
+        ui_state.set_local_search_query("first query".to_owned(), 1);
+        let execution_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = execution_lock.lock().await;
+
+        let task = {
+            let ui_state = Arc::clone(&ui_state);
+            let execution_lock = Arc::clone(&execution_lock);
+            tokio::spawn(async move {
+                run_if_local_search_current(
+                    &execution_lock,
+                    &ui_state,
+                    "first query",
+                    1,
+                    || "dispatched",
+                )
+                .await
+            })
+        };
+        ui_state.set_local_search_query("second query".to_owned(), 2);
+        drop(guard);
+
+        assert_eq!(
+            task.await.expect("local search task should complete"),
+            None,
+            "a stale query must not dispatch after waiting for the execution lock"
+        );
+    }
 }

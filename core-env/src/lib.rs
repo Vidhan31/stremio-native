@@ -1,14 +1,18 @@
+//! Desktop `stremio-core` environment implementation (`Env`), storage, and HTTP cache.
+
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, future};
 use http::Request;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::{
     Arc, LazyLock, OnceLock, RwLock,
     atomic::{AtomicBool, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError},
 };
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -68,13 +72,13 @@ pub fn install_runtime_handle(handle: Handle) {
     if let Some(previous) = take_sequential_executor() {
         previous.stop_and_join();
     }
+    let next_executor = start_sequential_executor(&handle);
     {
         let mut slot = TOKIO_HANDLE
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = Some(handle.clone());
+        *slot = Some(handle);
     }
-    let next_executor = start_sequential_executor(&handle);
     let previous = {
         let mut executor_slot = SEQUENTIAL_EXECUTOR
             .write()
@@ -100,6 +104,7 @@ pub fn clear_runtime_handle() {
     }
 }
 
+/// Spawns a future onto the registered Tokio runtime, or the current runtime if available.
 pub fn spawn_on_runtime(future: impl Future<Output = ()> + Send + 'static) {
     let installed = TOKIO_HANDLE
         .read()
@@ -121,7 +126,7 @@ fn start_sequential_executor(handle: &Handle) -> SequentialExecutor {
     let worker = match std::thread::Builder::new()
         .name("stremio-core-sequential".to_owned())
         .stack_size(SEQUENTIAL_WORKER_STACK_BYTES)
-        .spawn(move || run_sequential_until_cancelled(&handle, receiver, cancel_rx))
+        .spawn(move || run_sequential_until_cancelled(&handle, &receiver, cancel_rx))
     {
         Ok(worker) => Some(worker),
         Err(error) => {
@@ -165,14 +170,14 @@ fn sequential_executor() -> Option<SyncSender<SequentialFuture>> {
 }
 
 #[cfg(test)]
-fn run_sequential(handle: &Handle, receiver: Receiver<SequentialFuture>) {
+fn run_sequential(handle: &Handle, receiver: &Receiver<SequentialFuture>) {
     let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     run_sequential_until_cancelled(handle, receiver, cancel_rx);
 }
 
 fn run_sequential_until_cancelled(
     handle: &Handle,
-    receiver: Receiver<SequentialFuture>,
+    receiver: &Receiver<SequentialFuture>,
     mut cancel_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     while !*cancel_rx.borrow_and_update() {
@@ -221,8 +226,14 @@ fn submit_sequential(
 fn get_http_client() -> &'static reqwest::Client {
     HTTP_CLIENT.get_or_init(|| {
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("Origin", "https://app.strem.io".parse().unwrap());
-        headers.insert("Referer", "https://app.strem.io/".parse().unwrap());
+        headers.insert(
+            "Origin",
+            reqwest::header::HeaderValue::from_static("https://app.strem.io"),
+        );
+        headers.insert(
+            "Referer",
+            reqwest::header::HeaderValue::from_static("https://app.strem.io/"),
+        );
 
         reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Stremio/4.4.168 Chrome/110.0.0.0 Safari/537.36")
@@ -246,52 +257,42 @@ pub(crate) fn sanitized_url_for_log(raw: &str) -> String {
     }
 }
 
+/// Desktop implementation of [`stremio_core::runtime::Env`].
+#[derive(Debug)]
 pub struct DesktopEnv;
 
 impl DesktopEnv {
-    #[allow(unused)]
+    #[cfg(feature = "in-process")]
     async fn fetch_in_process<IN, OUT>(request: Request<IN>) -> Result<OUT, EnvError>
     where
         IN: Serialize + Send + 'static,
         for<'de> OUT: Deserialize<'de> + Send + 'static,
     {
-        #[cfg(feature = "in-process")]
-        {
-            use tower::ServiceExt;
+        use tower::ServiceExt;
 
-            let router = in_process_router()?;
+        let router = in_process_router()?;
 
-            // Construct the Tower request
-            let (parts, body) = request.into_parts();
-            let body_bytes = if matches!(parts.method, http::Method::GET | http::Method::HEAD) {
-                Vec::new()
-            } else {
-                serde_json::to_vec(&body).map_err(|e| EnvError::Serde(e.to_string()))?
-            };
-            let axum_req = Request::from_parts(parts, axum::body::Body::from(body_bytes));
+        // Construct the Tower request
+        let (parts, body) = request.into_parts();
+        let body_bytes = if matches!(parts.method, http::Method::GET | http::Method::HEAD) {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&body).map_err(|e| EnvError::Serde(e.to_string()))?
+        };
+        let axum_req = Request::from_parts(parts, axum::body::Body::from(body_bytes));
 
-            // Call the router in-memory
-            let response = router
-                .oneshot(axum_req)
-                .await
-                .map_err(|e| EnvError::Fetch(e.to_string()))?;
+        // Call the router in-memory
+        let Ok(response) = router.oneshot(axum_req).await;
 
-            // Extract the body
-            let body_data = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .map_err(|e| EnvError::Fetch(e.to_string()))?;
+        // Extract the body
+        let body_data = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .map_err(|e| EnvError::Fetch(e.to_string()))?;
 
-            let result: OUT =
-                serde_json::from_slice(&body_data).map_err(|e| EnvError::Serde(e.to_string()))?;
+        let result: OUT =
+            serde_json::from_slice(&body_data).map_err(|e| EnvError::Serde(e.to_string()))?;
 
-            Ok(result)
-        }
-        #[cfg(not(feature = "in-process"))]
-        {
-            Err(EnvError::Other(
-                "in-process feature is not enabled".to_string(),
-            ))
-        }
+        Ok(result)
     }
 
     async fn fetch_http<IN, OUT>(request: Request<IN>) -> Result<OUT, EnvError>
@@ -305,7 +306,6 @@ impl DesktopEnv {
             return http_cache::fetch(cache_request, client.clone()).await;
         }
         let method = match parts.method {
-            http::Method::GET => reqwest::Method::GET,
             http::Method::POST => reqwest::Method::POST,
             http::Method::PUT => reqwest::Method::PUT,
             http::Method::DELETE => reqwest::Method::DELETE,
@@ -319,7 +319,7 @@ impl DesktopEnv {
 
         let mut req_builder = client.request(method, &url_str);
 
-        for (key, val) in parts.headers.iter() {
+        for (key, val) in &parts.headers {
             req_builder = req_builder.header(key.as_str(), val.as_bytes());
         }
 
@@ -361,32 +361,49 @@ impl DesktopEnv {
 }
 
 static DB: LazyLock<RwLock<Option<turso::Database>>> = LazyLock::new(|| RwLock::new(None));
-static DB_CONNECTION: LazyLock<RwLock<Option<turso::Connection>>> =
-    LazyLock::new(|| RwLock::new(None));
-static DB_CONNECTION_INIT: AsyncMutex<()> = AsyncMutex::const_new(());
+static DB_CONNECTION: RwLock<Option<turso::Connection>> = RwLock::new(None);
+static DB_CONNECTION_OP: AsyncMutex<()> = AsyncMutex::const_new(());
 static CREDENTIAL_STORE: OnceLock<Arc<dyn credential_store::CredentialStore>> = OnceLock::new();
 static ACTIVE_PROFILE_ID: LazyLock<RwLock<String>> =
     LazyLock::new(|| RwLock::new("default".to_owned()));
 const AUTH_VAULT_SENTINEL: &str = "__STREMIO_NATIVE_OS_VAULT__";
 
+/// Installs the OS credential store implementation used for profile auth secrets.
 pub fn install_credential_store(store: Arc<dyn credential_store::CredentialStore>) {
     let _ = CREDENTIAL_STORE.set(store);
 }
 
+/// Sets the active profile scope ID used to partition storage lookups.
 pub fn set_active_profile_scope(profile_id: impl Into<String>) {
     *ACTIVE_PROFILE_ID
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = profile_id.into();
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = profile_id.into();
 }
 
+/// Loads and rehydrates a profile from scoped storage.
+///
+/// # Errors
+///
+/// Returns an error if the database query, vault rehydration, or JSON deserialization fails.
 pub async fn load_profile_scope(
     profile_id: &str,
 ) -> Result<Option<stremio_core::types::profile::Profile>, EnvError> {
-    let mut conn = get_db_conn().await?;
+    let raw = read_profile_storage_json(profile_id, PROFILE_STORAGE_KEY).await?;
+    raw.map(|value| {
+        serde_json::from_value(value).map_err(|error| EnvError::Serde(error.to_string()))
+    })
+    .transpose()
+}
+
+async fn query_profile_storage_value(
+    profile_id: &str,
+    key: &str,
+) -> Result<Option<String>, EnvError> {
+    let conn = get_db_conn().await?;
     let mut rows = conn
         .query(
             "SELECT value FROM profile_core_storage WHERE profile_id = ? AND key = ?",
-            (profile_id, PROFILE_STORAGE_KEY),
+            (profile_id, key),
         )
         .await
         .map_err(|error| EnvError::StorageReadError(error.to_string()))?;
@@ -398,63 +415,74 @@ pub async fn load_profile_scope(
         .transpose()
         .map_err(|error| EnvError::StorageReadError(error.to_string()))?;
     drop(rows);
-    let Some(value) = value else {
+    Ok(value)
+}
+
+async fn read_profile_storage_json(
+    profile_id: &str,
+    key: &str,
+) -> Result<Option<serde_json::Value>, EnvError> {
+    read_profile_storage_json_with(profile_id, key, credential_store().as_ref()).await
+}
+
+async fn read_profile_storage_json_with(
+    profile_id: &str,
+    key: &str,
+    store: &dyn credential_store::CredentialStore,
+) -> Result<Option<serde_json::Value>, EnvError> {
+    if key != PROFILE_STORAGE_KEY {
+        let Some(value) = query_profile_storage_value(profile_id, key).await? else {
+            return Ok(None);
+        };
+        return serde_json::from_str(&value)
+            .map(Some)
+            .map_err(|error| EnvError::Serde(error.to_string()));
+    }
+
+    // Serialize against profile writes and plaintext migrations (both take
+    // this lock), but release the database operation guard before awaiting
+    // the credential store so unrelated work (e.g. HTTP cache reads) is not
+    // blocked behind a vault prompt.
+    let _profile_guard = profile_storage_lock().lock().await;
+    let Some(value) = query_profile_storage_value(profile_id, key).await? else {
         return Ok(None);
     };
     let mut raw: serde_json::Value =
         serde_json::from_str(&value).map_err(|error| EnvError::Serde(error.to_string()))?;
-    rehydrate_profile_from_vault(&mut conn, profile_id, &mut raw).await?;
-    serde_json::from_value(raw)
-        .map(Some)
-        .map_err(|error| EnvError::Serde(error.to_string()))
+    rehydrate_profile_from_vault_with(store, profile_id, &mut raw).await?;
+    Ok(Some(raw))
 }
 
+/// Returns the currently active profile scope ID.
 pub fn active_profile_scope() -> String {
     ACTIVE_PROFILE_ID
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
 
+/// Reads and deserializes a key from profile-scoped storage.
+///
+/// # Errors
+///
+/// Returns an error if the database query, vault rehydration, or JSON deserialization fails.
 pub async fn get_profile_storage<T: for<'de> Deserialize<'de> + Send + 'static>(
     profile_id: &str,
     key: &str,
 ) -> Result<Option<T>, EnvError> {
-    let mut conn = get_db_conn().await?;
-    let mut rows = conn
-        .query(
-            "SELECT value FROM profile_core_storage WHERE profile_id = ? AND key = ?",
-            (profile_id, key),
-        )
-        .await
-        .map_err(|e| EnvError::StorageReadError(e.to_string()))?;
-
-    let value_str = if let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| EnvError::StorageReadError(e.to_string()))?
-    {
-        Some(
-            row.get::<String>(0)
-                .map_err(|e| EnvError::StorageReadError(e.to_string()))?,
-        )
-    } else {
-        None
-    };
-    drop(rows);
-    let Some(value_str) = value_str else {
+    let Some(json) = read_profile_storage_json(profile_id, key).await? else {
         return Ok(None);
     };
-    let mut json: serde_json::Value =
-        serde_json::from_str(&value_str).map_err(|error| EnvError::Serde(error.to_string()))?;
-    if key == PROFILE_STORAGE_KEY {
-        rehydrate_profile_from_vault(&mut conn, profile_id, &mut json).await?;
-    }
     serde_json::from_value(json)
         .map(Some)
         .map_err(|error| EnvError::Serde(error.to_string()))
 }
 
+/// Serializes and writes (or deletes when `value` is `None`) a key in profile-scoped storage.
+///
+/// # Errors
+///
+/// Returns an error if JSON serialization, vault storage, or database persistence fails.
 pub async fn set_profile_storage<T: Serialize>(
     profile_id: &str,
     key: &str,
@@ -470,20 +498,37 @@ pub async fn set_profile_storage<T: Serialize>(
 async fn set_profile_storage_json(
     profile_id: &str,
     key: &str,
+    mut value_json: Option<serde_json::Value>,
+) -> Result<(), EnvError> {
+    if key == PROFILE_STORAGE_KEY {
+        // Serialize vault and database work for the profile credential without holding the
+        // database operation lock while the credential store is awaited.
+        let _profile_guard = profile_storage_lock().lock().await;
+        drop(get_db_conn().await?);
+        if let Some(value) = value_json.as_mut() {
+            prepare_profile_for_storage(profile_id, value).await?;
+        } else {
+            let reference = vault_reference(profile_id)?;
+            credential_store()
+                .delete(&reference)
+                .await
+                .map_err(|error| credential_error("delete profile credential", &error))?;
+        }
+        let conn = get_db_conn().await?;
+        return write_profile_storage_row(&conn, profile_id, key, value_json).await;
+    }
+
+    let conn = get_db_conn().await?;
+    write_profile_storage_row(&conn, profile_id, key, value_json).await
+}
+
+async fn write_profile_storage_row(
+    conn: &turso::Connection,
+    profile_id: &str,
+    key: &str,
     value_json: Option<serde_json::Value>,
 ) -> Result<(), EnvError> {
-    let conn = get_db_conn().await?;
-    if key == PROFILE_STORAGE_KEY && value_json.is_none() {
-        let reference = vault_reference(profile_id)?;
-        credential_store()
-            .delete(&reference)
-            .await
-            .map_err(|error| credential_error("delete profile credential", error))?;
-    }
-    if let Some(mut value) = value_json {
-        if key == PROFILE_STORAGE_KEY {
-            prepare_profile_for_storage(profile_id, &mut value).await?;
-        }
+    if let Some(value) = value_json {
         let val =
             serde_json::to_string(&value).map_err(|error| EnvError::Serde(error.to_string()))?;
         conn.execute(
@@ -516,7 +561,7 @@ fn profile_auth_key(value: &mut serde_json::Value) -> Option<&mut serde_json::Va
         .get_mut("key")
 }
 
-fn credential_error(operation: &str, error: credential_store::CredentialError) -> EnvError {
+fn credential_error(operation: &str, error: &credential_store::CredentialError) -> EnvError {
     let message = match error {
         credential_store::CredentialError::Missing => "profile credential is missing",
         credential_store::CredentialError::Locked => "operating-system credential vault is locked",
@@ -530,15 +575,21 @@ fn credential_error(operation: &str, error: credential_store::CredentialError) -
 
 fn vault_reference(profile_id: &str) -> Result<credential_store::CredentialRef, EnvError> {
     credential_store::CredentialRef::stremio_auth(profile_id)
-        .map_err(|error| credential_error("credential reference", error))
+        .map_err(|error| credential_error("credential reference", &error))
 }
 
+/// Storage key for queued profile credential deletions awaiting OS vault availability.
 pub const PENDING_CREDENTIAL_DELETES_KEY: &str = "pending_credential_deletes";
 static PENDING_CREDENTIAL_DELETE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static PROFILE_DELETE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static PROFILE_STORAGE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn pending_credential_delete_lock() -> &'static tokio::sync::Mutex<()> {
     PENDING_CREDENTIAL_DELETE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn profile_storage_lock() -> &'static tokio::sync::Mutex<()> {
+    PROFILE_STORAGE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// Shared lock synchronizing profile deletion with deferred credential cleanup recovery.
@@ -654,12 +705,11 @@ async fn write_pending_credential_deletes(
     Ok(())
 }
 
-async fn queue_profile_credential_delete_with(
+async fn queue_profile_credential_delete_locked(
     conn: &turso::Connection,
     profile_id: &str,
     extra_refs: &[credential_store::CredentialRef],
 ) -> Result<bool, EnvError> {
-    let _guard = pending_credential_delete_lock().lock().await;
     let mut pending = read_pending_credential_deletes(conn).await?;
     let account_ref = vault_reference(profile_id)?;
     if let Some(entry) = pending
@@ -690,15 +740,31 @@ async fn queue_profile_credential_delete_with(
     }
 }
 
+#[cfg(test)]
+async fn queue_profile_credential_delete_with(
+    conn: &turso::Connection,
+    profile_id: &str,
+    extra_refs: &[credential_store::CredentialRef],
+) -> Result<bool, EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
+    queue_profile_credential_delete_locked(conn, profile_id, extra_refs).await
+}
+
+/// Queues a profile's OS vault credential references for deferred deletion.
+///
+/// # Errors
+///
+/// Returns an error if the database connection or queue update fails.
 pub async fn queue_profile_credential_delete(
     profile_id: &str,
     extra_refs: &[credential_store::CredentialRef],
 ) -> Result<bool, EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
     let conn = get_db_conn().await?;
-    queue_profile_credential_delete_with(&conn, profile_id, extra_refs).await
+    queue_profile_credential_delete_locked(&conn, profile_id, extra_refs).await
 }
 
-async fn resolve_pending_credential_refs_with(
+async fn resolve_pending_credential_refs_locked(
     conn: &turso::Connection,
     profile_id: &str,
     resolved: &[credential_store::CredentialRef],
@@ -706,7 +772,6 @@ async fn resolve_pending_credential_refs_with(
     if resolved.is_empty() {
         return Ok(());
     }
-    let _guard = pending_credential_delete_lock().lock().await;
     let mut pending = read_pending_credential_deletes(conn).await?;
     let mut changed = false;
     pending.retain_mut(|entry| {
@@ -728,14 +793,35 @@ async fn resolve_pending_credential_refs_with(
     Ok(())
 }
 
+#[cfg(test)]
+async fn resolve_pending_credential_refs_with(
+    conn: &turso::Connection,
+    profile_id: &str,
+    resolved: &[credential_store::CredentialRef],
+) -> Result<(), EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
+    resolve_pending_credential_refs_locked(conn, profile_id, resolved).await
+}
+
+/// Marks specific credential references as deleted in the pending-delete queue.
+///
+/// # Errors
+///
+/// Returns an error if the database connection or queue update fails.
 pub async fn resolve_pending_credential_refs(
     profile_id: &str,
     resolved: &[credential_store::CredentialRef],
 ) -> Result<(), EnvError> {
+    let _guard = pending_credential_delete_lock().lock().await;
     let conn = get_db_conn().await?;
-    resolve_pending_credential_refs_with(&conn, profile_id, resolved).await
+    resolve_pending_credential_refs_locked(&conn, profile_id, resolved).await
 }
 
+/// Removes a profile from the pending credential-delete queue.
+///
+/// # Errors
+///
+/// Returns an error if the database connection or queue update fails.
 pub async fn dequeue_profile_credential_delete(profile_id: &str) -> Result<(), EnvError> {
     let _guard = pending_credential_delete_lock().lock().await;
     let conn = get_db_conn().await?;
@@ -748,39 +834,36 @@ pub async fn dequeue_profile_credential_delete(profile_id: &str) -> Result<(), E
     Ok(())
 }
 
-async fn flush_pending_credential_deletes_with(
+async fn filter_orphaned_pending_entries(
     conn: &turso::Connection,
-    store: &dyn credential_store::CredentialStore,
-) -> bool {
-    let _delete_guard = profile_delete_lock().lock().await;
-    let pending = {
-        let _guard = pending_credential_delete_lock().lock().await;
-        let Ok(pending) = read_pending_credential_deletes(conn).await else {
-            return true;
-        };
-        pending
-    };
-    if pending.is_empty() {
-        return false;
-    }
-    let mut resolved_by_profile: Vec<(String, Vec<credential_store::CredentialRef>)> = Vec::new();
+    pending: Vec<PendingCredentialDelete>,
+) -> Vec<PendingCredentialDelete> {
+    let mut orphaned = Vec::new();
     for entry in pending {
         match profile_exists_in_db(conn, &entry.profile_id).await {
             Ok(true) => {
                 // Keep the pending entry when the profile exists (e.g. after a restore)
                 // so a later restore that omits the profile still cleans up the vault.
-                continue;
             }
-            Ok(false) => {}
+            Ok(false) => orphaned.push(entry),
             Err(error) => {
                 tracing::warn!(
                     %error,
                     profile_id = entry.profile_id.as_str(),
                     "skipping pending credential cleanup because profile existence could not be verified"
                 );
-                continue;
             }
         }
+    }
+    orphaned
+}
+
+async fn delete_orphaned_credentials(
+    orphaned: Vec<PendingCredentialDelete>,
+    store: &dyn credential_store::CredentialStore,
+) -> Vec<(String, Vec<credential_store::CredentialRef>)> {
+    let mut resolved_by_profile = Vec::new();
+    for entry in orphaned {
         let mut resolved_refs = Vec::new();
         for reference in entry.references {
             match store.delete(&reference).await {
@@ -794,10 +877,13 @@ async fn flush_pending_credential_deletes_with(
             resolved_by_profile.push((entry.profile_id, resolved_refs));
         }
     }
-    if resolved_by_profile.is_empty() {
-        return true;
-    }
-    let _guard = pending_credential_delete_lock().lock().await;
+    resolved_by_profile
+}
+
+async fn commit_resolved_pending_deletes(
+    conn: &turso::Connection,
+    resolved_by_profile: &[(String, Vec<credential_store::CredentialRef>)],
+) -> bool {
     if let Ok(mut current) = read_pending_credential_deletes(conn).await {
         let mut changed = false;
         current.retain_mut(|entry| {
@@ -833,12 +919,37 @@ async fn flush_pending_credential_deletes_with(
     }
 }
 
+#[cfg(test)]
+async fn flush_pending_credential_deletes_with(
+    conn: &turso::Connection,
+    store: &dyn credential_store::CredentialStore,
+) -> bool {
+    let _delete_guard = profile_delete_lock().lock().await;
+    let pending = {
+        let _guard = pending_credential_delete_lock().lock().await;
+        let Ok(pending) = read_pending_credential_deletes(conn).await else {
+            return true;
+        };
+        pending
+    };
+    if pending.is_empty() {
+        return false;
+    }
+    let orphaned = filter_orphaned_pending_entries(conn, pending).await;
+    let resolved_by_profile = delete_orphaned_credentials(orphaned, store).await;
+    if resolved_by_profile.is_empty() {
+        return true;
+    }
+    let _guard = pending_credential_delete_lock().lock().await;
+    commit_resolved_pending_deletes(conn, &resolved_by_profile).await
+}
+
 /// Returns whether any pending profile credential deletions remain in storage.
 pub async fn has_pending_credential_deletes() -> bool {
+    let _guard = pending_credential_delete_lock().lock().await;
     let Ok(conn) = get_db_conn().await else {
         return true;
     };
-    let _guard = pending_credential_delete_lock().lock().await;
     match read_pending_credential_deletes(&conn).await {
         Ok(pending) => !pending.is_empty(),
         Err(_) => true,
@@ -847,19 +958,44 @@ pub async fn has_pending_credential_deletes() -> bool {
 
 /// Attempts to delete any queued profile credentials and returns whether pending entries remain.
 pub async fn flush_pending_credential_deletes() -> bool {
+    let _delete_guard = profile_delete_lock().lock().await;
+    let orphaned = {
+        let _guard = pending_credential_delete_lock().lock().await;
+        let Ok(conn) = get_db_conn().await else {
+            return true;
+        };
+        let Ok(pending) = read_pending_credential_deletes(&conn).await else {
+            return true;
+        };
+        if pending.is_empty() {
+            return false;
+        }
+        filter_orphaned_pending_entries(&conn, pending).await
+    };
+    let resolved_by_profile =
+        delete_orphaned_credentials(orphaned, credential_store().as_ref()).await;
+    if resolved_by_profile.is_empty() {
+        return true;
+    }
+    let _guard = pending_credential_delete_lock().lock().await;
     let Ok(conn) = get_db_conn().await else {
         return true;
     };
-    flush_pending_credential_deletes_with(&conn, credential_store().as_ref()).await
+    commit_resolved_pending_deletes(&conn, &resolved_by_profile).await
 }
 
+/// Deletes a profile's auth credential from the OS vault and resolves its pending queue entry.
+///
+/// # Errors
+///
+/// Returns an error if the OS credential store deletion or pending-queue update fails.
 pub async fn delete_profile_credential(profile_id: &str) -> Result<(), EnvError> {
     let reference = vault_reference(profile_id)?;
     match credential_store().delete(&reference).await {
         Ok(()) | Err(credential_store::CredentialError::Missing) => {
             resolve_pending_credential_refs(profile_id, std::slice::from_ref(&reference)).await
         }
-        Err(error) => Err(credential_error("delete profile credential", error)),
+        Err(error) => Err(credential_error("delete profile credential", &error)),
     }
 }
 
@@ -880,19 +1016,22 @@ async fn prepare_profile_for_storage(
                     credential_store::SecretValue::new(secret),
                 )
                 .await
-                .map_err(|error| credential_error("store profile credential", error))?;
+                .map_err(|error| credential_error("store profile credential", &error))?;
             *key = serde_json::Value::String(AUTH_VAULT_SENTINEL.to_owned());
             Ok(())
         }
         None => credential_store()
             .delete(&reference)
             .await
-            .map_err(|error| credential_error("delete profile credential", error)),
+            .map_err(|error| credential_error("delete profile credential", &error)),
     }
 }
 
-async fn rehydrate_profile_from_vault(
-    conn: &mut turso::Connection,
+/// Rehydrates a profile value from `store`. Callers must hold
+/// `profile_storage_lock()` so the vault wait and any migration write stay
+/// ordered against profile writes; no database guard is held across the wait.
+async fn rehydrate_profile_from_vault_with(
+    store: &dyn credential_store::CredentialStore,
     profile_id: &str,
     raw: &mut serde_json::Value,
 ) -> Result<(), EnvError> {
@@ -901,10 +1040,10 @@ async fn rehydrate_profile_from_vault(
     };
     let reference = vault_reference(profile_id)?;
     if key.as_str() == Some(AUTH_VAULT_SENTINEL) {
-        let secret = credential_store()
+        let secret = store
             .get(&reference)
             .await
-            .map_err(|error| credential_error("read profile credential", error))?;
+            .map_err(|error| credential_error("read profile credential", &error))?;
         *key = serde_json::from_slice(secret.expose())
             .map_err(|error| EnvError::Serde(error.to_string()))?;
         return Ok(());
@@ -912,20 +1051,23 @@ async fn rehydrate_profile_from_vault(
 
     // One-time plaintext migration: write the native vault first, then replace
     // the SQLite value within a transaction before returning hydrated data.
+    // The database guard is only taken for the transaction below, never held
+    // across the vault write.
     let plaintext = key.clone();
     let secret =
         serde_json::to_vec(&plaintext).map_err(|error| EnvError::Serde(error.to_string()))?;
-    credential_store()
+    store
         .put(
             &reference,
             credential_store::SecretKind::StremioAuth,
             credential_store::SecretValue::new(secret),
         )
         .await
-        .map_err(|error| credential_error("migrate profile credential", error))?;
+        .map_err(|error| credential_error("migrate profile credential", &error))?;
     *key = serde_json::Value::String(AUTH_VAULT_SENTINEL.to_owned());
     let redacted =
         serde_json::to_string(raw).map_err(|error| EnvError::Serde(error.to_string()))?;
+    let mut conn = get_db_conn().await?;
     let transaction = conn
         .transaction()
         .await
@@ -991,6 +1133,10 @@ impl std::error::Error for DatabaseAlreadyInstalled {}
 
 /// Shares the application's Turso database and its internal connection pool
 /// with the Stremio core storage environment.
+///
+/// # Errors
+///
+/// Returns [`DatabaseAlreadyInstalled`] if a database was already installed.
 pub fn install_database(database: turso::Database) -> Result<(), DatabaseAlreadyInstalled> {
     let mut slot = DB
         .write()
@@ -1002,14 +1148,34 @@ pub fn install_database(database: turso::Database) -> Result<(), DatabaseAlready
     Ok(())
 }
 
-pub(crate) async fn get_db_conn() -> Result<turso::Connection, EnvError> {
-    if let Some(conn) = read_database_slot(&DB_CONNECTION) {
-        return Ok(conn);
-    }
+pub(crate) struct DbConnectionGuard {
+    // Serialize operations on the shared Turso connection; cloned Connection handles fail
+    // concurrently with "concurrent use forbidden".
+    _op_guard: tokio::sync::MutexGuard<'static, ()>,
+    conn: turso::Connection,
+}
 
-    let _initializing = DB_CONNECTION_INIT.lock().await;
+impl Deref for DbConnectionGuard {
+    type Target = turso::Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl DerefMut for DbConnectionGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+pub(crate) async fn get_db_conn() -> Result<DbConnectionGuard, EnvError> {
+    let op_guard = DB_CONNECTION_OP.lock().await;
     if let Some(conn) = read_database_slot(&DB_CONNECTION) {
-        return Ok(conn);
+        return Ok(DbConnectionGuard {
+            _op_guard: op_guard,
+            conn,
+        });
     }
 
     let db = read_database_slot(&DB).ok_or_else(|| {
@@ -1030,7 +1196,10 @@ pub(crate) async fn get_db_conn() -> Result<turso::Connection, EnvError> {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
 
-    Ok(conn)
+    Ok(DbConnectionGuard {
+        _op_guard: op_guard,
+        conn,
+    })
 }
 
 fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
@@ -1041,7 +1210,8 @@ fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
 
 /// Prevents new core-storage database work and releases its retained handles.
 pub async fn shutdown_database() {
-    let _initializing = DB_CONNECTION_INIT.lock().await;
+    let _profile_guard = profile_storage_lock().lock().await;
+    let _op_guard = DB_CONNECTION_OP.lock().await;
     DB_CONNECTION
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1052,8 +1222,68 @@ pub async fn shutdown_database() {
 }
 
 /// Runs bounded age/LRU maintenance for the shared HTTP response cache.
+///
+/// # Errors
+///
+/// Returns an error if cache maintenance fails.
 pub async fn maintain_http_cache() -> Result<(), EnvError> {
     http_cache::maintain().await.map_err(EnvError::Other)
+}
+
+/// One-shot suppressions of core's remote session deletion, keyed by
+/// auth key: a local profile switch to a guest profile resets core's
+/// in-memory profile through its Logout action, but must not delete
+/// the previously selected profile's server session (that account
+/// stays saved locally and may be switched back to). Entries expire
+/// quickly so a suppression whose logout request never ran cannot
+/// swallow a later explicit sign-out for the same account.
+static SUPPRESSED_SESSION_DELETIONS: LazyLock<std::sync::Mutex<Vec<(String, Instant)>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+const SUPPRESSED_SESSION_DELETION_TTL: Duration = Duration::from_secs(30);
+
+/// Registers a one-shot suppression of the remote session deletion
+/// for `auth_key`'s next core Logout request.
+pub fn suppress_session_deletion_for_guest_logout(auth_key: &str) {
+    let mut entries = SUPPRESSED_SESSION_DELETIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    entries.retain(|(_, registered_at)| {
+        now.duration_since(*registered_at) < SUPPRESSED_SESSION_DELETION_TTL
+    });
+    if !entries.iter().any(|(key, _)| key == auth_key) {
+        entries.push((auth_key.to_owned(), now));
+    }
+}
+
+fn take_suppressed_session_deletion(auth_key: &str) -> bool {
+    let mut entries = SUPPRESSED_SESSION_DELETIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    entries.retain(|(_, registered_at)| {
+        now.duration_since(*registered_at) < SUPPRESSED_SESSION_DELETION_TTL
+    });
+    if let Some(position) = entries.iter().position(|(key, _)| key == auth_key) {
+        entries.remove(position);
+        true
+    } else {
+        false
+    }
+}
+
+/// Extracts the auth key from a core `Logout` API request (path
+/// ending in `/logout` with a `{"type":"Logout","authKey":…}` body),
+/// or `None` for any other request.
+fn suppressed_logout_auth_key(path: &str, body: &serde_json::Value) -> Option<String> {
+    if !path.ends_with("/logout")
+        || body.get("type").and_then(|value| value.as_str()) != Some("Logout")
+    {
+        return None;
+    }
+    body.get("authKey")
+        .and_then(|value| value.as_str())
+        .map(ToOwned::to_owned)
 }
 
 impl Env for DesktopEnv {
@@ -1062,14 +1292,43 @@ impl Env for DesktopEnv {
         IN: Serialize + Send + 'static,
         for<'de> OUT: Deserialize<'de> + Send + 'static,
     {
-        let uri = request.uri().clone();
-        let is_local = uri.host() == Some("127.0.0.1") || uri.host() == Some("localhost");
-
-        if is_local && cfg!(feature = "in-process") {
-            Self::fetch_in_process(request).boxed()
-        } else {
-            Self::fetch_http(request).boxed()
+        // A guest profile switch resets core locally through its
+        // Logout action; honor a registered one-shot suppression by
+        // answering the session-deletion request locally instead of
+        // deleting the previously selected profile's server session.
+        // Explicit sign-out never registers a suppression, so its
+        // remote deletion is preserved.
+        let logout_auth_key = request
+            .uri()
+            .path()
+            .ends_with("/logout")
+            .then(|| {
+                suppressed_logout_auth_key(
+                    request.uri().path(),
+                    &serde_json::to_value(request.body()).unwrap_or_default(),
+                )
+            })
+            .flatten();
+        if let Some(auth_key) = logout_auth_key
+            && take_suppressed_session_deletion(&auth_key)
+        {
+            return async {
+                serde_json::from_slice::<OUT>(br#"{"success":true}"#)
+                    .map_err(|error| EnvError::Serde(error.to_string()))
+            }
+            .boxed();
         }
+
+        #[cfg(feature = "in-process")]
+        {
+            let uri = request.uri().clone();
+            let is_local = uri.host() == Some("127.0.0.1") || uri.host() == Some("localhost");
+            if is_local {
+                return Self::fetch_in_process(request).boxed();
+            }
+        }
+
+        Self::fetch_http(request).boxed()
     }
 
     fn get_storage<T: for<'de> Deserialize<'de> + Send + 'static>(
@@ -1160,14 +1419,16 @@ mod tests {
         time::Duration,
     };
 
+    static DATABASE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn sequential_executor_awaits_each_effect_in_submission_order() {
         let (sender, receiver) = mpsc::sync_channel::<SequentialFuture>(2);
         let order = Arc::new(Mutex::new(Vec::new()));
         let handle = tokio::runtime::Handle::current();
-        let worker = std::thread::spawn(move || run_sequential(&handle, receiver));
+        let worker = std::thread::spawn(move || run_sequential(&handle, &receiver));
 
-        let first_order = order.clone();
+        let first_order = Arc::clone(&order);
         assert!(
             sender
                 .send(Box::pin(async move {
@@ -1176,7 +1437,7 @@ mod tests {
                 }))
                 .is_ok()
         );
-        let second_order = order.clone();
+        let second_order = Arc::clone(&order);
         assert!(
             sender
                 .send(Box::pin(async move {
@@ -1194,7 +1455,7 @@ mod tests {
     async fn bounded_executor_blocks_the_third_producer_without_dropping_work() {
         let (sender, receiver) = mpsc::sync_channel::<SequentialFuture>(1);
         let handle = tokio::runtime::Handle::current();
-        let worker = std::thread::spawn(move || run_sequential(&handle, receiver));
+        let worker = std::thread::spawn(move || run_sequential(&handle, &receiver));
         let (started_sender, started_receiver) = mpsc::sync_channel(0);
         let (release_sender, release_receiver) = tokio::sync::oneshot::channel();
         assert!(
@@ -1236,7 +1497,7 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel::<SequentialFuture>(1);
         drop(receiver);
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ran_in_future = ran.clone();
+        let ran_in_future = Arc::clone(&ran);
         let future = submit_sequential(
             &sender,
             Box::pin(async move {
@@ -1390,6 +1651,33 @@ mod tests {
     }
 
     #[test]
+    fn suppressed_logout_matches_only_logout_requests_and_is_one_shot() {
+        use super::{
+            suppress_session_deletion_for_guest_logout, suppressed_logout_auth_key,
+            take_suppressed_session_deletion,
+        };
+
+        let logout_body = serde_json::json!({"type": "Logout", "authKey": "guest-switch-key"});
+        assert_eq!(
+            suppressed_logout_auth_key("/api/logout", &logout_body).as_deref(),
+            Some("guest-switch-key")
+        );
+        assert_eq!(
+            suppressed_logout_auth_key("/api/logout", &serde_json::json!({"type": "Auth"})),
+            None
+        );
+        assert_eq!(
+            suppressed_logout_auth_key("/api/loginWithToken", &logout_body),
+            None
+        );
+
+        suppress_session_deletion_for_guest_logout("guest-switch-key");
+        assert!(take_suppressed_session_deletion("guest-switch-key"));
+        assert!(!take_suppressed_session_deletion("guest-switch-key"));
+        assert!(!take_suppressed_session_deletion("other-key"));
+    }
+
+    #[test]
     fn invalid_logged_urls_do_not_echo_input() {
         assert_eq!(
             sanitized_url_for_log("definitely not a URL"),
@@ -1480,6 +1768,78 @@ mod tests {
                 }
                 self.inner.delete(reference).await
             })
+        }
+    }
+
+    struct BlockingCredentialStore {
+        inner: credential_store::MemoryCredentialStore,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl credential_store::CredentialStore for BlockingCredentialStore {
+        fn put<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            reference: &'life1 credential_store::CredentialRef,
+            kind: credential_store::SecretKind,
+            value: credential_store::SecretValue,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), credential_store::CredentialError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(self.inner.put(reference, kind, value))
+        }
+
+        fn get<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            reference: &'life1 credential_store::CredentialRef,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            credential_store::SecretValue,
+                            credential_store::CredentialError,
+                        >,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner.get(reference).await
+            })
+        }
+
+        fn delete<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            reference: &'life1 credential_store::CredentialRef,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), credential_store::CredentialError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(self.inner.delete(reference))
         }
     }
 
@@ -1590,7 +1950,7 @@ mod tests {
         let pending = super::read_pending_credential_deletes(&conn)
             .await
             .expect("read pending after full flush");
-        assert!(pending.is_empty());
+        assert_eq!(pending, Vec::new());
     }
 
     #[tokio::test]
@@ -1623,11 +1983,11 @@ mod tests {
         super::flush_pending_credential_deletes_with(&conn, &store).await;
 
         assert_eq!(store.get(&account_ref).await, Err(CredentialError::Missing));
-        assert!(
+        assert_eq!(
             super::read_pending_credential_deletes(&conn)
                 .await
-                .expect("read pending")
-                .is_empty()
+                .expect("read pending"),
+            Vec::new()
         );
     }
 
@@ -1664,7 +2024,7 @@ mod tests {
 
         tokio::select! {
             _ = &mut flush_task => panic!("flush should block while profile_delete_lock is held"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
         }
 
         // Simulate profile row deletion succeeding while vault cleanup fails.
@@ -1780,11 +2140,11 @@ mod tests {
         let has_remaining = super::flush_pending_credential_deletes_with(&conn, &store).await;
         assert!(!has_remaining);
         assert_eq!(store.get(&account_ref).await, Err(CredentialError::Missing));
-        assert!(
+        assert_eq!(
             super::read_pending_credential_deletes(&conn)
                 .await
-                .expect("read pending after removal")
-                .is_empty()
+                .expect("read pending after removal"),
+            Vec::new()
         );
     }
 
@@ -1832,11 +2192,192 @@ mod tests {
 
         let has_remaining = super::flush_pending_credential_deletes_with(&conn, &store).await;
         assert!(!has_remaining);
-        assert!(
+        assert_eq!(
             super::read_pending_credential_deletes(&conn)
                 .await
-                .expect("read pending after trigger removal")
-                .is_empty()
+                .expect("read pending after trigger removal"),
+            Vec::new()
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_db_connection_guards_serialize_cleanly() {
+        let _test_guard = DATABASE_TEST_LOCK.lock().await;
+        let db = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("build db");
+        let _ = super::install_database(db);
+        {
+            let conn = super::get_db_conn().await.expect("initial db guard");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+            )
+            .await
+            .expect("create table");
+        }
+
+        let mut tasks = Vec::new();
+        for idx in 0..8 {
+            tasks.push(tokio::spawn(async move {
+                let conn = super::get_db_conn().await.expect("db guard");
+                conn.execute(
+                    "INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)",
+                    (format!("k{idx}"), format!("v{idx}")),
+                )
+                .await
+                .expect("concurrent write should serialize instead of failing");
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task joined");
+        }
+
+        super::shutdown_database().await;
+    }
+
+    #[tokio::test]
+    async fn profile_storage_does_not_change_vault_after_database_shutdown() {
+        use credential_store::{CredentialError, CredentialStore, MemoryCredentialStore};
+
+        let _test_guard = DATABASE_TEST_LOCK.lock().await;
+        let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::default());
+        super::install_credential_store(Arc::clone(&store));
+        super::shutdown_database().await;
+
+        let profile_id = "database-shutdown-profile";
+        let result = super::set_profile_storage_json(
+            profile_id,
+            stremio_core::constants::PROFILE_STORAGE_KEY,
+            Some(serde_json::json!({"auth": {"key": "profile-auth-secret"}})),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(super::EnvError::Other(message))
+                    if message.contains("application database must be installed")
+            ),
+            "storage writes must fail because the database is unavailable"
+        );
+        let reference = super::vault_reference(profile_id).expect("credential reference");
+        assert_eq!(
+            store.get(&reference).await,
+            Err(CredentialError::Missing),
+            "database failure must not leave a changed vault credential"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile_read_releases_db_guard_during_blocked_vault_read() {
+        use credential_store::{CredentialStore as _, SecretKind, SecretValue};
+
+        let _test_guard = DATABASE_TEST_LOCK.lock().await;
+        let db = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("build db");
+        let _ = super::install_database(db);
+        {
+            let conn = super::get_db_conn().await.expect("db guard");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS profile_core_storage (
+                     profile_id TEXT NOT NULL,
+                     key TEXT NOT NULL,
+                     value TEXT NOT NULL,
+                     PRIMARY KEY (profile_id, key)
+                 );
+                 CREATE TABLE IF NOT EXISTS core_storage (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS http_cache (
+                     cache_key TEXT PRIMARY KEY,
+                     resource_kind TEXT NOT NULL,
+                     status INTEGER NOT NULL,
+                     body BLOB NOT NULL,
+                     etag TEXT,
+                     last_modified TEXT,
+                     stored_at INTEGER NOT NULL,
+                     validated_at INTEGER NOT NULL
+                 );",
+            )
+            .await
+            .expect("create tables");
+        }
+
+        let profile_id = "blocked-vault-read-profile";
+        {
+            let conn = super::get_db_conn().await.expect("db guard");
+            conn.execute(
+                "INSERT OR REPLACE INTO profile_core_storage (profile_id, key, value)
+                 VALUES (?, ?, ?)",
+                (
+                    profile_id,
+                    stremio_core::constants::PROFILE_STORAGE_KEY,
+                    serde_json::json!({"auth": {"key": super::AUTH_VAULT_SENTINEL}}).to_string(),
+                ),
+            )
+            .await
+            .expect("insert sentinel profile");
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let store = Arc::new(BlockingCredentialStore {
+            inner: credential_store::MemoryCredentialStore::default(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let reference = super::vault_reference(profile_id).expect("credential reference");
+        store
+            .inner
+            .put(
+                &reference,
+                SecretKind::StremioAuth,
+                SecretValue::new(
+                    serde_json::to_vec(&serde_json::json!("secret-token"))
+                        .expect("serialize secret"),
+                ),
+            )
+            .await
+            .expect("seed secret");
+
+        let read_store = Arc::clone(&store);
+        let mut read_task = tokio::spawn(async move {
+            super::read_profile_storage_json_with(
+                profile_id,
+                stremio_core::constants::PROFILE_STORAGE_KEY,
+                read_store.as_ref(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("vault read should be entered");
+
+        // The HTTP cache path acquires the same database guard; it must not
+        // wait behind the blocked credential-store read.
+        let cache_entry = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::http_cache::read_entry("missing-cache-key"),
+        )
+        .await
+        .expect("cache read must not block behind the vault read")
+        .expect("cache read succeeds");
+        assert!(cache_entry.is_none());
+
+        release.notify_one();
+        let raw = tokio::time::timeout(Duration::from_secs(1), &mut read_task)
+            .await
+            .expect("profile read should finish after vault release")
+            .expect("profile read task")
+            .expect("profile read");
+        let raw = raw.expect("profile value");
+        assert_eq!(raw["auth"]["key"], serde_json::json!("secret-token"));
+
+        super::shutdown_database().await;
     }
 }

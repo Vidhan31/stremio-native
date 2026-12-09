@@ -20,7 +20,7 @@ static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
 static RATINGS_CACHE: LazyLock<Cache<String, Arc<MediaRatings>>> = LazyLock::new(|| {
     Cache::builder()
         .max_capacity(500)
-        .time_to_live(Duration::from_secs(60 * 60))
+        .time_to_live(Duration::from_hours(1))
         .build()
 });
 
@@ -42,6 +42,37 @@ pub fn is_media_current(media_id: &str) -> bool {
         .is_ok_and(|current| !current.is_empty() && current.as_str() == media_id)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RatedMediaKind {
+    Movie,
+    Series,
+    AnimeMovie,
+    AnimeSeries,
+}
+
+#[derive(Clone, Copy)]
+enum ContentKind {
+    Movie,
+    Series,
+}
+
+impl RatedMediaKind {
+    const fn is_anime(self) -> bool {
+        matches!(self, Self::AnimeMovie | Self::AnimeSeries)
+    }
+
+    const fn content_kind(self) -> ContentKind {
+        match self {
+            Self::Movie | Self::AnimeMovie => ContentKind::Movie,
+            Self::Series | Self::AnimeSeries => ContentKind::Series,
+        }
+    }
+
+    const fn is_series(self) -> bool {
+        matches!(self, Self::Series | Self::AnimeSeries)
+    }
+}
+
 pub fn clear_current_media() {
     if let Ok(mut id) = CURRENT_MEDIA_ID
         .get_or_init(|| Mutex::new(String::new()))
@@ -56,12 +87,11 @@ pub fn fetch_and_project(
     media_id: String,
     title: String,
     year: Option<String>,
-    is_series: bool,
-    is_anime: bool,
+    kind: RatedMediaKind,
 ) {
     let current_slot = CURRENT_MEDIA_ID.get_or_init(|| Mutex::new(String::new()));
     if let Ok(mut current) = current_slot.lock() {
-        *current = media_id.clone();
+        media_id.clone_into(&mut current);
     }
 
     ui.emit(UiEvent::RatingsCleared);
@@ -71,7 +101,7 @@ pub fn fetch_and_project(
     }
 
     tokio::spawn(async move {
-        let cache_key = format!("{}:{}:{is_series}:{is_anime}", media_id, title);
+        let cache_key = format!("{media_id}:{title}:{kind:?}");
         if let Some(cached) = RATINGS_CACHE.get(&cache_key).await {
             project_if_current(&ui, &media_id, &cached);
             return;
@@ -81,26 +111,26 @@ pub fn fetch_and_project(
 
         let (ani_res, kit_res, rt_res, mc_res, lb_res) = tokio::join!(
             async {
-                if is_anime {
+                if kind.is_anime() {
                     fetch_anilist_rating(&title).await
                 } else {
                     None
                 }
             },
             async {
-                if is_anime {
+                if kind.is_anime() {
                     fetch_kitsu_rating(&title).await
                 } else {
                     None
                 }
             },
-            fetch_rotten_tomatoes_rating(&title, year.as_deref(), is_series),
-            fetch_metacritic_rating(&title, is_series),
+            fetch_rotten_tomatoes_rating(&title, year.as_deref(), kind.content_kind()),
+            fetch_metacritic_rating(&title, kind.content_kind()),
             async {
-                if !is_series {
-                    fetch_letterboxd_rating(&title).await
-                } else {
+                if kind.is_series() {
                     None
+                } else {
+                    fetch_letterboxd_rating(&title).await
                 }
             }
         );
@@ -111,7 +141,9 @@ pub fn fetch_and_project(
         ratings.letterboxd = lb_res;
 
         let ratings_arc = Arc::new(ratings);
-        RATINGS_CACHE.insert(cache_key, ratings_arc.clone()).await;
+        RATINGS_CACHE
+            .insert(cache_key, Arc::clone(&ratings_arc))
+            .await;
         project_if_current(&ui, &media_id, &ratings_arc);
     });
 }
@@ -273,9 +305,12 @@ async fn fetch_kitsu_rating(title: &str) -> Option<String> {
 async fn fetch_rotten_tomatoes_rating(
     title: &str,
     year: Option<&str>,
-    is_tv: bool,
+    kind: ContentKind,
 ) -> Option<String> {
-    let prefix = if is_tv { "tv" } else { "m" };
+    let prefix = match kind {
+        ContentKind::Movie => "m",
+        ContentKind::Series => "tv",
+    };
     let slugs = to_rt_slugs(title, year);
 
     for slug in slugs {
@@ -297,8 +332,11 @@ async fn fetch_rotten_tomatoes_rating(
 // -----------------------------------------------------------------------------
 // Metacritic
 // -----------------------------------------------------------------------------
-async fn fetch_metacritic_rating(title: &str, is_tv: bool) -> Option<String> {
-    let prefix = if is_tv { "tv" } else { "movie" };
+async fn fetch_metacritic_rating(title: &str, kind: ContentKind) -> Option<String> {
+    let prefix = match kind {
+        ContentKind::Movie => "movie",
+        ContentKind::Series => "tv",
+    };
     let slug = sanitize_for_slug(title);
     let url = format!("https://www.metacritic.com/{prefix}/{slug}/");
 
@@ -344,7 +382,7 @@ async fn fetch_letterboxd_rating(title: &str) -> Option<String> {
     let html = resp.text().await.ok()?;
     if let Some(val) = parse_json_ld_rating(&html) {
         if let Ok(float_val) = val.parse::<f64>() {
-            return Some(format!("{:.1}", float_val));
+            return Some(format!("{float_val:.1}"));
         }
         return Some(val);
     }

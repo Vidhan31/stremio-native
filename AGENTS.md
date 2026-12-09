@@ -14,3 +14,7 @@
   - `app/`: Legacy Slint UI. Leave it untouched.
 - Follow the `stremio-build` skill for all builds, checks, and tests.
 - Prefer `QtQuick.Templates` over `QtQuick.Controls`.
+- Do the things QT QML way, don't copy Slint. You can refer how slint integrated with stremio-core, client-core and stremio-server in case of problems, but that's it.
+- Keep styling centralized as much as possible.
+- libmpv video player integration will be taken up at last and is not a priority right now.
+- Runtime logs are written to `~/.local/share/stremio-native/logs/stremio.log` on Linux.

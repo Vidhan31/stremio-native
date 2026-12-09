@@ -9,7 +9,14 @@ pub(crate) struct Torrent {
 
 pub(crate) struct TorrentFile {
     pub path: String,
-    pub _length: u64,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Parsed from torrent metadata and verified in unit tests"
+        )
+    )]
+    pub length: u64,
 }
 
 pub(crate) fn parse_torrent(bytes: &[u8]) -> Result<Torrent, String> {
@@ -47,7 +54,8 @@ fn parse_info_dict(mut info_dict: DictDecoder<'_, '_>) -> Result<Torrent, String
                 name = String::decode_bencode_object(value).ok();
             }
             b"length" => {
-                single_length = i64::decode_bencode_object(value).unwrap_or(0) as u64;
+                single_length =
+                    u64::try_from(i64::decode_bencode_object(value).unwrap_or(0)).unwrap_or(0);
             }
             b"files" => {
                 if let Ok(mut files_list) = value.try_into_list() {
@@ -80,7 +88,7 @@ fn parse_info_dict(mut info_dict: DictDecoder<'_, '_>) -> Result<Torrent, String
             .iter()
             .map(|path| TorrentFile {
                 path: path.clone(),
-                _length: single_length,
+                length: single_length,
             })
             .collect(),
     };
@@ -108,7 +116,7 @@ fn parse_file_dict(
     {
         match key {
             b"length" => {
-                length = i64::decode_bencode_object(value).unwrap_or(0) as u64;
+                length = u64::try_from(i64::decode_bencode_object(value).unwrap_or(0)).unwrap_or(0);
             }
             b"path" => {
                 if let Ok(mut p_list) = value.try_into_list() {
@@ -131,7 +139,7 @@ fn parse_file_dict(
     } else {
         Ok(Some(TorrentFile {
             path: path_parts.join("/"),
-            _length: length,
+            length,
         }))
     }
 }
@@ -172,7 +180,7 @@ mod tests {
         assert_eq!(torrent.info_hash, hex::encode(sha1_digest(info)));
         assert_eq!(torrent.files.len(), 1);
         assert_eq!(torrent.files[0].path, "movie.mkv");
-        assert_eq!(torrent.files[0]._length, 1234);
+        assert_eq!(torrent.files[0].length, 1234);
     }
 
     #[test]
@@ -186,8 +194,8 @@ mod tests {
         assert_eq!(torrent.info_hash, hex::encode(sha1_digest(info)));
         assert_eq!(torrent.files.len(), 2);
         assert_eq!(torrent.files[0].path, "sub/video.mp4");
-        assert_eq!(torrent.files[0]._length, 100);
+        assert_eq!(torrent.files[0].length, 100);
         assert_eq!(torrent.files[1].path, "subs.srt");
-        assert_eq!(torrent.files[1]._length, 50);
+        assert_eq!(torrent.files[1].length, 50);
     }
 }

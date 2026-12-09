@@ -36,18 +36,6 @@ export PATH=$PATH:/opt/vcpkg
 EOF'
 fi
 
-# Ensure parent Cargo config exists to link sibling checkouts
-PROJECTS_DIR="$(cd "${PROJECT_DIR}/.." && pwd)"
-PARENT_CARGO_CONFIG="${PROJECTS_DIR}/.cargo/config.toml"
-
-if [[ ! -f "$PARENT_CARGO_CONFIG" ]]; then
-    mkdir -p "${PROJECTS_DIR}/.cargo"
-    cat << 'EOF' > "$PARENT_CARGO_CONFIG"
-[patch."https://github.com/Vidhan31/stremio-core.git"]
-stremio-core = { path = "stremio-core" }
-EOF
-fi
-
 # Install Qt 6.12.1 into /opt/qt via pinned uv + aqtinstall if missing or incomplete
 QT_VERSION="6.12.1"
 QT_PREFIX="/opt/qt"

@@ -66,7 +66,7 @@ inline void* RAROpenArchiveEx_Wrapper(RAROpenArchiveDataEx_Wrapper* OpenData) {
     data.OpenMode = OpenData->OpenMode;
     data.CmtBuf = OpenData->CmtBuf;
     data.CmtBufSize = OpenData->CmtBufSize;
-    
+
     // Convert uint16_t* -> wchar_t* logic if needed, for now just copying pointers if non-null
     // Note: Rust side passes null for ArcNameW typically unless we enable wide paths
     if (OpenData->ArcNameW) data.ArcNameW = reinterpret_cast<wchar_t*>(OpenData->ArcNameW);
@@ -76,23 +76,23 @@ inline void* RAROpenArchiveEx_Wrapper(RAROpenArchiveDataEx_Wrapper* OpenData) {
     // Copy back relevant OUT fields
     OpenData->CmtSize = data.CmtSize; // Example, if we cared
     OpenData->CmtState = data.CmtState;
-    OpenData->Flags = data.Flags; // This might be an out field too? Documentation check required? 
+    OpenData->Flags = data.Flags; // This might be an out field too? Documentation check required?
     // Usually OpenArchive usage fills OpenResult.
-    
+
     return h;
 }
 
 inline int RARReadHeaderEx_Wrapper(void* hArcData, RARHeaderDataEx_Wrapper* HeaderData) {
     RARHeaderDataEx data = {};
     int res = RARReadHeaderEx(hArcData, &data);
-    
+
     // Copy output data to our wrapper
     if (res == 0) { // Success
         std::memcpy(HeaderData->ArcName, data.ArcName, sizeof(data.ArcName));
         std::memcpy(HeaderData->FileName, data.FileName, sizeof(data.FileName));
         std::memcpy(HeaderData->ArcNameW, data.ArcNameW, sizeof(data.ArcNameW));
         std::memcpy(HeaderData->FileNameW, data.FileNameW, sizeof(data.FileNameW));
-        
+
         HeaderData->Flags = data.Flags;
         HeaderData->PackSize = data.PackSize;
         HeaderData->PackSizeHigh = data.PackSizeHigh;
@@ -111,6 +111,6 @@ inline int RARReadHeaderEx_Wrapper(void* hArcData, RARHeaderDataEx_Wrapper* Head
         HeaderData->AtimeLow = data.AtimeLow;
         HeaderData->AtimeHigh = data.AtimeHigh;
     }
-    
+
     return res;
 }
