@@ -9,6 +9,7 @@ Item {
     id: calendarPageRoot
 
     readonly property bool showCalendarContent: AuthController.authenticated || CalendarController.cellsModel.count > 0
+    property Item lastDayCell: null
 
     // Unauthenticated empty state
     ColumnLayout {
@@ -24,7 +25,7 @@ Item {
             radius: 36
             color: Theme.surface
             border.color: Theme.border
-            border.width: 1
+            border.width: Theme.borderWidth
 
             AppIcon {
                 anchors.centerIn: parent
@@ -134,8 +135,8 @@ Item {
                                                                                                       nextMonthButton.hovered
                                                                                                       ? Theme.overlayHover :
                                                                                                         "transparent"))
-                        border.width: nextMonthButton.activeFocus ? 1 : 0
-                        border.color: nextMonthButton.activeFocus ? Theme.focusRing : "transparent"
+                        border.width: nextMonthButton.visualFocus ? Theme.focusRingWidth : 0
+                        border.color: nextMonthButton.visualFocus ? Theme.focusRingColor : "transparent"
                     }
 
                     contentItem: RowLayout {
@@ -204,7 +205,7 @@ Item {
                         radius: 24
                         color: Theme.surface
                         border.color: Theme.border
-                        border.width: 1
+                        border.width: Theme.borderWidth
 
                         AppIcon {
                             anchors.centerIn: parent
@@ -253,11 +254,32 @@ Item {
                         Layout.fillHeight: true
                         Layout.preferredWidth: 1
                         Layout.preferredHeight: 1
+                        Layout.minimumWidth: 36
+                        Layout.minimumHeight: 36
                         enabled: !dayCellRoot.blank
-                        Accessible.name: dayCellRoot.blank ? "" : qsTr("%1 %2, %3 items").arg(
-                                                                 CalendarController.selectedMonth).arg(
-                                                                 dayCellRoot.day).arg(dayCellRoot.itemCount)
-                        onClicked: CalendarController.selectDay(dayCellRoot.day)
+                        Accessible.role: Accessible.Button
+                        Accessible.ignored: dayCellRoot.blank
+                        Accessible.expandable: !dayCellRoot.blank
+                        Accessible.expanded: dayCellRoot.selected
+                        Accessible.selected: dayCellRoot.selected
+                        Accessible.name: {
+                            if (dayCellRoot.blank) {
+                                return "";
+                            }
+                            var label = qsTr("%1 %2, %3").arg(CalendarController.selectedMonth).arg(dayCellRoot.day).arg(
+                                        CalendarController.selectedYear);
+                            if (dayCellRoot.today) {
+                                label += ", " + qsTr("Today");
+                            }
+                            return label + ", " + qsTr("%1 items").arg(dayCellRoot.itemCount);
+                        }
+                        onClicked: {
+                            CalendarController.selectDay(dayCellRoot.day);
+                            calendarPageRoot.lastDayCell = dayCellRoot;
+                            if (dayDrawer.visible) {
+                                dayDrawer.forceActiveFocus();
+                            }
+                        }
 
                         background: Rectangle {
                             radius: Theme.radiusSm
@@ -273,14 +295,14 @@ Item {
                                 }
                                 return Theme.surface;
                             }
-                            border.width: dayCellRoot.blank ? 0 : (dayCellRoot.selected || dayCellRoot.activeFocus ? 2 :
-                                                                                                                     1)
+                            border.width: dayCellRoot.blank ? 0 : (dayCellRoot.selected || dayCellRoot.visualFocus
+                                                                   ? Theme.focusRingWidth : Theme.borderWidth)
                             border.color: {
                                 if (dayCellRoot.blank) {
                                     return "transparent";
                                 }
-                                if (dayCellRoot.activeFocus) {
-                                    return Theme.focusRing;
+                                if (dayCellRoot.visualFocus) {
+                                    return Theme.focusRingColor;
                                 }
                                 if (dayCellRoot.selected) {
                                     return Theme.accent;
@@ -366,6 +388,7 @@ Item {
                                         visible: index < 3
                                         height: parent ? parent.height : 0
                                         width: height * 2 / 3
+                                        Accessible.role: Accessible.Button
                                         Accessible.name: posterButton.title
                                         onClicked: CalendarController.selectItem(posterButton.metaId,
                                                                                  posterButton.mediaType,
@@ -401,14 +424,25 @@ Item {
 
         // Right: Selected day schedule panel
         Rectangle {
+            id: dayDrawer
+
             objectName: "calendarDayDrawer"
             Layout.preferredWidth: Theme.previewDrawerWidth
             Layout.fillHeight: true
             radius: Theme.radiusLg
             color: Theme.backgroundElevated
             border.color: Theme.border
-            border.width: 1
+            border.width: Theme.borderWidth
             visible: CalendarController.selectedDay > 0 && !CalendarController.loading
+            focus: true
+            Accessible.role: Accessible.Grouping
+            Accessible.name: qsTr("Selected day schedule")
+
+            Keys.onEscapePressed: {
+                if (calendarPageRoot.lastDayCell !== null) {
+                    calendarPageRoot.lastDayCell.forceActiveFocus(Qt.TabFocusReason);
+                }
+            }
 
             ColumnLayout {
                 anchors.fill: parent
@@ -510,6 +544,7 @@ Item {
 
                         width: selectedDayList.width
                         height: 84
+                        Accessible.role: Accessible.Button
                         Accessible.name: dayItemDelegate.title
                         onClicked: CalendarController.selectItem(dayItemDelegate.metaId, dayItemDelegate.mediaType,
                                                                  dayItemDelegate.videoId)
@@ -518,8 +553,8 @@ Item {
                             radius: Theme.radiusMd
                             color: dayItemDelegate.down ? Theme.surfacePressed : (dayItemDelegate.hovered
                                                                                   ? Theme.surfaceHover : Theme.surface)
-                            border.width: dayItemDelegate.activeFocus ? 2 : 1
-                            border.color: dayItemDelegate.activeFocus ? Theme.focusRing : Theme.borderSubtle
+                            border.width: dayItemDelegate.visualFocus ? Theme.focusRingWidth : Theme.borderWidth
+                            border.color: dayItemDelegate.visualFocus ? Theme.focusRingColor : Theme.borderSubtle
                         }
 
                         contentItem: RowLayout {
@@ -551,6 +586,7 @@ Item {
                                 Text {
                                     Layout.fillWidth: true
                                     text: dayItemDelegate.title
+                                    textFormat: Text.PlainText
                                     color: Theme.textPrimary
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontBody

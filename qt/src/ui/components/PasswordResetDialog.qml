@@ -10,13 +10,34 @@ T.Popup {
 
     property string initialEmail: ""
     property string validationError: ""
+    property Item previouslyFocusedItem: null
 
     modal: true
+    focus: true
     anchors.centerIn: T.Overlay.overlay
     width: 400
     implicitHeight: implicitContentHeight + topPadding + bottomPadding
     padding: Theme.spaceXl
     closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutside
+
+    function capturePreviousFocus(): void {
+        const focused = Window.window.activeFocusItem;
+        passwordResetDialogRoot.previouslyFocusedItem = (focused !== null && focused !== passwordResetDialogRoot
+                                                         && focused !== passwordResetDialogRoot.contentItem) ? focused :
+                                                                                                               null;
+    }
+
+    function restorePreviousFocus(): void {
+        if (passwordResetDialogRoot.previouslyFocusedItem !== null) {
+            passwordResetDialogRoot.previouslyFocusedItem.forceActiveFocus();
+            passwordResetDialogRoot.previouslyFocusedItem = null;
+        }
+    }
+
+    Component.onCompleted: {
+        emailInput.setInputKeyNavigationTab(cancelResetButton);
+        emailInput.setInputKeyNavigationBacktab(continueResetButton);
+    }
 
     function submitReset(): void {
         if (!AuthController.requestPasswordReset(emailInput.text)) {
@@ -28,16 +49,19 @@ T.Popup {
     }
 
     onOpened: {
+        passwordResetDialogRoot.capturePreviousFocus();
         passwordResetDialogRoot.validationError = "";
         emailInput.text = passwordResetDialogRoot.initialEmail;
         emailInput.forceInputFocus();
     }
 
+    onClosed: passwordResetDialogRoot.restorePreviousFocus()
+
     background: Rectangle {
         radius: Theme.radiusLg
         color: Theme.modalBackground
         border.color: Theme.borderStrong
-        border.width: 1
+        border.width: Theme.borderWidth
     }
 
     contentItem: ColumnLayout {
@@ -64,6 +88,9 @@ T.Popup {
             Layout.fillWidth: true
             message: passwordResetDialogRoot.validationError
             severity: "error"
+            // No dismiss button: it would sit inside the dialog focus trap
+            // and break the loop. The error clears as soon as the user edits.
+            dismissible: false
             onDismissed: passwordResetDialogRoot.validationError = ""
         }
 
@@ -83,16 +110,23 @@ T.Popup {
             spacing: Theme.spaceMd
 
             AppButton {
+                id: cancelResetButton
+
                 Layout.fillWidth: true
                 variant: "secondary"
                 text: qsTr("Cancel")
+                KeyNavigation.backtab: emailInput.textInputItem
                 onClicked: passwordResetDialogRoot.close()
             }
 
             AppButton {
+                id: continueResetButton
+
                 Layout.fillWidth: true
                 variant: "primary"
                 text: qsTr("Continue")
+                Accessible.defaultButton: true
+                KeyNavigation.tab: emailInput.textInputItem
                 onClicked: passwordResetDialogRoot.submitReset()
             }
         }

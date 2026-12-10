@@ -18,8 +18,12 @@ ColumnLayout {
 
     property bool showSeeAll: true
     property bool shelfCompleted: false
+    // Row index injected by an enclosing ListView when this shelf is a
+    // delegate; -1 for header/standalone shelves.
+    property int index: -1
 
     signal visibleTriggered(int index)
+    signal itemFocused(int index)
     signal seeAllTriggered
     signal itemSelected(string mediaId, string mediaType, string videoId)
     signal itemPlayed(string mediaId)
@@ -62,6 +66,7 @@ ColumnLayout {
         Text {
             Layout.fillWidth: true
             text: catalogShelfRoot.sectionTitle
+            textFormat: Text.PlainText
             color: Theme.textPrimary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontH2
@@ -84,8 +89,8 @@ ColumnLayout {
             background: Rectangle {
                 radius: Theme.radiusSm
                 color: seeAllButton.hovered ? Theme.overlayHover : "transparent"
-                border.color: seeAllButton.activeFocus ? Theme.focusRing : "transparent"
-                border.width: seeAllButton.activeFocus ? 1 : 0
+                border.color: seeAllButton.visualFocus ? Theme.focusRingColor : "transparent"
+                border.width: seeAllButton.visualFocus ? Theme.focusRingWidth : 0
             }
 
             contentItem: RowLayout {
@@ -133,7 +138,7 @@ ColumnLayout {
                 radius: Theme.radiusMd
                 color: Theme.surface
                 border.color: Theme.borderSubtle
-                border.width: 1
+                border.width: Theme.borderWidth
             }
         }
     }
@@ -149,12 +154,20 @@ ColumnLayout {
         clip: true
         cacheBuffer: 400
         boundsBehavior: Flickable.StopAtBounds
+        highlightFollowsCurrentItem: true
         model: catalogShelfRoot.cardsModel
 
         delegate: MediaCard {
             landscape: catalogShelfRoot.isLandscape
             square: catalogShelfRoot.isSquare
             dismissible: catalogShelfRoot.isContinueWatching
+            onActiveFocusChanged: {
+                if (activeFocus && ListView.view !== null) {
+                    ListView.view.currentIndex = index;
+                    ListView.view.positionViewAtIndex(index, ListView.Contain);
+                    catalogShelfRoot.itemFocused(index);
+                }
+            }
             onClicked: catalogShelfRoot.itemSelected(mediaId, mediaType, videoId)
             onActivated: catalogShelfRoot.itemSelected(mediaId, mediaType, videoId)
             onPlayRequested: {

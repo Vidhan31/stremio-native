@@ -11,7 +11,7 @@ Rectangle {
     implicitWidth: Theme.railWidth
     color: Theme.railBackground
     border.color: Theme.borderSubtle
-    border.width: 1
+    border.width: Theme.borderWidth
 
     ColumnLayout {
         anchors.fill: parent
@@ -34,8 +34,8 @@ Rectangle {
             background: Rectangle {
                 radius: Theme.radiusMd
                 color: logoButton.hovered ? Theme.overlayHover : "transparent"
-                border.color: logoButton.activeFocus ? Theme.focusRing : "transparent"
-                border.width: logoButton.activeFocus ? 2 : 0
+                border.color: logoButton.visualFocus ? Theme.focusRingColor : "transparent"
+                border.width: logoButton.visualFocus ? Theme.focusRingWidth : 0
             }
 
             contentItem: Item {

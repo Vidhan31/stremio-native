@@ -1,8 +1,15 @@
 pragma Singleton
+pragma ComponentBehavior: Bound
+
 import QtQuick
+import Stremio
 
 QtObject {
     id: theme
+
+    // OS accessibility preferences (Qt 6.12 hints from Windows 11 / Wayland)
+    readonly property bool highContrast: ThemeHelper.systemHighContrast
+    readonly property bool reducedMotion: ThemeHelper.systemReducedMotion
 
     // Surface palette (single dark theme aligned with Stremio identity)
     readonly property color background: "#0c0b11"
@@ -15,32 +22,35 @@ QtObject {
     readonly property color controlBackground: "#1b182a"
     readonly property color controlHover: "#25213a"
 
-    // Translucent overlays & borders
-    readonly property color overlay: "#12ffffff"
-    readonly property color overlayHover: "#1cffffff"
-    readonly property color overlayPressed: "#28ffffff"
-    readonly property color scrim: "#b3000000"
-    readonly property color border: "#2a2640"
-    readonly property color borderSubtle: "#16ffffff"
-    readonly property color borderStrong: "#38ffffff"
+    // Translucent overlays & borders (opaque, higher-contrast in highContrast mode)
+    readonly property color overlay: theme.highContrast ? "#ff181625" : "#12ffffff"
+    readonly property color overlayHover: theme.highContrast ? "#ff221f34" : "#1cffffff"
+    readonly property color overlayPressed: theme.highContrast ? "#ff2c2844" : "#28ffffff"
+    readonly property color scrim: theme.highContrast ? "#ff000000" : "#b3000000"
+    readonly property color border: theme.highContrast ? "#ff7d8199" : "#2a2640"
+    readonly property color borderSubtle: theme.highContrast ? "#ff555a70" : "#16ffffff"
+    readonly property color borderStrong: theme.highContrast ? "#ffa2a7bd" : "#38ffffff"
+    readonly property int borderWidth: theme.highContrast ? 2 : 1
 
     // Brand & interactive colors
     readonly property color accent: "#7b5bf5"
     readonly property color accentHover: "#8f73ff"
     readonly property color accentPressed: "#6444df"
-    readonly property color accentSoft: "#337b5bf5"
+    readonly property color accentSoft: theme.highContrast ? "#ff32275c" : "#337b5bf5"
     readonly property color facebookBlue: "#1877f2"
     readonly property color facebookBlueHover: "#2885fa"
 
-    // Text colors
+    // Text colors (muted tokens boosted to high contrast against surfaces)
     readonly property color textPrimary: "#f4f5f8"
-    readonly property color textSecondary: "#a8abbe"
-    readonly property color textMuted: "#72768e"
+    readonly property color textSecondary: theme.highContrast ? "#d9dce8" : "#a8abbe"
+    readonly property color textMuted: theme.highContrast ? "#b6bacd" : "#72768e"
     readonly property color textOnAccent: "#ffffff"
     readonly property color textOnLight: "#0c0b11"
 
     // Accessibility & semantic states
-    readonly property color focusRing: "#e6ffffff"
+    readonly property color focusRingColor: theme.highContrast ? "#FFFFFF" : theme.accent
+    readonly property int focusRingWidth: theme.highContrast ? 3 : 2
+    readonly property color focusRing: theme.focusRingColor
     readonly property color success: "#22b365"
     readonly property color warning: "#f6c700"
     readonly property color danger: "#e5484d"
@@ -85,8 +95,7 @@ QtObject {
     readonly property int previewDrawerWidth: 340
     readonly property int detailsStreamsWidth: 380
 
-    // Motion
-    readonly property bool reducedMotion: false
-    readonly property int animFast: 120
-    readonly property int animNormal: 200
+    // Motion (durations collapse to 0 when the OS requests reduced motion)
+    readonly property int animFast: theme.reducedMotion ? 0 : 120
+    readonly property int animNormal: theme.reducedMotion ? 0 : 200
 }

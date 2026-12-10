@@ -119,7 +119,7 @@ Rectangle {
         radius: Theme.radiusLg
         color: Theme.modalBackground
         border.color: Theme.borderStrong
-        border.width: 1
+        border.width: Theme.borderWidth
 
         ColumnLayout {
             id: dialogCol
@@ -239,6 +239,7 @@ Rectangle {
                         focusPolicy: Qt.StrongFocus
                         Accessible.role: Accessible.Button
                         Accessible.name: profileTile.name
+                        Accessible.description: profileTile.hasPin ? qsTr("PIN protected") : profileTile.role
                         onClicked: {
                             ProfilePickerController.clearError();
                             ProfilePickerController.clearManagerMessage();
@@ -256,10 +257,11 @@ Rectangle {
                         background: Rectangle {
                             radius: Theme.radiusMd
                             color: profileTile.hovered ? Theme.surfaceHover : Theme.surface
-                            border.color: profileTile.activeFocus ? Theme.focusRing : (profileTile.profileId
-                                                                                       === ProfilePickerController.selectedProfileId
-                                                                                       ? Theme.accent : Theme.border)
-                            border.width: profileTile.activeFocus ? 2 : 1
+                            border.color: profileTile.visualFocus ? Theme.focusRingColor : (profileTile.profileId
+                                                                                            === ProfilePickerController.selectedProfileId
+                                                                                            ? Theme.accent :
+                                                                                              Theme.border)
+                            border.width: profileTile.visualFocus ? Theme.focusRingWidth : Theme.borderWidth
                         }
 
                         contentItem: Item {
@@ -277,6 +279,7 @@ Rectangle {
                                 Text {
                                     Layout.fillWidth: true
                                     text: profileTile.name
+                                    textFormat: Text.PlainText
                                     color: Theme.textPrimary
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontBody
@@ -288,6 +291,7 @@ Rectangle {
                                 Text {
                                     Layout.alignment: Qt.AlignHCenter
                                     text: profileTile.hasPin ? (profileTile.role + " • PIN") : profileTile.role
+                                    textFormat: Text.PlainText
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontMicro
@@ -301,7 +305,8 @@ Rectangle {
                                 iconName: "settings-outline"
                                 iconSize: 13
                                 buttonSize: 26
-                                tooltipText: qsTr("Edit profile")
+                                tooltipText: qsTr("Edit profile %1").arg(profileTile.name)
+                                accessibleName: qsTr("Edit profile %1").arg(profileTile.name)
                                 onClicked: {
                                     ProfilePickerController.clearError();
                                     ProfilePickerController.clearManagerMessage();
@@ -374,6 +379,7 @@ Rectangle {
                         Layout.fillWidth: true
                         variant: "primary"
                         text: qsTr("Unlock Profile")
+                        Accessible.defaultButton: true
                         onClicked: ProfilePickerController.selectProfile(profilePickerViewRoot.pendingProfileId,
                                                                          pinInput.text)
                     }
@@ -399,6 +405,8 @@ Rectangle {
                     spacing: Theme.spaceXs
 
                     Text {
+                        id: createRoleLabel
+
                         text: qsTr("Role")
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
@@ -411,6 +419,7 @@ Rectangle {
 
                         Layout.fillWidth: true
                         model: profilePickerViewRoot.roleOptions
+                        Accessible.labelledBy: createRoleLabel
                     }
                 }
 
@@ -475,6 +484,8 @@ Rectangle {
                     spacing: Theme.spaceXs
 
                     Text {
+                        id: editRoleLabel
+
                         text: qsTr("Role")
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
@@ -487,6 +498,7 @@ Rectangle {
 
                         Layout.fillWidth: true
                         model: profilePickerViewRoot.roleOptions
+                        Accessible.labelledBy: editRoleLabel
                     }
                 }
 

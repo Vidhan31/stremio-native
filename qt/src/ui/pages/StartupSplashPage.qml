@@ -10,6 +10,22 @@ Rectangle {
 
     color: Theme.background
 
+    property string lastAnnouncedError: ""
+
+    Connections {
+        target: BridgeClient
+
+        function onSessionStateChanged(): void {
+            if (BridgeClient.sessionError.length > 0 && BridgeClient.sessionError
+                    !== startupSplashPageRoot.lastAnnouncedError) {
+                startupSplashPageRoot.lastAnnouncedError = BridgeClient.sessionError;
+                ThemeHelper.announce(startupSplashPageRoot, BridgeClient.sessionError, true);
+            } else if (BridgeClient.sessionError.length === 0) {
+                startupSplashPageRoot.lastAnnouncedError = "";
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.centerIn: parent
         width: Math.min(startupSplashPageRoot.width - 48, 460)
@@ -27,9 +43,11 @@ Rectangle {
         }
 
         T.BusyIndicator {
+            id: splashBusyIndicator
+
             Layout.alignment: Qt.AlignHCenter
             visible: BridgeClient.sessionError.length === 0
-            running: visible
+            running: visible && !Theme.reducedMotion
             implicitWidth: 28
             implicitHeight: 28
 
@@ -44,7 +62,7 @@ Rectangle {
                     to: 360
                     duration: 900
                     loops: Animation.Infinite
-                    running: !Theme.reducedMotion && BridgeClient.sessionError.length === 0
+                    running: splashBusyIndicator.visible && !Theme.reducedMotion
                 }
             }
         }
@@ -65,6 +83,8 @@ Rectangle {
             message: BridgeClient.sessionError
             severity: "error"
             dismissible: false
+            // Announced by the page-level handler above instead.
+            announceOnShow: false
         }
 
         AppButton {

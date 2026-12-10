@@ -40,6 +40,22 @@ T.Button {
     readonly property bool focusWithin: activeFocus || dismissButton.activeFocus || markWatchedButton.activeFocus
                                         || removeFromLibraryButton.activeFocus || quickPlayButton.activeFocus
 
+    readonly property string accessibleDescription: {
+        var text = mediaCardRoot.description;
+        if (mediaCardRoot.showCheckmark) {
+            text = text.length > 0 ? text + ", " + qsTr("Watched") : qsTr("Watched");
+        }
+        if (mediaCardRoot.showProgress && mediaCardRoot.progressValue > 0.0) {
+            const progressText = qsTr("Progress %1%").arg(Math.round(mediaCardRoot.progressValue * 100));
+            text = text.length > 0 ? text + ", " + progressText : progressText;
+        }
+        if (mediaCardRoot.newVideos > 0) {
+            const newEpisodesText = qsTr("%1 new episodes").arg(mediaCardRoot.newVideos);
+            text = text.length > 0 ? text + ", " + newEpisodesText : newEpisodesText;
+        }
+        return text;
+    }
+
     implicitWidth: cardW
     implicitHeight: posterH + Theme.spaceXs + 34
     width: cardW
@@ -48,6 +64,7 @@ T.Button {
     focusPolicy: Qt.StrongFocus
     Accessible.role: Accessible.Button
     Accessible.name: title
+    Accessible.description: mediaCardRoot.accessibleDescription
 
     onDoubleClicked: mediaCardRoot.activated()
     Keys.onReturnPressed: mediaCardRoot.activated()
@@ -88,6 +105,7 @@ T.Button {
                 sourceSize.width: ThemeHelper.cappedLogicalSize(mediaCardRoot.cardW, Screen.devicePixelRatio, 512)
                 sourceSize.height: ThemeHelper.cappedLogicalSize(mediaCardRoot.posterH, Screen.devicePixelRatio, 512)
                 opacity: status === Image.Ready ? 1.0 : 0.0
+                Accessible.ignored: true
 
                 Behavior on opacity {
                     enabled: !Theme.reducedMotion
@@ -97,19 +115,21 @@ T.Button {
                 }
             }
 
-            // Crisp selection / hover / focus border frame
+            // Crisp selection / hover / keyboard-focus border frame
             Rectangle {
                 anchors.fill: parent
                 radius: Theme.radiusMd
                 color: "transparent"
-                border.color: (mediaCardRoot.selected || mediaCardRoot.activeFocus) ? Theme.focusRing : (
+                border.color: (mediaCardRoot.selected || mediaCardRoot.visualFocus) ? Theme.focusRingColor : (
                                                                                           mediaCardRoot.hovered
                                                                                           ? Theme.borderStrong :
                                                                                             Theme.borderSubtle)
-                border.width: (mediaCardRoot.selected || mediaCardRoot.activeFocus) ? 2 : 1
+                border.width: (mediaCardRoot.selected || mediaCardRoot.visualFocus) ? Theme.focusRingWidth :
+                                                                                      Theme.borderWidth
+                Accessible.ignored: true
             }
 
-            // Watched badge
+            // Watched badge (state is exposed via the card description)
             Rectangle {
                 visible: mediaCardRoot.showCheckmark
                 anchors.top: parent.top
@@ -119,6 +139,7 @@ T.Button {
                 height: 24
                 radius: 12
                 color: Theme.accent
+                Accessible.ignored: true
 
                 AppIcon {
                     anchors.centerIn: parent
@@ -128,7 +149,7 @@ T.Button {
                 }
             }
 
-            // New episodes badge
+            // New episodes badge (count is exposed via the card description)
             Rectangle {
                 visible: mediaCardRoot.newVideos > 0 && !mediaCardRoot.showCheckmark
                 anchors.top: parent.top
@@ -138,12 +159,14 @@ T.Button {
                 width: Math.max(24, newLabel.implicitWidth + 12)
                 radius: 11
                 color: Theme.accent
+                Accessible.ignored: true
 
                 Text {
                     id: newLabel
 
                     anchors.centerIn: parent
                     text: "+" + mediaCardRoot.newVideos
+                    Accessible.ignored: true
                     color: Theme.textOnAccent
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontMicro
@@ -217,7 +240,7 @@ T.Button {
                 onClicked: mediaCardRoot.playRequested()
             }
 
-            // Progress bar
+            // Progress bar (progress is exposed via the card description)
             Rectangle {
                 visible: mediaCardRoot.showProgress && mediaCardRoot.progressValue > 0.0
                 anchors.left: parent.left
@@ -227,6 +250,7 @@ T.Button {
                 height: 4
                 radius: 2
                 color: Theme.scrim
+                Accessible.ignored: true
 
                 Rectangle {
                     anchors.left: parent.left
@@ -243,6 +267,8 @@ T.Button {
             Layout.fillWidth: true
             Layout.preferredHeight: 34
             text: mediaCardRoot.title
+            textFormat: Text.PlainText
+            Accessible.ignored: true
             color: (mediaCardRoot.selected || mediaCardRoot.hovered) ? Theme.textPrimary : Theme.textSecondary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontCaption

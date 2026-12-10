@@ -131,6 +131,7 @@ Item {
                 Layout.maximumWidth: 320
                 leadingIcon: "search"
                 clearable: true
+                searchEdit: true
                 placeholderText: LibraryController.continueWatchingMode ? qsTr("Search continue watching...") : qsTr(
                                                                               "Search library...")
                 onTextEditedByUser: val => {
@@ -172,6 +173,7 @@ Item {
                 boundsBehavior: Flickable.StopAtBounds
                 cellWidth: Math.floor(width / cols)
                 cellHeight: Theme.cardPosterHeight + 56
+                highlightFollowsCurrentItem: true
                 model: LibraryController.itemsModel
                 visible: LibraryController.itemsModel.count > 0
 
@@ -225,6 +227,12 @@ Item {
                         canPlay: libraryCell.canPlay
                         dismissible: LibraryController.continueWatchingMode
                         libraryActionsEnabled: !LibraryController.continueWatchingMode
+                        onActiveFocusChanged: {
+                            if (activeFocus) {
+                                libraryGrid.currentIndex = libraryCell.index;
+                                libraryGrid.positionViewAtIndex(libraryCell.index, GridView.Contain);
+                            }
+                        }
                         onClicked: LibraryController.selectItem(libraryCell.mediaId, libraryCell.mediaType,
                                                                 libraryCell.videoId)
                         onActivated: LibraryController.selectItem(libraryCell.mediaId, libraryCell.mediaType,

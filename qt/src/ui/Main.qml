@@ -44,6 +44,29 @@ T.ApplicationWindow {
     color: Theme.background
     title: qsTr("Stremio")
 
+    // RTL mirroring for the whole shell (no-op under LTR)
+    contentItem.LayoutMirroring.enabled: ThemeHelper.systemRightToLeft
+    contentItem.LayoutMirroring.childrenInherit: true
+
+    Shortcut {
+        sequences: [StandardKey.Find]
+        enabled: window.workspaceActive && !window.inDetailsRoute && !ProfilePickerController.open &&
+                 !addonDetailsDialog.opened
+        onActivated: topBar.focusSearch()
+    }
+
+    Shortcut {
+        sequences: ["Alt+Left"]
+        enabled: window.workspaceActive && !ProfilePickerController.open && !addonDetailsDialog.opened
+        onActivated: NavigationState.back()
+    }
+
+    Shortcut {
+        sequences: ["Alt+Right"]
+        enabled: window.workspaceActive && !ProfilePickerController.open && !addonDetailsDialog.opened
+        onActivated: NavigationState.forward()
+    }
+
     Component.onCompleted: {
         BridgeClient.startSession();
         BridgeClient.setLogicalWidth(window.width);
@@ -91,6 +114,7 @@ T.ApplicationWindow {
         NavRail {
             Layout.fillHeight: true
             visible: !window.inDetailsRoute
+            activeFocusOnTab: true
         }
 
         ColumnLayout {
@@ -99,7 +123,10 @@ T.ApplicationWindow {
             spacing: 0
 
             TopBar {
+                id: topBar
+
                 Layout.fillWidth: true
+                activeFocusOnTab: true
                 showSearchBar: !window.inDetailsRoute
                 isFullscreen: window.visibility === Window.FullScreen
                 onFullscreenToggleRequested: {

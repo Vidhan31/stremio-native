@@ -123,6 +123,7 @@ Item {
                     Layout.maximumWidth: 380
                     leadingIcon: "search"
                     clearable: true
+                    searchEdit: true
                     placeholderText: DiscoverController.activeCatalog.length > 0 ? qsTr("Search in %1...").arg(
                                                                                        DiscoverController.activeCatalog) :
                                                                                    qsTr("Search catalog...")
@@ -212,6 +213,7 @@ Item {
                     boundsBehavior: Flickable.StopAtBounds
                     cellWidth: Math.floor(width / cols)
                     cellHeight: cardTargetHeight + 56
+                    highlightFollowsCurrentItem: true
                     model: DiscoverController.itemsModel
 
                     T.ScrollBar.vertical: AppScrollBar {}
@@ -220,6 +222,8 @@ Item {
                     onContentHeightChanged: checkPagination()
 
                     footer: Item {
+                        id: loadingMoreFooter
+
                         width: discoverGrid.width
                         height: DiscoverController.loadingNextPage ? 56 : 0
                         visible: DiscoverController.loadingNextPage
@@ -229,7 +233,7 @@ Item {
                             spacing: Theme.spaceSm
 
                             T.BusyIndicator {
-                                running: DiscoverController.loadingNextPage && !Theme.reducedMotion
+                                running: loadingMoreFooter.visible && !Theme.reducedMotion
                                 implicitWidth: 20
                                 implicitHeight: 20
                             }
@@ -279,6 +283,13 @@ Item {
                             landscape: discoverGrid.isLandscape
                             square: discoverGrid.isSquare
                             selected: NavigationState.discoverPreviewId === discoverCell.mediaId
+                            Accessible.selected: NavigationState.discoverPreviewId === discoverCell.mediaId
+                            onActiveFocusChanged: {
+                                if (activeFocus) {
+                                    discoverGrid.currentIndex = discoverCell.index;
+                                    discoverGrid.positionViewAtIndex(discoverCell.index, GridView.Contain);
+                                }
+                            }
                             onClicked: DiscoverController.selectItem(discoverCell.mediaId, discoverCell.mediaType,
                                                                      discoverCell.videoId)
                             onActivated: DiscoverController.activateItem(discoverCell.mediaId, discoverCell.mediaType,
@@ -292,13 +303,15 @@ Item {
 
                 // Loading state
                 ColumnLayout {
+                    id: catalogLoadingState
+
                     anchors.centerIn: parent
                     visible: DiscoverController.loading && DiscoverController.itemsModel.count === 0
                     spacing: Theme.spaceMd
 
                     T.BusyIndicator {
                         Layout.alignment: Qt.AlignHCenter
-                        running: DiscoverController.loading && !Theme.reducedMotion
+                        running: catalogLoadingState.visible && !Theme.reducedMotion
                         implicitWidth: 36
                         implicitHeight: 36
                     }
@@ -330,6 +343,7 @@ Item {
                         Layout.fillWidth: true
                         horizontalAlignment: Text.AlignHCenter
                         text: DiscoverController.errorMessage
+                        textFormat: Text.PlainText
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontBody

@@ -22,7 +22,7 @@ Item {
             radius: 34
             color: Theme.surface
             border.color: Theme.border
-            border.width: 1
+            border.width: Theme.borderWidth
 
             AppIcon {
                 anchors.centerIn: parent

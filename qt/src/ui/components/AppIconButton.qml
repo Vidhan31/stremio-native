@@ -14,14 +14,16 @@ T.Button {
     property color fillColor: "transparent"
     property color hoverColor: Theme.overlayHover
     property color pressedColor: Theme.overlayPressed
-    property int buttonRadius: buttonSize / 2
+    property int buttonRadius: Math.max(buttonSize, 36) / 2
     property string tooltipText: ""
+    property string accessibleName: ""
 
-    implicitWidth: buttonSize
-    implicitHeight: buttonSize
+    // Interactive hit area never drops below 36x36 logical pixels.
+    implicitWidth: Math.max(buttonSize, 36)
+    implicitHeight: Math.max(buttonSize, 36)
     focusPolicy: Qt.StrongFocus
     Accessible.role: Accessible.Button
-    Accessible.name: tooltipText.length > 0 ? tooltipText : iconName
+    Accessible.name: accessibleName.length > 0 ? accessibleName : (tooltipText.length > 0 ? tooltipText : iconName)
 
     background: Rectangle {
         radius: appIconButtonRoot.buttonRadius
@@ -29,8 +31,8 @@ T.Button {
                                                                                           appIconButtonRoot.hovered
                                                                                           ? appIconButtonRoot.hoverColor :
                                                                                             appIconButtonRoot.fillColor))
-        border.color: appIconButtonRoot.activeFocus ? Theme.focusRing : "transparent"
-        border.width: appIconButtonRoot.activeFocus ? 2 : 0
+        border.color: appIconButtonRoot.visualFocus ? Theme.focusRingColor : "transparent"
+        border.width: appIconButtonRoot.visualFocus ? Theme.focusRingWidth : 0
 
         Behavior on color {
             enabled: !Theme.reducedMotion

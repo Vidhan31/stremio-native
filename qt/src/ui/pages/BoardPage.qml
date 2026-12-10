@@ -66,6 +66,7 @@ Item {
                         cardsModel: BoardController.continueWatchingModel
                         showSeeAll: true
                         onSeeAllTriggered: BoardController.seeAllContinueWatching()
+                        onItemFocused: boardList.positionViewAtBeginning()
                         onItemSelected: (mediaId, mediaType, videoId) => BoardController.selectItem(mediaId, mediaType,
                                                                                                     videoId)
                         onItemPlayed: mediaId => BoardController.playItem(mediaId)
@@ -78,6 +79,7 @@ Item {
 
                     width: boardList.width
                     showSeeAll: true
+                    onItemFocused: boardList.positionViewAtIndex(boardShelf.index, ListView.Contain)
                     onVisibleTriggered: idx => BoardController.catalogVisible(idx)
                     onSeeAllTriggered: BoardController.seeAllCatalog(boardShelf.catalogIndex)
                     onItemSelected: (mediaId, mediaType, videoId) => BoardController.selectItem(mediaId, mediaType,

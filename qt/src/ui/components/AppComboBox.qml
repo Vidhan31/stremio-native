@@ -17,16 +17,18 @@ T.ComboBox {
     focusPolicy: Qt.StrongFocus
     Accessible.role: Accessible.ComboBox
     Accessible.name: prefixText.length > 0 ? (prefixText + " " + currentText) : currentText
+    Accessible.expandable: true
+    Accessible.expanded: popup.visible
 
     background: Rectangle {
         radius: Theme.radiusPill
         color: appComboBoxRoot.down ? Theme.surfacePressed : (appComboBoxRoot.hovered ? Theme.controlHover :
                                                                                         Theme.controlBackground)
 
-        border.color: appComboBoxRoot.activeFocus ? Theme.focusRing : (appComboBoxRoot.hovered ? Theme.borderStrong :
-                                                                                                 Theme.border)
+        border.color: appComboBoxRoot.visualFocus ? Theme.focusRingColor : (appComboBoxRoot.hovered
+                                                                            ? Theme.borderStrong : Theme.border)
 
-        border.width: appComboBoxRoot.activeFocus ? 2 : 1
+        border.width: appComboBoxRoot.visualFocus ? Theme.focusRingWidth : Theme.borderWidth
     }
 
     contentItem: RowLayout {
@@ -76,6 +78,7 @@ T.ComboBox {
             Text {
                 Layout.fillWidth: true
                 text: comboDelegate.modelData
+                textFormat: Text.PlainText
                 color: appComboBoxRoot.currentIndex === comboDelegate.index ? Theme.textPrimary : Theme.textSecondary
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontBody
@@ -103,7 +106,7 @@ T.ComboBox {
             radius: Theme.radiusMd
             color: Theme.modalBackground
             border.color: Theme.borderStrong
-            border.width: 1
+            border.width: Theme.borderWidth
         }
 
         contentItem: ListView {

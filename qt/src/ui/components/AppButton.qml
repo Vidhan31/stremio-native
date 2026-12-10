@@ -50,8 +50,8 @@ T.Button {
     }
 
     readonly property color resolvedBorderColor: {
-        if (activeFocus) {
-            return Theme.focusRing;
+        if (visualFocus) {
+            return Theme.focusRingColor;
         }
         if (variant === "ghost" || variant === "primary" || variant === "facebook" || variant === "apple" || variant
                 === "danger") {
@@ -74,7 +74,7 @@ T.Button {
         radius: appButtonRoot.buttonRadius
         color: appButtonRoot.resolvedFillColor
         border.color: appButtonRoot.resolvedBorderColor
-        border.width: appButtonRoot.activeFocus ? 2 : 1
+        border.width: appButtonRoot.visualFocus ? Theme.focusRingWidth : Theme.borderWidth
 
         Behavior on color {
             enabled: !Theme.reducedMotion
@@ -101,8 +101,10 @@ T.Button {
         }
 
         T.BusyIndicator {
+            id: buttonBusyIndicator
+
             visible: appButtonRoot.busy
-            running: appButtonRoot.busy
+            running: visible && !Theme.reducedMotion
             implicitWidth: 16
             implicitHeight: 16
             Layout.alignment: Qt.AlignVCenter
@@ -118,7 +120,7 @@ T.Button {
                     to: 360
                     duration: 900
                     loops: Animation.Infinite
-                    running: appButtonRoot.busy && !Theme.reducedMotion
+                    running: buttonBusyIndicator.visible && !Theme.reducedMotion
                 }
             }
         }

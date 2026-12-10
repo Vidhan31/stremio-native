@@ -40,8 +40,20 @@ Rectangle {
         }
     }
 
+    onLocalValidationErrorChanged: {
+        if (localValidationError.length > 0) {
+            ThemeHelper.announce(authPageRoot, localValidationError, true);
+        }
+    }
+
     Connections {
         target: AuthController
+
+        function onAuthErrorChanged(): void {
+            if (AuthController.errorMessage.length > 0) {
+                ThemeHelper.announce(authPageRoot, AuthController.errorMessage, true);
+            }
+        }
 
         function onSubmissionCompleted(): void {
             authPageRoot.localValidationError = "";
@@ -105,7 +117,7 @@ Rectangle {
                 radius: Theme.radiusLg
                 color: Theme.backgroundElevated
                 border.color: Theme.border
-                border.width: 1
+                border.width: Theme.borderWidth
 
                 ColumnLayout {
                     id: cardCol
@@ -143,7 +155,7 @@ Rectangle {
                         radius: Theme.radiusMd
                         color: Theme.railBackground
                         border.color: Theme.borderSubtle
-                        border.width: 1
+                        border.width: Theme.borderWidth
 
                         RowLayout {
                             anchors.fill: parent
@@ -181,6 +193,8 @@ Rectangle {
                         message: authPageRoot.localValidationError.length > 0 ? authPageRoot.localValidationError :
                                                                                 AuthController.errorMessage
                         severity: "error"
+                        // Announced by the page-level handlers above instead.
+                        announceOnShow: false
                         onDismissed: {
                             authPageRoot.localValidationError = "";
                             AuthController.clearError();
@@ -306,6 +320,7 @@ Rectangle {
                         busy: AuthController.loading
                         enabled: !AuthController.loading
                         text: authPageRoot.registerMode ? qsTr("Create account") : qsTr("Sign in")
+                        Accessible.defaultButton: true
                         onClicked: authPageRoot.submitActiveForm()
                     }
 
