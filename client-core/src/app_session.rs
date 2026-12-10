@@ -2133,7 +2133,15 @@ async fn load_profile_customization(ui: &UiHandle) {
     if let Some(scope_id) = &scope_id {
         migrate_legacy_startup_preferences(scope_id).await;
     }
-    let preset = match &scope_id {
+    load_profile_customization_for_scope(ui, scope_id.as_deref()).await;
+}
+
+/// Reloads the theme and home layout saved for `scope_id` (the
+/// switch event's scope on a profile switch, so the stored profile
+/// cannot race the reload). A profile with no saved customization
+/// gets the default appearance config and layout preset.
+pub(crate) async fn load_profile_customization_for_scope(ui: &UiHandle, scope_id: Option<&str>) {
+    let preset = match scope_id {
         Some(scope_id) => db::get_profile_setting(scope_id, "home-layout-preset")
             .await
             .ok()
@@ -2141,7 +2149,7 @@ async fn load_profile_customization(ui: &UiHandle) {
             .unwrap_or_else(|| "Side Rail".to_owned()),
         None => "Side Rail".to_owned(),
     };
-    let manifest = match &scope_id {
+    let manifest = match scope_id {
         Some(scope_id) => db::get_profile_setting(scope_id, "theme-manifest-v1")
             .await
             .ok()

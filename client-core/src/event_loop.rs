@@ -1194,6 +1194,10 @@ fn handle_core_event(
                     mode: ranking_mode_str,
                     show_filtered,
                 });
+                // Theme and home layout follow the switched-to profile
+                // (default appearance when it saved no customization).
+                crate::app_session::load_profile_customization_for_scope(&ui, Some(&scope_id))
+                    .await;
                 crate::app_session::refresh_integration_projection(&ui, &scope_id, None).await;
             });
         }
