@@ -96,12 +96,18 @@ fn live_profile_scope(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) -> String {
         )
 }
 
-/// Loads one scope's desktop credential settings. On failure the
-/// scope is bound without its key (so writes cannot land on the
-/// previous identity) and the failure is reported to the UI.
-async fn activate_secure_settings(ui: &UiHandle, scope_id: &str) {
-    if let Err(error) = crate::secure_settings::activate_scope(scope_id, None).await {
-        crate::secure_settings::bind_scope_without_key(scope_id);
+/// Loads one scope's desktop credential settings under the
+/// activation `generation` claimed for it at dispatch time. On
+/// failure the scope is bound without its key (so writes cannot
+/// land on the previous identity) and the failure is reported to
+/// the UI. Both paths are fenced: a stale activation — including
+/// its failure handler — publishes nothing once a newer identity
+/// has claimed its own activation.
+async fn activate_secure_settings(ui: &UiHandle, scope_id: &str, generation: u64) {
+    if let Err(error) =
+        crate::secure_settings::activate_scope_fenced(generation, scope_id, None).await
+    {
+        let _ = crate::secure_settings::bind_scope_without_key_fenced(generation, scope_id);
         tracing::warn!(%error, scope_id, "could not load profile credential settings");
         ui.emit(UiEvent::IntegrationsStatus(format!(
             "Could not load this profile's credential settings: {error}"
@@ -111,9 +117,12 @@ async fn activate_secure_settings(ui: &UiHandle, scope_id: &str) {
 
 /// Rebinds desktop secure settings to `scope_id` off the event path.
 fn spawn_secure_settings_rebind(ui: &UiHandle, scope_id: String) {
+    // Claim the generation synchronously, in event order, before
+    // spawning: task scheduling must not reorder the fencing.
+    let generation = crate::secure_settings::begin_scope_activation();
     let ui = ui.clone();
     core_env::spawn_on_runtime(async move {
-        activate_secure_settings(&ui, &scope_id).await;
+        activate_secure_settings(&ui, &scope_id, generation).await;
     });
 }
 
@@ -1170,10 +1179,11 @@ fn handle_core_event(
             // reading the stored profile here would race upstream's
             // asynchronous `push_profile_to_storage` for the switch.
             let scope_id = crate::profile_scope::scope_for_uid(uid.as_ref());
+            let generation = crate::secure_settings::begin_scope_activation();
             let playback_selections = Arc::clone(playback_selections);
             let ui = ui.clone();
             core_env::spawn_on_runtime(async move {
-                activate_secure_settings(&ui, &scope_id).await;
+                activate_secure_settings(&ui, &scope_id, generation).await;
                 let ranking_mode_str =
                     crate::db::get_profile_setting(&scope_id, "stream-ranking-mode")
                         .await
