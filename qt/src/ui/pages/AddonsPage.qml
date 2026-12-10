@@ -536,9 +536,9 @@ Item {
 
                             AppButton {
                                 variant: addonCard.isInstalled ? "secondary" : "primary"
-                                enabled: addonCard.configurationRequired || (AddonsController.canMutateAddons && (
-                                                                                 !addonCard.isInstalled ||
-                                                                                 !addonCard.protectedAddon))
+                                enabled: (!addonCard.isInstalled && addonCard.configurationRequired) || (
+                                             AddonsController.canMutateAddons && (!addonCard.isInstalled ||
+                                                                                  !addonCard.protectedAddon))
                                 Accessible.name: addonCard.isInstalled ? qsTr("Uninstall %1").arg(addonCard.name) : (
                                                                              addonCard.configurationRequired ? qsTr(
                                                                                                                    "Configure %1").arg(
