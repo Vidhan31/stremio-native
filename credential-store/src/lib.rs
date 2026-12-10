@@ -63,6 +63,21 @@ impl CredentialRef {
         Self("stremio-master-key/default".to_owned())
     }
 
+    /// Staging slot for a replacement auth token: written before the
+    /// profile row commits, promoted to [`Self::stremio_auth_account`]
+    /// only afterwards.
+    #[must_use]
+    pub fn stremio_auth_account_staged() -> Self {
+        Self("stremio-auth/default-staged".to_owned())
+    }
+
+    /// Staging slot for a replacement master key; see
+    /// [`Self::stremio_auth_account_staged`].
+    #[must_use]
+    pub fn stremio_master_key_staged() -> Self {
+        Self("stremio-master-key/default-staged".to_owned())
+    }
+
     /// Returns the raw reference identifier string.
     pub fn expose_id(&self) -> &str {
         &self.0
