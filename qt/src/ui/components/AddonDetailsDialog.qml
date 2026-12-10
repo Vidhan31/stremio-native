@@ -17,14 +17,52 @@ T.Popup {
     padding: Theme.spaceXl
     closePolicy: T.Popup.CloseOnEscape | T.Popup.CloseOnPressOutside
 
+    property Item previouslyFocusedItem: null
+
+    function capturePreviousFocus(): void {
+        const focused = Window.window.activeFocusItem;
+        addonDetailsDialogRoot.previouslyFocusedItem = (focused !== null && focused !== addonDetailsDialogRoot
+                                                        && focused !== addonDetailsDialogRoot.contentItem) ? focused :
+                                                                                                             null;
+    }
+
+    // Forward Tab from the manifest input goes to the visible Clear
+    // button when the field has text, then to the first enabled action
+    // (Load, then Install), or Close when both are disabled, instead of
+    // relying on the implicit focus chain. An empty field goes straight
+    // to Close, since Clear is not visible then.
+    function updateManifestInputTab(): void {
+        const nextAction = loadManifestButton.enabled ? loadManifestButton : (installManifestButton.enabled
+                                                                              ? installManifestButton :
+                                                                                closeAddonButton);
+        manifestUrlField.setInputKeyNavigationTab(manifestUrlField.text.length > 0 ? manifestUrlField.clearButtonItem :
+                                                                                     nextAction);
+        manifestUrlField.clearButtonItem.KeyNavigation.tab = nextAction;
+        manifestUrlField.clearButtonItem.KeyNavigation.backtab = manifestUrlField.textInputItem;
+    }
+
+    function restorePreviousFocus(): void {
+        if (addonDetailsDialogRoot.previouslyFocusedItem !== null) {
+            addonDetailsDialogRoot.previouslyFocusedItem.forceActiveFocus();
+            addonDetailsDialogRoot.previouslyFocusedItem = null;
+        }
+    }
+
+    Component.onCompleted: addonDetailsDialogRoot.updateManifestInputTab()
+
     onOpened: {
+        addonDetailsDialogRoot.capturePreviousFocus();
         if (AddonsController.addMode) {
             manifestUrlField.clearInput();
+            addonDetailsDialogRoot.updateManifestInputTab();
             manifestUrlField.forceInputFocus();
+        } else if (AddonsController.detailsHasAddon) {
+            primaryActionButton.forceActiveFocus();
         }
     }
 
     onClosed: {
+        addonDetailsDialogRoot.restorePreviousFocus();
         if (AddonsController.detailsOpen) {
             AddonsController.closeDetails();
         }
@@ -34,6 +72,8 @@ T.Popup {
         target: AddonsController
 
         function onDetailsChanged(): void {
+            // detailsLoading toggles the Load button's enabled state.
+            addonDetailsDialogRoot.updateManifestInputTab();
             if (AddonsController.detailsOpen && !addonDetailsDialogRoot.opened) {
                 addonDetailsDialogRoot.open();
             } else if (!AddonsController.detailsOpen && addonDetailsDialogRoot.opened) {
@@ -46,7 +86,7 @@ T.Popup {
         radius: Theme.radiusLg
         color: Theme.modalBackground
         border.color: Theme.borderStrong
-        border.width: 1
+        border.width: Theme.borderWidth
     }
 
     contentItem: ColumnLayout {
@@ -66,10 +106,16 @@ T.Popup {
             }
 
             AppIconButton {
+                id: closeAddonButton
+
                 iconName: "close"
                 iconSize: 16
                 buttonSize: 32
                 tooltipText: qsTr("Close")
+                KeyNavigation.backtab: AddonsController.addMode ? (installManifestButton.enabled
+                                                                   ? installManifestButton :
+                                                                     manifestUrlField.textInputItem) :
+                                                                  primaryActionButton
                 onClicked: addonDetailsDialogRoot.close()
             }
         }
@@ -84,22 +130,33 @@ T.Popup {
                 id: manifestUrlField
 
                 Layout.fillWidth: true
+                label: qsTr("Manifest URL")
                 leadingIcon: "link"
                 clearable: true
                 placeholderText: qsTr("https://example.com/manifest.json or stremio://...")
+                onTextChanged: addonDetailsDialogRoot.updateManifestInputTab()
                 onSubmitted: AddonsController.previewManifestUrl(manifestUrlField.text)
             }
 
             AppButton {
+                id: loadManifestButton
+
                 variant: "secondary"
                 text: qsTr("Load")
+                KeyNavigation.backtab: manifestUrlField.text.length > 0 ? manifestUrlField.clearButtonItem :
+                                                                          manifestUrlField.textInputItem
+                KeyNavigation.tab: installManifestButton.enabled ? installManifestButton : closeAddonButton
                 enabled: manifestUrlField.text.length > 0 && !AddonsController.detailsLoading
                 onClicked: AddonsController.previewManifestUrl(manifestUrlField.text)
             }
 
             AppButton {
+                id: installManifestButton
+
                 variant: "primary"
                 text: qsTr("Install")
+                Accessible.defaultButton: true
+                KeyNavigation.tab: closeAddonButton
                 enabled: manifestUrlField.text.length > 0
                 onClicked: {
                     AddonsController.installAddon(manifestUrlField.text);
@@ -155,7 +212,7 @@ T.Popup {
                         radius: Theme.radiusMd
                         color: Theme.controlBackground
                         border.color: Theme.border
-                        border.width: 1
+                        border.width: Theme.borderWidth
                         clip: true
 
                         Image {
@@ -191,6 +248,7 @@ T.Popup {
 
                             Text {
                                 text: AddonsController.detailsName
+                                textFormat: Text.PlainText
                                 color: Theme.textPrimary
                                 font.family: Theme.fontFamily
                                 font.pixelSize: Theme.fontH2
@@ -206,13 +264,14 @@ T.Popup {
                                 radius: Theme.radiusSm
                                 color: Theme.controlBackground
                                 border.color: Theme.border
-                                border.width: 1
+                                border.width: Theme.borderWidth
 
                                 Text {
                                     id: detailsVersionText
 
                                     anchors.centerIn: parent
                                     text: AddonsController.detailsVersion
+                                    textFormat: Text.PlainText
                                     color: Theme.textSecondary
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontMicro
@@ -224,6 +283,7 @@ T.Popup {
                         Text {
                             Layout.fillWidth: true
                             text: AddonsController.detailsTypesLabel
+                            textFormat: Text.PlainText
                             color: Theme.textSecondary
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontCaption
@@ -250,7 +310,7 @@ T.Popup {
                     radius: Theme.radiusSm
                     color: Theme.surface
                     border.color: Theme.warning
-                    border.width: 1
+                    border.width: Theme.borderWidth
 
                     Text {
                         id: configNoticeText
@@ -285,7 +345,11 @@ T.Popup {
             }
 
             AppButton {
+                id: primaryActionButton
+
                 variant: AddonsController.detailsIsInstalled ? "danger" : "primary"
+                Accessible.defaultButton: true
+                KeyNavigation.tab: closeAddonButton
                 enabled: !AddonsController.detailsIsInstalled || !AddonsController.detailsProtectedAddon
                 text: AddonsController.detailsIsInstalled ? qsTr("Uninstall") : (
                                                                 AddonsController.detailsConfigurationRequired ? qsTr(

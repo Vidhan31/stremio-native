@@ -12,7 +12,7 @@ Rectangle {
     radius: Theme.radiusLg
     color: Theme.surface
     border.color: Theme.border
-    border.width: 1
+    border.width: Theme.borderWidth
     clip: true
 
     Image {
@@ -47,13 +47,15 @@ Rectangle {
     }
 
     ColumnLayout {
+        id: previewLoadingState
+
         anchors.centerIn: parent
         visible: DetailsController.loading
         spacing: Theme.spaceMd
 
         T.BusyIndicator {
             Layout.alignment: Qt.AlignHCenter
-            running: DetailsController.loading && !Theme.reducedMotion
+            running: previewLoadingState.visible && !Theme.reducedMotion
             implicitWidth: 32
             implicitHeight: 32
         }
@@ -116,6 +118,7 @@ Rectangle {
                         anchors.right: parent.right
                         visible: !logoImg.visible
                         text: DetailsController.title
+                        textFormat: Text.PlainText
                         color: Theme.textPrimary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontH1
@@ -134,6 +137,7 @@ Rectangle {
                     Text {
                         visible: DetailsController.year.length > 0
                         text: DetailsController.year
+                        textFormat: Text.PlainText
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontBody
@@ -143,6 +147,7 @@ Rectangle {
                     Text {
                         visible: DetailsController.runtime.length > 0
                         text: DetailsController.runtime
+                        textFormat: Text.PlainText
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontBody
@@ -159,6 +164,7 @@ Rectangle {
 
                         Text {
                             text: DetailsController.rating
+                            textFormat: Text.PlainText
                             color: Theme.textPrimary
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontBody
@@ -189,6 +195,7 @@ Rectangle {
                     Layout.fillWidth: true
                     visible: DetailsController.description.length > 0
                     text: DetailsController.description
+                    textFormat: Text.PlainText
                     color: Theme.textPrimary
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontCaption
@@ -309,7 +316,7 @@ Rectangle {
                 radius: Theme.radiusPill
                 color: Theme.controlBackground
                 border.color: Theme.border
-                border.width: 1
+                border.width: Theme.borderWidth
 
                 RowLayout {
                     id: previewActionRow

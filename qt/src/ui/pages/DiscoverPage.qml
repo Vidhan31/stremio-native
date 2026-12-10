@@ -123,6 +123,7 @@ Item {
                     Layout.maximumWidth: 380
                     leadingIcon: "search"
                     clearable: true
+                    searchEdit: true
                     placeholderText: DiscoverController.activeCatalog.length > 0 ? qsTr("Search in %1...").arg(
                                                                                        DiscoverController.activeCatalog) :
                                                                                    qsTr("Search catalog...")
@@ -174,6 +175,7 @@ Item {
 
                             text: label === "All" && extraLabel.length > 0 ? (extraLabel + ": " + label) : label
                             selected: optionSelected
+                            selectionControl: true
                             onClicked: DiscoverController.setExtra(extraName, optionValue)
                         }
                     }
@@ -212,6 +214,7 @@ Item {
                     boundsBehavior: Flickable.StopAtBounds
                     cellWidth: Math.floor(width / cols)
                     cellHeight: cardTargetHeight + 56
+                    highlightFollowsCurrentItem: true
                     model: DiscoverController.itemsModel
 
                     T.ScrollBar.vertical: AppScrollBar {}
@@ -220,6 +223,8 @@ Item {
                     onContentHeightChanged: checkPagination()
 
                     footer: Item {
+                        id: loadingMoreFooter
+
                         width: discoverGrid.width
                         height: DiscoverController.loadingNextPage ? 56 : 0
                         visible: DiscoverController.loadingNextPage
@@ -229,7 +234,7 @@ Item {
                             spacing: Theme.spaceSm
 
                             T.BusyIndicator {
-                                running: DiscoverController.loadingNextPage && !Theme.reducedMotion
+                                running: loadingMoreFooter.visible && !Theme.reducedMotion
                                 implicitWidth: 20
                                 implicitHeight: 20
                             }
@@ -243,62 +248,37 @@ Item {
                         }
                     }
 
-                    delegate: Item {
-                        id: discoverCell
-
-                        required property int index
-                        required property string mediaId
-                        required property string mediaType
-                        required property string videoId
-                        required property string title
-                        required property string posterSource
-                        required property string description
-                        required property bool showCheckmark
-                        required property bool showProgress
-                        required property real progressValue
-                        required property int newVideos
-                        required property bool canPlay
-
+                    delegate: MediaCard {
                         width: discoverGrid.cellWidth
                         height: discoverGrid.cellHeight
-
-                        MediaCard {
-                            anchors.horizontalCenter: parent.horizontalCenter
-                            index: discoverCell.index
-                            mediaId: discoverCell.mediaId
-                            mediaType: discoverCell.mediaType
-                            videoId: discoverCell.videoId
-                            title: discoverCell.title
-                            posterSource: discoverCell.posterSource
-                            description: discoverCell.description
-                            showCheckmark: discoverCell.showCheckmark
-                            showProgress: discoverCell.showProgress
-                            progressValue: discoverCell.progressValue
-                            newVideos: discoverCell.newVideos
-                            canPlay: discoverCell.canPlay
-                            landscape: discoverGrid.isLandscape
-                            square: discoverGrid.isSquare
-                            selected: NavigationState.discoverPreviewId === discoverCell.mediaId
-                            onClicked: DiscoverController.selectItem(discoverCell.mediaId, discoverCell.mediaType,
-                                                                     discoverCell.videoId)
-                            onActivated: DiscoverController.activateItem(discoverCell.mediaId, discoverCell.mediaType,
-                                                                         discoverCell.videoId)
-                            onPlayRequested: DiscoverController.activateItem(discoverCell.mediaId,
-                                                                             discoverCell.mediaType,
-                                                                             discoverCell.videoId)
+                        landscape: discoverGrid.isLandscape
+                        square: discoverGrid.isSquare
+                        selected: NavigationState.discoverPreviewId === mediaId
+                        Accessible.selectable: true
+                        Accessible.selected: NavigationState.discoverPreviewId === mediaId
+                        onActiveFocusChanged: {
+                            if (activeFocus) {
+                                discoverGrid.currentIndex = index;
+                                discoverGrid.positionViewAtIndex(index, GridView.Contain);
+                            }
                         }
+                        onClicked: DiscoverController.selectItem(mediaId, mediaType, videoId)
+                        onActivated: DiscoverController.activateItem(mediaId, mediaType, videoId)
+                        onPlayRequested: DiscoverController.activateItem(mediaId, mediaType, videoId)
                     }
                 }
 
                 // Loading state
                 ColumnLayout {
+                    id: catalogLoadingState
+
                     anchors.centerIn: parent
                     visible: DiscoverController.loading && DiscoverController.itemsModel.count === 0
                     spacing: Theme.spaceMd
 
                     T.BusyIndicator {
                         Layout.alignment: Qt.AlignHCenter
-                        running: DiscoverController.loading && !Theme.reducedMotion
+                        running: catalogLoadingState.visible && !Theme.reducedMotion
                         implicitWidth: 36
                         implicitHeight: 36
                     }
@@ -330,6 +310,7 @@ Item {
                         Layout.fillWidth: true
                         horizontalAlignment: Text.AlignHCenter
                         text: DiscoverController.errorMessage
+                        textFormat: Text.PlainText
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontBody

@@ -634,8 +634,8 @@ mod bridge_impl {
             fn stream_play(&self, selection_id: &str) -> Result<()>;
             fn stream_ranking_mode_changed(&self, mode: &str) -> Result<()>;
             fn stream_show_filtered_changed(&self, show: bool) -> Result<()>;
-            fn stream_copy_link(&self, selection_id: &str) -> Result<()>;
-            fn stream_copy_magnet(&self, selection_id: &str) -> Result<()>;
+            fn stream_copy_link(&self, selection_id: &str) -> bool;
+            fn stream_copy_magnet(&self, selection_id: &str) -> bool;
             fn stream_download(&self, selection_id: &str) -> Result<()>;
 
             // Search
@@ -759,7 +759,10 @@ mod bridge_impl {
     }
 
     impl SessionHandle {
-        fn with_controllers(&self, action: impl FnOnce(&ActiveControllers)) -> Result<(), String> {
+        fn with_controllers<T>(
+            &self,
+            action: impl FnOnce(&ActiveControllers) -> T,
+        ) -> Result<T, String> {
             let active = self
                 .controllers
                 .lock()
@@ -767,8 +770,7 @@ mod bridge_impl {
                 .clone()
                 .ok_or_else(|| "session is not active".to_owned())?;
             let _enter = active.runtime_handle.enter();
-            action(&active);
-            Ok(())
+            Ok(action(&active))
         }
 
         fn shutdown_inner(&mut self) -> Result<(), String> {
@@ -1257,12 +1259,14 @@ mod bridge_impl {
             self.with_controllers(|c| c.streams.show_filtered_changed(show))
         }
 
-        fn stream_copy_link(&self, selection_id: &str) -> Result<(), String> {
+        fn stream_copy_link(&self, selection_id: &str) -> bool {
             self.with_controllers(|c| c.streams.copy_stream_link(selection_id))
+                .unwrap_or(false)
         }
 
-        fn stream_copy_magnet(&self, selection_id: &str) -> Result<(), String> {
+        fn stream_copy_magnet(&self, selection_id: &str) -> bool {
             self.with_controllers(|c| c.streams.copy_magnet_link(selection_id))
+                .unwrap_or(false)
         }
 
         fn stream_download(&self, selection_id: &str) -> Result<(), String> {

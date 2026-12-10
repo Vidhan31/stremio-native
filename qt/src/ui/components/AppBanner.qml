@@ -12,6 +12,18 @@ Rectangle {
     property string primaryActionLabel: ""
     property string secondaryActionLabel: ""
     property bool dismissible: true
+    // Pages that announce their errors themselves (auth, startup) opt out
+    // here to avoid speaking the same message twice.
+    property bool announceOnShow: true
+    property string lastAnnouncedMessage: ""
+
+    function announceIfNeeded(): void {
+        if (!announceOnShow || !visible || message.length === 0 || message === lastAnnouncedMessage) {
+            return;
+        }
+        lastAnnouncedMessage = message;
+        ThemeHelper.announce(appBannerRoot, message, severity === "error");
+    }
 
     signal primaryActionTriggered
     signal secondaryActionTriggered
@@ -27,11 +39,33 @@ Rectangle {
         return Theme.danger;
     }
 
+    readonly property string severityLabel: severity === "warning" ? qsTr("Warning") : (severity === "info" ? qsTr(
+                                                                                                                  "Info") : qsTr(
+                                                                                                                  "Error"))
+
     visible: message.length > 0
+    Accessible.role: Accessible.AlertMessage
+    Accessible.name: severityLabel
+    Accessible.description: message
+
+    onVisibleChanged: {
+        if (!visible) {
+            lastAnnouncedMessage = "";
+        } else {
+            announceIfNeeded();
+        }
+    }
+    onMessageChanged: {
+        if (message.length === 0) {
+            lastAnnouncedMessage = "";
+        } else {
+            announceIfNeeded();
+        }
+    }
     radius: Theme.radiusMd
     color: Theme.backgroundElevated
     border.color: toneColor
-    border.width: 1
+    border.width: Theme.borderWidth
     implicitHeight: Math.max(46, row.implicitHeight + Theme.spaceMd * 2)
 
     RowLayout {
@@ -45,15 +79,25 @@ Rectangle {
         spacing: Theme.spaceMd
 
         AppIcon {
-            iconName: "warning"
+            iconName: appBannerRoot.severity === "info" ? "checkmark" : "warning"
             iconSize: 18
             tintColor: appBannerRoot.toneColor
             Layout.alignment: Qt.AlignVCenter
         }
 
         Text {
+            text: appBannerRoot.severityLabel
+            color: appBannerRoot.toneColor
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+            font.weight: Font.Bold
+            Layout.alignment: Qt.AlignVCenter
+        }
+
+        Text {
             Layout.fillWidth: true
             text: appBannerRoot.message
+            textFormat: Text.PlainText
             color: Theme.textPrimary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontCaption

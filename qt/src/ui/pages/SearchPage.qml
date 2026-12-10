@@ -8,6 +8,30 @@ import Stremio
 Item {
     id: searchPageRoot
 
+    property string lastAnnouncedQuery: ""
+    property int lastAnnouncedCount: -1
+
+    Connections {
+        target: SearchController
+
+        function onResultsChanged(): void {
+            if (!SearchController.loading && SearchController.submittedQuery.length > 0 && (
+                        SearchController.submittedQuery !== searchPageRoot.lastAnnouncedQuery
+                        || SearchController.catalogCount !== searchPageRoot.lastAnnouncedCount)) {
+                searchPageRoot.lastAnnouncedQuery = SearchController.submittedQuery;
+                searchPageRoot.lastAnnouncedCount = SearchController.catalogCount;
+                // catalogCount is the number of catalogs searched, not a
+                // count of matching titles.
+                ThemeHelper.announce(searchPageRoot, SearchController.catalogCount === 1 ? qsTr(
+                                                                                               "%1 catalog searched").arg(
+                                                                                               SearchController.catalogCount) :
+                                                                                           qsTr("%1 catalogs searched").arg(
+                                                                                               SearchController.catalogCount),
+                                     false);
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.leftMargin: Theme.spaceXl
@@ -30,6 +54,8 @@ Item {
             }
 
             Item {
+                id: searchSpinner
+
                 visible: SearchController.loading
                 implicitWidth: 20
                 implicitHeight: 20
@@ -59,7 +85,7 @@ Item {
                         to: 360
                         duration: 900
                         loops: Animation.Infinite
-                        running: SearchController.loading && !Theme.reducedMotion
+                        running: searchSpinner.visible && !Theme.reducedMotion
                     }
                 }
             }
@@ -81,8 +107,11 @@ Item {
                 T.ScrollBar.vertical: AppScrollBar {}
 
                 delegate: CatalogShelf {
+                    id: searchShelf
+
                     width: searchResultsList.width
                     showSeeAll: false
+                    onItemFocused: searchResultsList.positionViewAtIndex(searchShelf.index, ListView.Contain)
                     onVisibleTriggered: idx => SearchController.catalogVisible(idx)
                     onItemSelected: (mediaId, mediaType, videoId) => SearchController.openItem(mediaId, mediaType,
                                                                                                videoId)

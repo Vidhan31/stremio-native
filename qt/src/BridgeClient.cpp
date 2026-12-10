@@ -534,6 +534,17 @@ QString BridgeClient::sessionError() const {
     return m_sessionError;
 }
 
+bool BridgeClient::sessionErrorIsDataFolderFailure() const {
+    // paths::initialize() runs in qt-bridge before the logger is set up,
+    // so these failures have no log record; the splash screen shows a
+    // cause-specific recovery message for them instead of the raw error
+    // (which contains the full local path). The qt-bridge wrapper
+    // prefixes initialize() failures with "failed to initialize paths:";
+    // create_directories() itself reports "failed to create <path>".
+    return m_sessionError.contains(QStringLiteral("failed to initialize paths:")) ||
+           m_sessionError.contains(QStringLiteral("failed to create"));
+}
+
 QString BridgeClient::globalError() const {
     return m_globalError;
 }

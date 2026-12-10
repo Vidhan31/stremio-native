@@ -17,3 +17,4 @@
 - Keep styling centralized as much as possible.
 - libmpv video player integration will be taken up at last and is not a priority right now.
 - Runtime logs are written to `~/.local/share/stremio-native/logs/stremio.log` on Linux.
+- You are allowed to run build, ci related commands inside stremio distrobox.

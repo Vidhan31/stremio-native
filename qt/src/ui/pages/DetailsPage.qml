@@ -149,6 +149,7 @@ Item {
                             anchors.right: parent.right
                             visible: !heroLogo.visible
                             text: DetailsController.title
+                            textFormat: Text.PlainText
                             color: Theme.textPrimary
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontDisplay
@@ -371,7 +372,7 @@ Item {
                             radius: Theme.radiusPill
                             color: Theme.controlBackground
                             border.color: Theme.border
-                            border.width: 1
+                            border.width: Theme.borderWidth
 
                             RowLayout {
                                 id: actionGroupRow
@@ -468,9 +469,9 @@ Item {
             Layout.fillHeight: true
             Layout.preferredWidth: Theme.detailsStreamsWidth
             radius: Theme.radiusLg
-            color: "#d9161423"
+            color: Theme.panelScrim
             border.color: Theme.border
-            border.width: 1
+            border.width: Theme.borderWidth
             clip: true
 
             ColumnLayout {
@@ -485,20 +486,36 @@ Item {
                     spacing: Theme.spaceSm
 
                     AppButton {
+                        id: episodesTabButton
+
                         Layout.fillWidth: true
                         variant: detailsPageRoot.showEpisodesTab ? "primary" : "secondary"
                         iconName: "episodes"
                         text: qsTr("Episodes")
                         implicitHeight: 36
+                        Accessible.role: Accessible.PageTab
+                        Accessible.selectable: true
+                        Accessible.selected: detailsPageRoot.showEpisodesTab
+                        Accessible.checkable: true
+                        Accessible.checked: detailsPageRoot.showEpisodesTab
+                        Accessible.onPressAction: episodesTabButton.click()
                         onClicked: detailsPageRoot.showEpisodesTab = true
                     }
 
                     AppButton {
+                        id: streamsTabButton
+
                         Layout.fillWidth: true
                         variant: !detailsPageRoot.showEpisodesTab ? "primary" : "secondary"
                         iconName: "play"
                         text: qsTr("Streams")
                         implicitHeight: 36
+                        Accessible.role: Accessible.PageTab
+                        Accessible.selectable: true
+                        Accessible.selected: !detailsPageRoot.showEpisodesTab
+                        Accessible.checkable: true
+                        Accessible.checked: !detailsPageRoot.showEpisodesTab
+                        Accessible.onPressAction: streamsTabButton.click()
                         onClicked: detailsPageRoot.showEpisodesTab = false
                     }
                 }
@@ -542,6 +559,7 @@ Item {
 
                                         text: modelData === 0 ? qsTr("Specials") : qsTr("S%1").arg(modelData)
                                         selected: DetailsController.activeSeason === modelData
+                                        selectionControl: true
                                         onClicked: DetailsController.selectSeason(modelData)
                                     }
                                 }
@@ -571,6 +589,7 @@ Item {
                         Layout.fillWidth: true
                         placeholderText: qsTr("Filter episodes...")
                         leadingIcon: "search"
+                        searchEdit: true
                         onTextEditedByUser: val => DetailsController.setEpisodeSearch(val)
                     }
 
@@ -602,7 +621,27 @@ Item {
                             width: episodesList.width
                             implicitHeight: 68
                             focusPolicy: Qt.StrongFocus
+
+                            readonly property string accessibleDescription: {
+                                var text = epItem.released;
+                                if (epItem.isWatched) {
+                                    text = text.length > 0 ? text + ", " + qsTr("Watched") : qsTr("Watched");
+                                }
+                                if (epItem.isUpcoming) {
+                                    text = text.length > 0 ? text + ", " + qsTr("Upcoming") : qsTr("Upcoming");
+                                }
+                                if (epItem.progress > 0.0) {
+                                    const progressText = qsTr("Progress %1%").arg(Math.round(epItem.progress * 100));
+                                    text = text.length > 0 ? text + ", " + progressText : progressText;
+                                }
+                                return text;
+                            }
+
+                            Accessible.role: Accessible.Button
                             Accessible.name: qsTr("Episode %1: %2").arg(epItem.episodeNum).arg(epItem.title)
+                            Accessible.description: epItem.accessibleDescription
+                            Accessible.selectable: true
+                            Accessible.selected: DetailsController.activeEpisodeId === epItem.episodeId
                             onClicked: {
                                 DetailsController.selectEpisode(epItem.episodeId);
                                 detailsPageRoot.showEpisodesTab = false;
@@ -614,11 +653,11 @@ Item {
                                                                                                       epItem.hovered
                                                                                                       ? Theme.surfaceHover :
                                                                                                         Theme.surface)
-                                border.color: epItem.activeFocus ? Theme.focusRing : (DetailsController.activeEpisodeId
-                                                                                      === epItem.episodeId
-                                                                                      ? Theme.accent :
-                                                                                        Theme.borderSubtle)
-                                border.width: epItem.activeFocus ? 2 : 1
+                                border.color: epItem.visualFocus ? Theme.focusRingColor : (
+                                                                       DetailsController.activeEpisodeId
+                                                                       === epItem.episodeId ? Theme.accent :
+                                                                                              Theme.borderSubtle)
+                                border.width: epItem.visualFocus ? Theme.focusRingWidth : Theme.borderWidth
                             }
 
                             contentItem: RowLayout {
@@ -667,6 +706,7 @@ Item {
                                     Text {
                                         Layout.fillWidth: true
                                         text: qsTr("%1. %2").arg(epItem.episodeNum).arg(epItem.title)
+                                        textFormat: Text.PlainText
                                         color: Theme.textPrimary
                                         font.family: Theme.fontFamily
                                         font.pixelSize: Theme.fontCaption
@@ -679,6 +719,7 @@ Item {
                                         text: epItem.isUpcoming ? qsTr("Upcoming • %1").arg(epItem.released) :
                                                                   epItem.released
 
+                                        textFormat: Text.PlainText
                                         color: Theme.textMuted
                                         font.family: Theme.fontFamily
                                         font.pixelSize: Theme.fontMicro
@@ -691,6 +732,7 @@ Item {
                                     buttonSize: 30
                                     iconColor: epItem.isWatched ? Theme.success : Theme.textMuted
                                     tooltipText: qsTr("Toggle episode watched")
+                                    accessibleName: qsTr("Toggle watched for episode %1").arg(epItem.episodeNum)
                                     onClicked: DetailsController.toggleEpisodeWatched(epItem.episodeId)
                                 }
                             }
@@ -795,7 +837,19 @@ Item {
                             implicitHeight: Math.max(88, streamCol.implicitHeight + Theme.spaceMd * 2)
                             padding: Theme.spaceMd
                             focusPolicy: Qt.StrongFocus
+                            Accessible.role: Accessible.Button
                             Accessible.name: qsTr("%1 stream: %2").arg(streamDelegate.provider).arg(streamDelegate.name)
+                            Accessible.description: {
+                                var text = streamDelegate.description;
+                                if (streamDelegate.scoreSummary.length > 0) {
+                                    text = text.length > 0 ? text + ", " + streamDelegate.scoreSummary :
+                                                             streamDelegate.scoreSummary;
+                                }
+                                if (streamDelegate.filtered) {
+                                    text = text.length > 0 ? text + ", " + qsTr("Filtered") : qsTr("Filtered");
+                                }
+                                return text;
+                            }
                             onClicked: DetailsController.playStream(streamDelegate.streamId)
 
                             background: Rectangle {
@@ -803,8 +857,8 @@ Item {
                                 color: streamDelegate.down ? Theme.surfacePressed : (streamDelegate.hovered
                                                                                      ? Theme.surfaceHover :
                                                                                        Theme.surface)
-                                border.color: streamDelegate.activeFocus ? Theme.focusRing : Theme.borderSubtle
-                                border.width: streamDelegate.activeFocus ? 2 : 1
+                                border.color: streamDelegate.visualFocus ? Theme.focusRingColor : Theme.borderSubtle
+                                border.width: streamDelegate.visualFocus ? Theme.focusRingWidth : Theme.borderWidth
                             }
 
                             contentItem: ColumnLayout {
@@ -818,6 +872,7 @@ Item {
 
                                     Text {
                                         text: streamDelegate.provider
+                                        textFormat: Text.PlainText
                                         color: Theme.textPrimary
                                         font.family: Theme.fontFamily
                                         font.pixelSize: Theme.fontMicro
@@ -828,6 +883,7 @@ Item {
                                     Text {
                                         Layout.fillWidth: true
                                         text: streamDelegate.name
+                                        textFormat: Text.PlainText
                                         color: Theme.accentHover
                                         font.family: Theme.fontFamily
                                         font.pixelSize: Theme.fontMicro
@@ -874,6 +930,7 @@ Item {
                                     Text {
                                         Layout.fillWidth: true
                                         text: streamDelegate.scoreSummary
+                                        textFormat: Text.PlainText
                                         color: Theme.textMuted
                                         font.family: Theme.fontFamily
                                         font.pixelSize: Theme.fontMicro
@@ -886,7 +943,13 @@ Item {
                                         buttonSize: 26
                                         iconColor: Theme.textSecondary
                                         tooltipText: qsTr("Copy stream link")
-                                        onClicked: DetailsController.copyStreamLink(streamDelegate.streamId)
+                                        accessibleName: qsTr("Copy stream link for %1").arg(streamDelegate.name)
+                                        onClicked: {
+                                            if (DetailsController.copyStreamLink(streamDelegate.streamId)) {
+                                                ThemeHelper.announce(detailsPageRoot, qsTr("Stream link copied"),
+                                                                     false);
+                                            }
+                                        }
                                     }
 
                                     AppIconButton {
@@ -895,7 +958,13 @@ Item {
                                         buttonSize: 26
                                         iconColor: Theme.textSecondary
                                         tooltipText: qsTr("Copy magnet link")
-                                        onClicked: DetailsController.copyMagnetLink(streamDelegate.streamId)
+                                        accessibleName: qsTr("Copy magnet link for %1").arg(streamDelegate.name)
+                                        onClicked: {
+                                            if (DetailsController.copyMagnetLink(streamDelegate.streamId)) {
+                                                ThemeHelper.announce(detailsPageRoot, qsTr("Magnet link copied"),
+                                                                     false);
+                                            }
+                                        }
                                     }
 
                                     AppIconButton {
@@ -904,6 +973,7 @@ Item {
                                         buttonSize: 26
                                         iconColor: Theme.textSecondary
                                         tooltipText: qsTr("Download stream")
+                                        accessibleName: qsTr("Download %1").arg(streamDelegate.name)
                                         onClicked: DetailsController.downloadStream(streamDelegate.streamId)
                                     }
 
@@ -913,6 +983,7 @@ Item {
                                         buttonSize: 26
                                         iconColor: Theme.textSecondary
                                         tooltipText: qsTr("Play stream")
+                                        accessibleName: qsTr("Play %1").arg(streamDelegate.name)
                                         onClicked: DetailsController.playStream(streamDelegate.streamId)
                                     }
                                 }

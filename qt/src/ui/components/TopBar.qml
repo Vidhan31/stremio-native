@@ -14,6 +14,12 @@ Rectangle {
     signal fullscreenToggleRequested
     signal quitRequested
 
+    function focusSearch(): void {
+        if (topBarRoot.showSearchBar) {
+            searchField.forceActiveFocus();
+        }
+    }
+
     implicitHeight: Theme.topBarHeight
     color: "transparent"
 
@@ -33,6 +39,7 @@ Rectangle {
                 buttonSize: 36
                 enabled: NavigationState.canGoBack
                 tooltipText: qsTr("Back")
+                accessibleName: qsTr("Back")
                 onClicked: NavigationState.back()
             }
 
@@ -43,6 +50,7 @@ Rectangle {
                 visible: NavigationState.canGoForward
                 enabled: NavigationState.canGoForward
                 tooltipText: qsTr("Forward")
+                accessibleName: qsTr("Forward")
                 onClicked: NavigationState.forward()
             }
         }
@@ -62,7 +70,7 @@ Rectangle {
             radius: Theme.radiusPill
             color: searchField.activeFocus ? Theme.surface : Theme.controlBackground
             border.color: searchField.activeFocus ? Theme.focusRing : Theme.borderSubtle
-            border.width: searchField.activeFocus ? 2 : 1
+            border.width: searchField.activeFocus ? Theme.focusRingWidth : Theme.borderWidth
 
             RowLayout {
                 anchors.fill: parent
@@ -85,6 +93,9 @@ Rectangle {
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontBody
                     Accessible.name: qsTr("Search or paste link")
+                    Accessible.searchEdit: true
+                    Accessible.expandable: true
+                    Accessible.expanded: suggestionPopup.visible
                     onTextEdited: SearchController.editQuery(searchField.text)
                     onAccepted: {
                         suggestionPopup.close();
@@ -139,7 +150,7 @@ Rectangle {
                     radius: Theme.radiusMd
                     color: Theme.modalBackground
                     border.color: Theme.borderStrong
-                    border.width: 1
+                    border.width: Theme.borderWidth
                 }
 
                 contentItem: ListView {
@@ -169,7 +180,7 @@ Rectangle {
 
                         background: Rectangle {
                             radius: Theme.radiusSm
-                            color: suggestionItem.hovered || suggestionItem.activeFocus ? Theme.surfaceHover :
+                            color: suggestionItem.hovered || suggestionItem.visualFocus ? Theme.surfaceHover :
                                                                                           "transparent"
                         }
 
@@ -202,6 +213,7 @@ Rectangle {
                                 Text {
                                     Layout.fillWidth: true
                                     text: suggestionItem.title
+                                    textFormat: Text.PlainText
                                     color: Theme.textPrimary
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontBody
@@ -216,6 +228,7 @@ Rectangle {
                                     text: suggestionItem.releaseInfo.length > 0 ? (suggestionItem.mediaType + " • "
                                                                                    + suggestionItem.releaseInfo) :
                                                                                   suggestionItem.mediaType
+                                    textFormat: Text.PlainText
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontCaption
@@ -241,6 +254,7 @@ Rectangle {
                 buttonSize: 36
                 iconColor: Theme.textSecondary
                 tooltipText: qsTr("Play stream URL or magnet from clipboard")
+                accessibleName: qsTr("Play from clipboard")
                 onClicked: BridgeClient.playClipboardUrl()
             }
 
@@ -250,6 +264,7 @@ Rectangle {
                 buttonSize: 36
                 iconColor: Theme.textSecondary
                 tooltipText: topBarRoot.isFullscreen ? qsTr("Exit Fullscreen") : qsTr("Fullscreen")
+                accessibleName: topBarRoot.isFullscreen ? qsTr("Exit Fullscreen") : qsTr("Fullscreen")
                 onClicked: topBarRoot.fullscreenToggleRequested()
             }
 
@@ -262,13 +277,15 @@ Rectangle {
                 focusPolicy: Qt.StrongFocus
                 Accessible.role: Accessible.Button
                 Accessible.name: AuthController.authenticated ? AuthController.email : qsTr("Account Menu")
+                Accessible.expandable: true
+                Accessible.expanded: accountMenu.opened
                 onClicked: accountMenu.opened ? accountMenu.close() : accountMenu.open()
 
                 background: Rectangle {
                     radius: Theme.radiusPill
                     color: accountButton.hovered ? Theme.overlayHover : "transparent"
-                    border.color: accountButton.activeFocus ? Theme.focusRing : "transparent"
-                    border.width: accountButton.activeFocus ? 2 : 0
+                    border.color: accountButton.visualFocus ? Theme.focusRingColor : "transparent"
+                    border.width: accountButton.visualFocus ? Theme.focusRingWidth : 0
                 }
 
                 contentItem: RowLayout {
@@ -305,7 +322,7 @@ Rectangle {
                         radius: Theme.radiusMd
                         color: Theme.modalBackground
                         border.color: Theme.borderStrong
-                        border.width: 1
+                        border.width: Theme.borderWidth
                     }
 
                     contentItem: ColumnLayout {

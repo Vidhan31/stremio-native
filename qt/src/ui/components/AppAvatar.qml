@@ -18,7 +18,8 @@ Rectangle {
     radius: avatarSize / 2
     color: guest ? Theme.surface : Theme.accent
     border.color: Theme.borderStrong
-    border.width: 1
+    border.width: Theme.borderWidth
+    Accessible.ignored: true
 
     Image {
         id: avatarImage
@@ -35,6 +36,7 @@ Rectangle {
         mipmap: false
         sourceSize.width: ThemeHelper.cappedLogicalSize(appAvatarRoot.avatarSize, Screen.devicePixelRatio, 256)
         sourceSize.height: ThemeHelper.cappedLogicalSize(appAvatarRoot.avatarSize, Screen.devicePixelRatio, 256)
+        Accessible.ignored: true
     }
 
     Text {
@@ -45,5 +47,6 @@ Rectangle {
         font.family: Theme.fontFamily
         font.pixelSize: Math.max(12, Math.round(appAvatarRoot.avatarSize * 0.44))
         font.weight: Font.Bold
+        Accessible.ignored: true
     }
 }

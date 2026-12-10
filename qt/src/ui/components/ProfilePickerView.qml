@@ -15,11 +15,25 @@ Rectangle {
     property string pendingProfileRole: "Standard"
     property bool pendingProfileHasPin: false
     property double activeManagerOperationId: 0
+    property Item previouslyFocusedItem: null
     readonly property list<string> roleOptions: ["Standard", "Kids", "Owner"]
 
     visible: ProfilePickerController.open
     color: Theme.scrim
     z: 90
+
+    // Main disables the splash/auth/workspace/player/banner layers while
+    // the picker is open, so the tab chain cannot escape behind the
+    // scrim; capture runs before those bindings settle and restore is
+    // deferred until they have re-enabled.
+    onVisibleChanged: {
+        if (visible) {
+            profilePickerViewRoot.capturePreviousFocus();
+            initialFocusTimer.restart();
+        } else if (profilePickerViewRoot.previouslyFocusedItem !== null) {
+            restoreFocusTimer.restart();
+        }
+    }
 
     function roleIndex(roleName: string): int {
         if (roleName === "Kids") {
@@ -29,6 +43,31 @@ Rectangle {
             return 2;
         }
         return 0;
+    }
+
+    function capturePreviousFocus(): void {
+        const focused = Window.window.activeFocusItem;
+        profilePickerViewRoot.previouslyFocusedItem = (focused !== null && focused !== profilePickerViewRoot) ? focused :
+                                                                                                                null;
+    }
+
+    function restorePreviousFocus(): void {
+        if (profilePickerViewRoot.previouslyFocusedItem !== null) {
+            profilePickerViewRoot.previouslyFocusedItem.forceActiveFocus();
+            profilePickerViewRoot.previouslyFocusedItem = null;
+        }
+    }
+
+    function focusFirstProfileTile(): void {
+        if (!profilePickerViewRoot.visible || profilePickerViewRoot.mode !== "pick") {
+            return;
+        }
+        const tile = profileGrid.itemAtIndex(0);
+        if (tile !== null) {
+            tile.forceActiveFocus();
+        } else if (pickerCloseButton.visible) {
+            pickerCloseButton.forceActiveFocus();
+        }
     }
 
     function resetToPick(): void {
@@ -43,6 +82,7 @@ Rectangle {
         editOwnerPinInput.clearInput();
         editClearPinCheck.checked = false;
         ProfilePickerController.clearError();
+        initialFocusTimer.restart();
     }
 
     function enterMode(nextMode: string): void {
@@ -74,6 +114,26 @@ Rectangle {
         const operationId = ProfilePickerController.lastSubmittedOperationId;
         if (operationId !== 0) {
             profilePickerViewRoot.activeManagerOperationId = operationId;
+        }
+    }
+
+    Timer {
+        id: initialFocusTimer
+
+        interval: 0
+        repeat: false
+        onTriggered: profilePickerViewRoot.focusFirstProfileTile()
+    }
+
+    Timer {
+        id: restoreFocusTimer
+
+        interval: 0
+        repeat: false
+        onTriggered: {
+            if (!profilePickerViewRoot.visible) {
+                profilePickerViewRoot.restorePreviousFocus();
+            }
         }
     }
 
@@ -119,7 +179,7 @@ Rectangle {
         radius: Theme.radiusLg
         color: Theme.modalBackground
         border.color: Theme.borderStrong
-        border.width: 1
+        border.width: Theme.borderWidth
 
         ColumnLayout {
             id: dialogCol
@@ -181,6 +241,8 @@ Rectangle {
                 }
 
                 AppIconButton {
+                    id: pickerCloseButton
+
                     visible: profilePickerViewRoot.canDismiss
                     iconName: "close"
                     iconSize: 16
@@ -239,6 +301,7 @@ Rectangle {
                         focusPolicy: Qt.StrongFocus
                         Accessible.role: Accessible.Button
                         Accessible.name: profileTile.name
+                        Accessible.description: profileTile.hasPin ? qsTr("PIN protected") : profileTile.role
                         onClicked: {
                             ProfilePickerController.clearError();
                             ProfilePickerController.clearManagerMessage();
@@ -256,10 +319,11 @@ Rectangle {
                         background: Rectangle {
                             radius: Theme.radiusMd
                             color: profileTile.hovered ? Theme.surfaceHover : Theme.surface
-                            border.color: profileTile.activeFocus ? Theme.focusRing : (profileTile.profileId
-                                                                                       === ProfilePickerController.selectedProfileId
-                                                                                       ? Theme.accent : Theme.border)
-                            border.width: profileTile.activeFocus ? 2 : 1
+                            border.color: profileTile.visualFocus ? Theme.focusRingColor : (profileTile.profileId
+                                                                                            === ProfilePickerController.selectedProfileId
+                                                                                            ? Theme.accent :
+                                                                                              Theme.border)
+                            border.width: profileTile.visualFocus ? Theme.focusRingWidth : Theme.borderWidth
                         }
 
                         contentItem: Item {
@@ -277,6 +341,7 @@ Rectangle {
                                 Text {
                                     Layout.fillWidth: true
                                     text: profileTile.name
+                                    textFormat: Text.PlainText
                                     color: Theme.textPrimary
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontBody
@@ -288,6 +353,7 @@ Rectangle {
                                 Text {
                                     Layout.alignment: Qt.AlignHCenter
                                     text: profileTile.hasPin ? (profileTile.role + " • PIN") : profileTile.role
+                                    textFormat: Text.PlainText
                                     color: Theme.textMuted
                                     font.family: Theme.fontFamily
                                     font.pixelSize: Theme.fontMicro
@@ -301,7 +367,8 @@ Rectangle {
                                 iconName: "settings-outline"
                                 iconSize: 13
                                 buttonSize: 26
-                                tooltipText: qsTr("Edit profile")
+                                tooltipText: qsTr("Edit profile %1").arg(profileTile.name)
+                                accessibleName: qsTr("Edit profile %1").arg(profileTile.name)
                                 onClicked: {
                                     ProfilePickerController.clearError();
                                     ProfilePickerController.clearManagerMessage();
@@ -374,6 +441,7 @@ Rectangle {
                         Layout.fillWidth: true
                         variant: "primary"
                         text: qsTr("Unlock Profile")
+                        Accessible.defaultButton: true
                         onClicked: ProfilePickerController.selectProfile(profilePickerViewRoot.pendingProfileId,
                                                                          pinInput.text)
                     }
@@ -399,6 +467,8 @@ Rectangle {
                     spacing: Theme.spaceXs
 
                     Text {
+                        id: createRoleLabel
+
                         text: qsTr("Role")
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
@@ -411,6 +481,7 @@ Rectangle {
 
                         Layout.fillWidth: true
                         model: profilePickerViewRoot.roleOptions
+                        Accessible.labelledBy: createRoleLabel
                     }
                 }
 
@@ -475,6 +546,8 @@ Rectangle {
                     spacing: Theme.spaceXs
 
                     Text {
+                        id: editRoleLabel
+
                         text: qsTr("Role")
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
@@ -487,6 +560,7 @@ Rectangle {
 
                         Layout.fillWidth: true
                         model: profilePickerViewRoot.roleOptions
+                        Accessible.labelledBy: editRoleLabel
                     }
                 }
 

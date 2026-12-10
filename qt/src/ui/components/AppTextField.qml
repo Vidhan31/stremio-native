@@ -17,6 +17,10 @@ ColumnLayout {
     property bool hasError: false
     property string leadingIcon: ""
     property alias inputEnabled: input.enabled
+    property alias textInputItem: input
+    property alias clearButtonItem: clearButton
+    property alias labelItem: fieldLabel
+    property bool searchEdit: false
 
     signal submitted
     signal cleared
@@ -32,7 +36,27 @@ ColumnLayout {
         input.clear();
     }
 
+    // Dialogs trap Tab by linking the inner input into their focus loop.
+    function setInputKeyNavigationTab(item: Item): void {
+        input.KeyNavigation.tab = item;
+    }
+
+    function setInputKeyNavigationBacktab(item: Item): void {
+        input.KeyNavigation.backtab = item;
+    }
+
+    function updateLabelledBy(): void {
+        if (appTextFieldRoot.label.length > 0) {
+            input.Accessible.labelledBy = fieldLabel;
+        }
+    }
+
+    Component.onCompleted: appTextFieldRoot.updateLabelledBy()
+    onLabelChanged: appTextFieldRoot.updateLabelledBy()
+
     Text {
+        id: fieldLabel
+
         visible: appTextFieldRoot.label.length > 0
         text: appTextFieldRoot.label
         color: Theme.textSecondary
@@ -47,7 +71,7 @@ ColumnLayout {
         radius: Theme.radiusMd
         color: Theme.controlBackground
         border.color: appTextFieldRoot.hasError ? Theme.danger : (input.activeFocus ? Theme.focusRing : Theme.border)
-        border.width: input.activeFocus ? 2 : 1
+        border.width: input.activeFocus ? Theme.focusRingWidth : Theme.borderWidth
 
         RowLayout {
             anchors.fill: parent
@@ -81,11 +105,14 @@ ColumnLayout {
                 focus: true
                 Accessible.name: appTextFieldRoot.label.length > 0 ? appTextFieldRoot.label :
                                                                      appTextFieldRoot.placeholderText
+                Accessible.searchEdit: appTextFieldRoot.searchEdit
                 onTextEdited: appTextFieldRoot.textEditedByUser(input.text)
                 onAccepted: appTextFieldRoot.submitted()
             }
 
             AppIconButton {
+                id: clearButton
+
                 visible: appTextFieldRoot.clearable && input.text.length > 0
                 iconName: "close"
                 iconSize: 13

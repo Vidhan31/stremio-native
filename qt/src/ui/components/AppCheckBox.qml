@@ -29,10 +29,10 @@ T.CheckBox {
         y: appCheckBoxRoot.height / 2 - height / 2
         radius: 5
         color: appCheckBoxRoot.checked ? Theme.accent : Theme.controlBackground
-        border.color: appCheckBoxRoot.activeFocus ? Theme.focusRing : (appCheckBoxRoot.checked ? Theme.accent :
-                                                                                                 Theme.borderStrong)
+        border.color: appCheckBoxRoot.visualFocus ? Theme.focusRingColor : (appCheckBoxRoot.checked ? Theme.accent :
+                                                                                                      Theme.borderStrong)
 
-        border.width: appCheckBoxRoot.activeFocus ? 2 : 1
+        border.width: appCheckBoxRoot.visualFocus ? Theme.focusRingWidth : Theme.borderWidth
 
         AppIcon {
             anchors.centerIn: parent
@@ -71,8 +71,8 @@ T.CheckBox {
             background: Rectangle {
                 color: "transparent"
                 radius: 3
-                border.color: linkBtn.activeFocus ? Theme.focusRing : "transparent"
-                border.width: linkBtn.activeFocus ? 1 : 0
+                border.color: linkBtn.visualFocus ? Theme.focusRingColor : "transparent"
+                border.width: linkBtn.visualFocus ? Theme.focusRingWidth : 0
             }
 
             contentItem: Text {
@@ -80,7 +80,7 @@ T.CheckBox {
                 color: Theme.accentHover
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontCaption
-                font.underline: linkBtn.hovered || linkBtn.activeFocus
+                font.underline: linkBtn.hovered || linkBtn.visualFocus
             }
         }
     }

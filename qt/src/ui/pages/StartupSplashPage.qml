@@ -10,6 +10,37 @@ Rectangle {
 
     color: Theme.background
 
+    property string lastAnnouncedError: ""
+
+    // Application-data directory creation fails in qt-bridge before the
+    // logger is initialized, so that failure has no log record to point
+    // at; it gets its own path-free recovery instruction. Other startup
+    // errors keep the generic message. The raw error is never shown or
+    // announced: it can contain the full local application-data path.
+    // BridgeClient identifies the data-folder failure because string
+    // searching does not compile under strict AOT.
+    readonly property string startupErrorMessage: BridgeClient.sessionError.length === 0 ? "" : (
+                                                                                               BridgeClient.sessionErrorIsDataFolderFailure
+                                                                                               ? qsTr("Stremio could not create its application data folder. Check that there is enough free disk space and that your account can write to your local data folder, then try again.") :
+                                                                                                 qsTr("Stremio could not initialize. Try again, or check the log file if the problem continues."))
+
+    Connections {
+        target: BridgeClient
+
+        function onSessionStateChanged(): void {
+            if (BridgeClient.sessionError.length > 0 && BridgeClient.sessionError
+                    !== startupSplashPageRoot.lastAnnouncedError) {
+                startupSplashPageRoot.lastAnnouncedError = BridgeClient.sessionError;
+                ThemeHelper.announce(startupSplashPageRoot, BridgeClient.sessionErrorIsDataFolderFailure ? qsTr(
+                                                                                                               "Stremio could not create its application data folder. Check that there is enough free disk space and that your account can write to your local data folder, then try again.") :
+                                                                                                           qsTr("Stremio could not initialize. Try again, or check the log file if the problem continues."),
+                                     true);
+            } else if (BridgeClient.sessionError.length === 0) {
+                startupSplashPageRoot.lastAnnouncedError = "";
+            }
+        }
+    }
+
     ColumnLayout {
         anchors.centerIn: parent
         width: Math.min(startupSplashPageRoot.width - 48, 460)
@@ -27,9 +58,11 @@ Rectangle {
         }
 
         T.BusyIndicator {
+            id: splashBusyIndicator
+
             Layout.alignment: Qt.AlignHCenter
             visible: BridgeClient.sessionError.length === 0
-            running: visible
+            running: visible && !Theme.reducedMotion
             implicitWidth: 28
             implicitHeight: 28
 
@@ -44,7 +77,7 @@ Rectangle {
                     to: 360
                     duration: 900
                     loops: Animation.Infinite
-                    running: !Theme.reducedMotion && BridgeClient.sessionError.length === 0
+                    running: splashBusyIndicator.visible && !Theme.reducedMotion
                 }
             }
         }
@@ -62,9 +95,13 @@ Rectangle {
 
         AppBanner {
             Layout.fillWidth: true
-            message: BridgeClient.sessionError
+            // Sanitized summary only: the raw session error (which is also
+            // the banner's accessible description) can expose local paths.
+            message: startupSplashPageRoot.startupErrorMessage
             severity: "error"
             dismissible: false
+            // Announced by the page-level handler above instead.
+            announceOnShow: false
         }
 
         AppButton {

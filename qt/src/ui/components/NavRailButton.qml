@@ -17,8 +17,11 @@ T.Button {
     implicitWidth: 46
     implicitHeight: 46
     focusPolicy: Qt.StrongFocus
-    Accessible.role: Accessible.Button
+    Accessible.role: Accessible.PageTab
     Accessible.name: label
+    Accessible.checkable: true
+    Accessible.checked: isCurrent
+    Accessible.onPressAction: navRailButtonRoot.click()
     onClicked: NavigationState.selectTab(tabIndex)
 
     background: Rectangle {
@@ -27,10 +30,11 @@ T.Button {
                                                                                               navRailButtonRoot.hovered
                                                                                               ? Theme.overlayHover :
                                                                                                 "transparent"))
-        border.color: navRailButtonRoot.activeFocus ? Theme.focusRing : (navRailButtonRoot.isCurrent ? Theme.accent :
-                                                                                                       "transparent")
+        border.color: navRailButtonRoot.visualFocus ? Theme.focusRingColor : (navRailButtonRoot.isCurrent
+                                                                              ? Theme.accent : "transparent")
 
-        border.width: navRailButtonRoot.activeFocus ? 2 : (navRailButtonRoot.isCurrent ? 1 : 0)
+        border.width: navRailButtonRoot.visualFocus ? Theme.focusRingWidth : (navRailButtonRoot.isCurrent
+                                                                              ? Theme.borderWidth : 0)
     }
 
     contentItem: Item {

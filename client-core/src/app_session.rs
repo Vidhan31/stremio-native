@@ -1506,88 +1506,77 @@ impl StreamActionController {
         }
     }
 
-    pub fn copy_stream_link(&self, selection_id: &str) {
-        let rt = Arc::clone(&self.runtime);
-        let playback_selections = Arc::clone(&self.playback_selections);
-        let clipboard = Arc::clone(&self.clipboard);
-        let selection_id = selection_id.to_owned();
-        tokio::spawn(async move {
-            let Ok(model) = rt.model() else {
-                return;
-            };
-            let settings = model.ctx.profile.settings.clone();
-            let streaming_server_url = model.streaming_server.base_url.clone();
-            drop(model);
+    pub fn copy_stream_link(&self, selection_id: &str) -> bool {
+        let Ok(model) = self.runtime.model() else {
+            return false;
+        };
+        let settings = model.ctx.profile.settings.clone();
+        let streaming_server_url = model.streaming_server.base_url.clone();
+        drop(model);
 
-            if let Some((selected, _)) = playback_selections.resolve(&selection_id) {
-                let sdl = stremio_core::deep_links::StreamDeepLinks::from((
-                    &selected.stream,
-                    streaming_server_url.as_ref(),
-                    &settings,
-                ));
-                let link = sdl.external_player.streaming.unwrap_or_else(|| {
-                    match &selected.stream.source {
-                        stremio_core::types::resource::StreamSource::Url { url } => url.to_string(),
-                        stremio_core::types::resource::StreamSource::YouTube { yt_id } => {
-                            format!("https://youtube.com/watch?v={yt_id}")
-                        }
-                        stremio_core::types::resource::StreamSource::Torrent {
-                            info_hash, ..
-                        } => format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash)),
-                        _ => String::new(),
-                    }
-                });
-                if !link.is_empty()
-                    && let Ok(mut cb) = clipboard.lock()
-                    && let Some(cb) = cb.as_mut()
-                {
-                    let _ = cb.set_text(link);
+        let Some((selected, _)) = self.playback_selections.resolve(selection_id) else {
+            return false;
+        };
+        let sdl = stremio_core::deep_links::StreamDeepLinks::from((
+            &selected.stream,
+            streaming_server_url.as_ref(),
+            &settings,
+        ));
+        let link = sdl
+            .external_player
+            .streaming
+            .unwrap_or_else(|| match &selected.stream.source {
+                stremio_core::types::resource::StreamSource::Url { url } => url.to_string(),
+                stremio_core::types::resource::StreamSource::YouTube { yt_id } => {
+                    format!("https://youtube.com/watch?v={yt_id}")
                 }
-            }
-        });
+                stremio_core::types::resource::StreamSource::Torrent { info_hash, .. } => {
+                    format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash))
+                }
+                _ => String::new(),
+            });
+        if link.is_empty() {
+            return false;
+        }
+        self.clipboard
+            .lock()
+            .is_ok_and(|mut cb| cb.as_mut().is_some_and(|cb| cb.set_text(link).is_ok()))
     }
 
-    pub fn copy_magnet_link(&self, selection_id: &str) {
-        let rt = Arc::clone(&self.runtime);
-        let playback_selections = Arc::clone(&self.playback_selections);
-        let clipboard = Arc::clone(&self.clipboard);
-        let ui = self.ui.clone();
-        let selection_id = selection_id.to_owned();
-        tokio::spawn(async move {
-            let Ok(model) = rt.model() else {
-                return;
-            };
-            let settings = model.ctx.profile.settings.clone();
-            let streaming_server_url = model.streaming_server.base_url.clone();
-            drop(model);
+    pub fn copy_magnet_link(&self, selection_id: &str) -> bool {
+        let Ok(model) = self.runtime.model() else {
+            return false;
+        };
+        let settings = model.ctx.profile.settings.clone();
+        let streaming_server_url = model.streaming_server.base_url.clone();
+        drop(model);
 
-            if let Some((selected, _)) = playback_selections.resolve(&selection_id) {
-                let sdl = stremio_core::deep_links::StreamDeepLinks::from((
-                    &selected.stream,
-                    streaming_server_url.as_ref(),
-                    &settings,
-                ));
-                let link =
-                    sdl.external_player
-                        .magnet
-                        .unwrap_or_else(|| match &selected.stream.source {
-                            stremio_core::types::resource::StreamSource::Torrent {
-                                info_hash,
-                                ..
-                            } => format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash)),
-                            _ => String::new(),
-                        });
-                if link.is_empty() {
-                    ui.emit(UiEvent::ErrorMessage(
-                        "No magnet link available for this stream.".to_owned(),
-                    ));
-                } else if let Ok(mut cb) = clipboard.lock()
-                    && let Some(cb) = cb.as_mut()
-                {
-                    let _ = cb.set_text(link);
+        let Some((selected, _)) = self.playback_selections.resolve(selection_id) else {
+            return false;
+        };
+        let sdl = stremio_core::deep_links::StreamDeepLinks::from((
+            &selected.stream,
+            streaming_server_url.as_ref(),
+            &settings,
+        ));
+        let link = sdl
+            .external_player
+            .magnet
+            .unwrap_or_else(|| match &selected.stream.source {
+                stremio_core::types::resource::StreamSource::Torrent { info_hash, .. } => {
+                    format!("magnet:?xt=urn:btih:{}", hex::encode(info_hash))
                 }
-            }
-        });
+                _ => String::new(),
+            });
+        if link.is_empty() {
+            self.ui.emit(UiEvent::ErrorMessage(
+                "No magnet link available for this stream.".to_owned(),
+            ));
+            return false;
+        }
+        self.clipboard
+            .lock()
+            .is_ok_and(|mut cb| cb.as_mut().is_some_and(|cb| cb.set_text(link).is_ok()))
     }
 
     pub fn download_stream(&self, selection_id: &str) {

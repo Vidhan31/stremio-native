@@ -14,6 +14,7 @@
 #include "ThemeHelper.h"
 #include "qt_bridge_cxx/lib.h"
 
+#include <QAccessibilityHints>
 #include <QBuffer>
 #include <QColor>
 #include <QDir>
@@ -29,6 +30,7 @@
 #include <QQuickWindow>
 #include <QScopedPointer>
 #include <QSignalSpy>
+#include <QStyleHints>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -80,6 +82,36 @@ private slots:
         QCOMPARE(helper.cappedLogicalSize(400, 0.5, 512), 400);
         // Degenerate sizes still yield a usable 1px request.
         QCOMPARE(helper.cappedLogicalSize(0, 2.0, 512), 1);
+    }
+
+    void themeHelperMirrorsOsAccessibilityHintsAndAnnouncesSafely() {
+        // Expected values come from the OS hints exposed by Qt, not from
+        // ThemeHelper itself: a hardcoded `false` mirror fails this test
+        // whenever the platform requests reduced motion / high contrast.
+        QVERIFY(QGuiApplication::instance() != nullptr);
+        QVERIFY(QGuiApplication::styleHints() != nullptr);
+        const QAccessibilityHints* hints = QGuiApplication::styleHints()->accessibility();
+        QVERIFY(hints != nullptr);
+
+        stremio::qt::ThemeHelper helper;
+        QCOMPARE(helper.systemReducedMotion(), hints->motionPreference() == Qt::MotionPreference::ReducedMotion);
+        QCOMPARE(helper.systemHighContrast(), hints->contrastPreference() == Qt::ContrastPreference::HighContrast);
+        QCOMPARE(helper.property("systemReducedMotion").toBool(), helper.systemReducedMotion());
+        QCOMPARE(helper.property("systemHighContrast").toBool(), helper.systemHighContrast());
+        QCOMPARE(helper.systemRightToLeft(), QGuiApplication::layoutDirection() == Qt::RightToLeft);
+        QCOMPARE(helper.property("systemRightToLeft").toBool(), helper.systemRightToLeft());
+
+        // announce() must be a safe no-op for null targets and blank
+        // messages. Under the offscreen test platform no screen reader is
+        // active, so delivery itself cannot be observed here; this pins
+        // the no-crash contract QML relies on.
+        QObject announceTarget;
+        helper.announce(nullptr, QStringLiteral("Library updated"));
+        helper.announce(nullptr, QStringLiteral("Library updated"), true);
+        helper.announce(&announceTarget, QString());
+        helper.announce(&announceTarget, QStringLiteral("   "));
+        helper.announce(&announceTarget, QStringLiteral("Library updated"));
+        helper.announce(&announceTarget, QStringLiteral("Library updated"), true);
     }
 
     void imageProviderDecodesScalesAndCancelsSafely() {
