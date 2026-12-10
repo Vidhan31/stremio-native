@@ -816,10 +816,17 @@ bool BridgeClient::withSession(const std::function<void(const stremio::bridge::S
 }
 
 bool BridgeClient::withActiveSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const {
+    if (m_forcedDispatchResultForTest) {
+        return true;
+    }
     if (!m_sessionReady) {
         return false;
     }
     return withSession(action);
+}
+
+void BridgeClient::setForcedDispatchResultForTest(bool result) {
+    m_forcedDispatchResultForTest = result;
 }
 
 bool BridgeClient::copyTextToClipboard(const QString& text) const {

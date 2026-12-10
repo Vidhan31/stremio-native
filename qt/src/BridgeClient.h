@@ -79,6 +79,10 @@ public:
     void cancelImageAsync(std::uint64_t requestId);
     bool withSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
     bool withActiveSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
+    // Test seam: makes withActiveSession report success without a
+    // live Rust session, so dispatch-success paths can be exercised
+    // deterministically in unit tests.
+    void setForcedDispatchResultForTest(bool result);
     bool copyTextToClipboard(const QString& text) const;
 
     void replayProfilesState() const;
@@ -226,6 +230,7 @@ private:
     bool m_loading = true;
     bool m_loadingUiThreadVerified = false;
     bool m_sessionReady = false;
+    bool m_forcedDispatchResultForTest = false;
     bool m_sessionShutDown = false;
     // Guarded by m_impl->sessionMutex: set before startSession emits
     // state signals, so a direct-connected reentrant start/shutdown
