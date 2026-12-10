@@ -648,11 +648,20 @@ fn profile_credential_lock() -> &'static tokio::sync::Mutex<()> {
 async fn delete_profile_secrets(
     store: &dyn credential_store::CredentialStore,
 ) -> Result<(), EnvError> {
-    // Master key first, then auth, attempting both: callers delete the
-    // profile row before this runs, so a failure here only orphans
-    // entries instead of leaving a row bound to missing credentials.
+    // Master key first, then auth, attempting every slot: callers
+    // delete the profile row before this runs, so a failure here only
+    // orphans entries instead of leaving a row bound to missing
+    // credentials. Staged replacements are deleted too (a missing
+    // staged entry is success, like a missing live entry), so no
+    // staged secret from the signed-out profile can be promoted by a
+    // later write.
     let mut first_error: Option<EnvError> = None;
-    for reference in [master_key_vault_reference(), auth_vault_reference()] {
+    for reference in [
+        master_key_vault_reference(),
+        auth_vault_reference(),
+        credential_store::CredentialRef::stremio_master_key_staged(),
+        credential_store::CredentialRef::stremio_auth_account_staged(),
+    ] {
         match store.delete(&reference).await {
             Ok(()) | Err(credential_store::CredentialError::Missing) => {}
             Err(error) => {
@@ -1910,6 +1919,47 @@ mod tests {
                 .is_err(),
             "publish clears the staging slot"
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_profile_secrets_clears_live_and_staged_slots() {
+        use credential_store::{
+            CredentialError, CredentialRef, CredentialStore as _, MemoryCredentialStore,
+            SecretKind, SecretValue,
+        };
+
+        let store = MemoryCredentialStore::default();
+        let references = [
+            super::auth_vault_reference(),
+            super::master_key_vault_reference(),
+            CredentialRef::stremio_auth_account_staged(),
+            CredentialRef::stremio_master_key_staged(),
+        ];
+        for reference in &references {
+            store
+                .put(
+                    reference,
+                    SecretKind::StremioAuth,
+                    SecretValue::new(b"secret".to_vec()),
+                )
+                .await
+                .expect("seed credential slot");
+        }
+
+        super::delete_profile_secrets(&store)
+            .await
+            .expect("delete profile secrets");
+        for reference in &references {
+            assert_eq!(
+                store.get(reference).await,
+                Err(CredentialError::Missing),
+                "{} must be cleared on sign-out",
+                reference.expose_id()
+            );
+        }
+        super::delete_profile_secrets(&store)
+            .await
+            .expect("missing live and staged entries are success");
     }
 
     #[tokio::test]
