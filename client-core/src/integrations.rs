@@ -293,6 +293,36 @@ pub async fn restore_secrets(
     Ok(())
 }
 
+/// The vault reference currently stored on a provider's integration
+/// row, if any. Migrated rows can point at a legacy-scoped reference
+/// that differs from the computed scope reference.
+async fn stored_credential_ref(
+    scope_id: &str,
+    provider: &str,
+) -> Result<Option<CredentialRef>, IntegrationError> {
+    let conn = crate::db::get_conn()
+        .await
+        .map_err(|_| IntegrationError::Database)?;
+    let mut rows = conn
+        .query(
+            "SELECT credential_ref FROM profile_integrations
+              WHERE profile_id = ? AND provider = ?",
+            (scope_id, provider),
+        )
+        .await
+        .map_err(|_| IntegrationError::Database)?;
+    let stored = match rows.next().await.map_err(|_| IntegrationError::Database)? {
+        Some(row) => row
+            .get::<Option<String>>(0)
+            .map_err(|_| IntegrationError::Database)?
+            .map(CredentialRef::new)
+            .transpose()?,
+        None => None,
+    };
+    drop(rows);
+    Ok(stored)
+}
+
 pub async fn configure_debrid(
     scope_id: &str,
     provider: ProviderKind,
@@ -300,6 +330,7 @@ pub async fn configure_debrid(
 ) -> Result<AccountStatus, IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     let reference = debrid_reference(scope_id, provider)?;
+    let replaced_reference = stored_credential_ref(scope_id, provider_db_name(provider)).await?;
     store
         .put(
             &reference,
@@ -318,6 +349,15 @@ pub async fn configure_debrid(
     };
     let metadata = serde_json::to_string(&status).map_err(|_| IntegrationError::Database)?;
     persist_integration(scope_id, provider, true, Some(&reference), &metadata).await?;
+    // The row now points at the scope reference; drop a distinct
+    // migrated reference it replaced so no stale secret survives.
+    if let Some(replaced) = replaced_reference
+        && replaced != reference
+        && let Err(error) = store.delete(&replaced).await
+        && !matches!(error, CredentialError::Missing)
+    {
+        tracing::warn!(%error, "could not delete the replaced debrid credential");
+    }
     Ok(status)
 }
 
@@ -489,7 +529,22 @@ pub async fn disconnect_debrid(
 ) -> Result<(), IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     let reference = debrid_reference(scope_id, provider)?;
-    store.delete(&reference).await?;
+    // Delete the vault entry the row actually references (a migrated
+    // row can point at a legacy-scoped entry) as well as the computed
+    // scope entry, so disconnect cannot orphan the migrated secret.
+    let stored = stored_credential_ref(scope_id, provider_db_name(provider)).await?;
+    if let Some(stored) = stored.as_ref()
+        && stored != &reference
+    {
+        match store.delete(stored).await {
+            Ok(()) | Err(CredentialError::Missing) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    match store.delete(&reference).await {
+        Ok(()) | Err(CredentialError::Missing) => {}
+        Err(error) => return Err(error.into()),
+    }
     debrid::invalidate_availability_cache();
     persist_integration(scope_id, provider, false, Some(&reference), "{}").await?;
     Ok(())

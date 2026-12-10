@@ -20,7 +20,7 @@ const DB_BUSY_TIMEOUT_MS: u64 = 1_000;
 const SHUTDOWN_CHECKPOINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_LOG_ROWS: i64 = 10_000;
 const LOG_CLEANUP_INTERVAL: usize = 64;
-const LATEST_SCHEMA_VERSION: i64 = 4;
+const LATEST_SCHEMA_VERSION: i64 = 5;
 
 #[tracing::instrument(skip(database_path))]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -226,6 +226,7 @@ async fn run_migrations(conn: &mut Connection) -> anyhow::Result<()> {
             2 => migrate_downloads_and_local_media(&transaction).await?,
             3 => migrate_to_single_account_scope(&transaction).await?,
             4 => migrate_profile_settings_scope(&transaction).await?,
+            5 => migrate_legacy_real_debrid_scope(&transaction).await?,
             unsupported => {
                 return Err(anyhow::anyhow!(
                     "no database migration is registered for version {unsupported}"
@@ -395,7 +396,9 @@ async fn migrate_profiles(transaction: &turso::transaction::Transaction<'_>) -> 
 ///   foreign key to `local_profiles`, which a `UserId` scope could
 ///   never satisfy;
 /// - download jobs are device-wide, so their rows are re-keyed to
-///   `"default"` to stay visible after the move.
+///   `"default"` to stay visible after the move;
+/// - enabled Real-Debrid rows are re-keyed to the upstream-user scope
+///   by the v5 migration (their vault references are preserved).
 async fn migrate_to_single_account_scope(
     transaction: &turso::transaction::Transaction<'_>,
 ) -> anyhow::Result<()> {
@@ -488,6 +491,87 @@ async fn migrate_profile_settings_scope(
              SELECT profile_id, key, value FROM profile_settings;
              DROP TABLE profile_settings;
              ALTER TABLE profile_settings_new RENAME TO profile_settings;",
+        )
+        .await?;
+    Ok(())
+}
+
+/// Re-keys enabled legacy Real-Debrid integration rows from the
+/// selected local profile to that profile's upstream-user scope (the
+/// `auth.user.id` in the copied `profile` bucket, or `"default"` for
+/// a guest profile), preserving each row's vault `credential_ref`.
+/// The v3 rebuild above copied `profile_id` verbatim, which the
+/// account-scoped integration lookups can never match. Rows already
+/// keyed by an upstream scope are untouched, so this also repairs
+/// databases that already applied v3.
+async fn migrate_legacy_real_debrid_scope(
+    transaction: &turso::transaction::Transaction<'_>,
+) -> anyhow::Result<()> {
+    let mut rows = transaction
+        .query(
+            "SELECT value FROM app_state WHERE key = 'active_profile_id'",
+            (),
+        )
+        .await?;
+    let legacy_id = match rows.next().await? {
+        Some(row) => Some(row.get::<String>(0)?),
+        None => None,
+    };
+    drop(rows);
+    let legacy_id = if let Some(id) = legacy_id {
+        Some(id)
+    } else {
+        let mut rows = transaction
+            .query(
+                "SELECT id FROM local_profiles ORDER BY created_at, id LIMIT 1",
+                (),
+            )
+            .await?;
+        let oldest = match rows.next().await? {
+            Some(row) => Some(row.get::<String>(0)?),
+            None => None,
+        };
+        drop(rows);
+        oldest
+    };
+    let Some(legacy_id) = legacy_id else {
+        return Ok(());
+    };
+
+    let mut rows = transaction
+        .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
+        .await?;
+    let profile_json = match rows.next().await? {
+        Some(row) => Some(row.get::<String>(0)?),
+        None => None,
+    };
+    drop(rows);
+    let Some(profile_json) = profile_json else {
+        return Ok(());
+    };
+    let destination = serde_json::from_str::<serde_json::Value>(&profile_json)
+        .ok()
+        .and_then(|value| value["auth"]["user"]["id"].as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| crate::profile_scope::DEFAULT_SCOPE.to_owned());
+    if destination == legacy_id {
+        return Ok(());
+    }
+
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO profile_integrations (
+                 profile_id, provider, enabled, credential_ref, metadata_json
+             ) SELECT ?, provider, enabled, credential_ref, metadata_json
+                 FROM profile_integrations
+                WHERE profile_id = ? AND provider = 'debrid:real-debrid' AND enabled = 1",
+            (destination, legacy_id.clone()),
+        )
+        .await?;
+    transaction
+        .execute(
+            "DELETE FROM profile_integrations
+              WHERE profile_id = ? AND provider = 'debrid:real-debrid' AND enabled = 1",
+            [legacy_id],
         )
         .await?;
     Ok(())
@@ -966,7 +1050,9 @@ mod tests {
         )
         .await
         .expect("seed unscoped buckets");
-        for (profile_id, value) in [(active, "active-bucket"), (other, "other-bucket")] {
+        let active_profile_bucket =
+            r#"{"auth":{"user":{"id":"upstream-user-1"},"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#;
+        for (profile_id, value) in [(active, active_profile_bucket), (other, "other-bucket")] {
             conn.execute(
                 "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, 'profile', ?)",
                 (profile_id, value),
@@ -982,6 +1068,16 @@ mod tests {
         )
         .await
         .expect("insert legacy download job");
+        conn.execute(
+            "INSERT INTO profile_integrations (profile_id, provider, enabled, credential_ref, metadata_json)
+             VALUES (?, 'debrid:real-debrid', 1, ?, '{}')",
+            (
+                active,
+                format!("debrid/{active}/real-debrid"),
+            ),
+        )
+        .await
+        .expect("insert legacy Real-Debrid row");
 
         run_migrations(&mut conn)
             .await
@@ -998,7 +1094,7 @@ mod tests {
             .map(|row| row.get::<String>(0).expect("bucket value"));
         assert_eq!(
             copied.as_deref(),
-            Some("active-bucket"),
+            Some(active_profile_bucket),
             "the active profile's scoped bucket replaces the stale unscoped value"
         );
         drop(rows);
@@ -1038,6 +1134,39 @@ mod tests {
             scope.as_deref(),
             Some(crate::profile_scope::DEFAULT_SCOPE),
             "downloads are device-wide after the move"
+        );
+        drop(rows);
+
+        let mut rows = conn
+            .query(
+                "SELECT profile_id, credential_ref FROM profile_integrations \
+                 WHERE provider = 'debrid:real-debrid'",
+                (),
+            )
+            .await
+            .expect("query Real-Debrid row");
+        let migrated = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| {
+                (
+                    row.get::<String>(0).expect("migrated scope"),
+                    row.get::<String>(1).expect("preserved credential ref"),
+                )
+            })
+            .expect("Real-Debrid row survives the migration");
+        assert_eq!(
+            migrated,
+            (
+                "upstream-user-1".to_owned(),
+                format!("debrid/{active}/real-debrid")
+            ),
+            "enabled Real-Debrid rows move to the upstream-user scope keeping their vault reference"
+        );
+        assert!(
+            rows.next().await.expect("next row").is_none(),
+            "the legacy-scoped Real-Debrid row is gone"
         );
         drop(rows);
 
