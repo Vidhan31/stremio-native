@@ -58,6 +58,10 @@ quint64 ProfilePickerController::lastSubmittedOperationId() const {
     return m_lastSubmittedOperationId;
 }
 
+quint64 ProfilePickerController::completedOperationId() const {
+    return m_completedManagerOperationId;
+}
+
 QString ProfilePickerController::selectedProfileId() const {
     return m_selectedProfileId;
 }
@@ -310,8 +314,17 @@ void ProfilePickerController::handlePickerState(bool open, const QString& error)
 
 void ProfilePickerController::handleManagerCompleted() {
     // Terminal success acknowledgment for the submitted operation:
-    // only now is its pending ID retired.
+    // only now is its pending ID retired. The completed operation
+    // is exposed to QML (property and signal) so the view resets
+    // its form from this acknowledgment, not from an unrelated
+    // profiles snapshot.
+    const quint64 completedOperationId = m_pendingManagerOperationId;
     clearPendingManagerOperation();
+    if (completedOperationId != 0) {
+        m_completedManagerOperationId = completedOperationId;
+        emit managerOperationChanged();
+        emit managerOperationCompleted(completedOperationId);
+    }
     setLoading(false);
 }
 

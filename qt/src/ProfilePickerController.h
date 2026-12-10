@@ -27,6 +27,7 @@ class ProfilePickerController final : public QObject {
     Q_PROPERTY(bool managerIsWarning READ managerIsWarning NOTIFY managerMessageChanged FINAL)
     Q_PROPERTY(quint64 managerMessageOperationId READ managerMessageOperationId NOTIFY managerMessageChanged FINAL)
     Q_PROPERTY(quint64 lastSubmittedOperationId READ lastSubmittedOperationId NOTIFY managerOperationChanged FINAL)
+    Q_PROPERTY(quint64 completedOperationId READ completedOperationId NOTIFY managerOperationChanged FINAL)
     Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY profilesChanged FINAL)
     Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY profilesChanged FINAL)
     Q_PROPERTY(QString activeProfileName READ activeProfileName NOTIFY profilesChanged FINAL)
@@ -51,6 +52,7 @@ public:
     bool managerIsWarning() const;
     quint64 managerMessageOperationId() const;
     quint64 lastSubmittedOperationId() const;
+    quint64 completedOperationId() const;
     QString selectedProfileId() const;
     QString selectedProfileName() const;
     QString activeProfileName() const;
@@ -81,6 +83,7 @@ signals:
     void profilesChanged();
     void managerMessageChanged();
     void managerOperationChanged();
+    void managerOperationCompleted(quint64 operationId);
 
 private:
     quint64 beginManagerOperation();
@@ -112,6 +115,7 @@ private:
     quint64 m_pendingManagerOperationId = 0;
     quint64 m_managerMessageOperationId = 0;
     quint64 m_lastSubmittedOperationId = 0;
+    quint64 m_completedManagerOperationId = 0;
 };
 
 } // namespace stremio::qt

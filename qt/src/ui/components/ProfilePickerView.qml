@@ -154,11 +154,12 @@ Rectangle {
             }
         }
 
-        function onProfilesChanged(): void {
-            // A submitted create/update/delete lands as a fresh cloud
-            // profile snapshot; return to the picker list.
-            if (profilePickerViewRoot.activeManagerOperationId !== 0 && (profilePickerViewRoot.mode === "create"
-                                                                         || profilePickerViewRoot.mode === "edit")) {
+        function onManagerOperationCompleted(operationId: double): void {
+            // The submitted operation's own success acknowledgment
+            // resets the matching form; a profiles snapshot alone
+            // (which arrives for many reasons) never signals success.
+            if (operationId !== 0 && operationId === profilePickerViewRoot.activeManagerOperationId && (
+                        profilePickerViewRoot.mode === "create" || profilePickerViewRoot.mode === "edit")) {
                 profilePickerViewRoot.resetToPick();
             }
         }

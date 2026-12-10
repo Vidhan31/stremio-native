@@ -1259,13 +1259,19 @@ private slots:
         QCOMPARE(picker.managerMessage(), QStringLiteral("Could not delete profile: offline"));
         QCOMPARE(picker.managerMessageOperationId(), deleteOperationId);
 
-        // The success acknowledgment also settles a pending operation.
+        // The success acknowledgment also settles a pending operation
+        // and exposes the completed operation to QML.
+        QSignalSpy completedSpy(&picker, &stremio::qt::ProfilePickerController::managerOperationCompleted);
         picker.deleteProfile(QStringLiteral("sub-2"));
         QVERIFY(picker.loading());
-        QVERIFY(picker.lastSubmittedOperationId() != 0);
+        const quint64 completedOperationId = picker.lastSubmittedOperationId();
+        QVERIFY(completedOperationId != 0);
         emit bridge.profileManagerOperationCompleted();
         QVERIFY(!picker.loading());
         QCOMPARE(picker.lastSubmittedOperationId(), quint64 {0});
+        QCOMPARE(picker.completedOperationId(), completedOperationId);
+        QCOMPARE(completedSpy.count(), 1);
+        QCOMPARE(completedSpy.at(0).at(0).toULongLong(), static_cast<qulonglong>(completedOperationId));
 
         // Closing the picker retires the pending operation too,
         // mirroring the Rust claim consumed by close_profiles_manager.
