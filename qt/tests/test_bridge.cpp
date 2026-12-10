@@ -1202,34 +1202,80 @@ private slots:
     }
 
     void profileManagerFailureClearsLoadingAndSurfacesError() {
+        QTemporaryDir dataHome;
+        QVERIFY(dataHome.isValid());
+        const QString isolatedRoot = dataHome.filePath(QStringLiteral("stremio-native"));
+        QVERIFY(qputenv("STREMIO_DATA_DIR", isolatedRoot.toUtf8()));
+        QVERIFY(qputenv("XDG_DATA_HOME", dataHome.path().toUtf8()));
+
         stremio::qt::BridgeClient bridge;
-        stremio::qt::ProfilePickerController picker(&bridge);
+        bridge.startSession();
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.sessionReady(), 20000);
+        QVERIFY2(bridge.sessionError().isEmpty(), qPrintable(bridge.sessionError()));
 
-        emit bridge.profilePickerStateUpdated(true, QString());
-        QVERIFY(picker.open());
+        {
+            stremio::qt::ProfilePickerController picker(&bridge);
 
-        // A failed create/update/delete arrives as a manager message: it
-        // must clear the loading state left by the submitted operation and
-        // show the error in the picker instead of spinning forever.
-        picker.createProfile(QStringLiteral("Kids"), true, QString(), true, 0, QString());
-        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not create profile: name too short"));
-        QVERIFY(!picker.loading());
-        QCOMPARE(picker.managerMessage(), QStringLiteral("Could not create profile: name too short"));
-        QVERIFY(!picker.managerIsSuccess());
-        QCOMPARE(picker.managerMessageOperationId(), quint64 {0});
-        QCOMPARE(picker.lastSubmittedOperationId(), quint64 {0});
+            emit bridge.profilePickerStateUpdated(true, QString());
+            QVERIFY(picker.open());
 
-        // The pending operation was settled, so a retry is accepted and
-        // its failure surfaces the same way.
-        picker.updateProfile(QStringLiteral("sub-2"), QStringLiteral("Kids"), QString(), true, true, 0, QString());
-        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not update profile: offline"));
-        QVERIFY(!picker.loading());
-        QCOMPARE(picker.managerMessage(), QStringLiteral("Could not update profile: offline"));
+            // Dispatch against the active session: the operation stays
+            // pending (loading, nonzero submitted id) until its own
+            // completion or error arrives. An unrelated profile
+            // snapshot settles the spinner but not the pending ID.
+            picker.createProfile(QStringLiteral("Kids"), true, QString(), true, 0, QString());
+            QVERIFY(picker.loading());
+            const quint64 createOperationId = picker.lastSubmittedOperationId();
+            QVERIFY(createOperationId != 0);
 
-        picker.deleteProfile(QStringLiteral("sub-2"));
-        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not delete profile: offline"));
-        QVERIFY(!picker.loading());
-        QCOMPARE(picker.managerMessage(), QStringLiteral("Could not delete profile: offline"));
+            stremio::qt::CloudProfilesState snapshot;
+            snapshot.isMasterAccount = true;
+            snapshot.canManageProfiles = true;
+            emit bridge.cloudProfilesUpdated(snapshot);
+            QCOMPARE(picker.lastSubmittedOperationId(), createOperationId);
+
+            // A failed create/update/delete arrives as a manager message: it
+            // must clear the loading state left by the submitted operation and
+            // show the error in the picker instead of spinning forever.
+            emit bridge.profileManagerMessageReceived(QStringLiteral("Could not create profile: name too short"));
+            QVERIFY(!picker.loading());
+            QCOMPARE(picker.managerMessage(), QStringLiteral("Could not create profile: name too short"));
+            QVERIFY(!picker.managerIsSuccess());
+            QCOMPARE(picker.managerMessageOperationId(), createOperationId);
+
+            // The pending operation was settled, so a retry is accepted and
+            // stays pending until its failure surfaces the same way.
+            picker.updateProfile(QStringLiteral("sub-2"), QStringLiteral("Kids"), QString(), true, true, 0, QString());
+            QVERIFY(picker.loading());
+            const quint64 updateOperationId = picker.lastSubmittedOperationId();
+            QVERIFY(updateOperationId != 0);
+            QVERIFY(updateOperationId != createOperationId);
+            emit bridge.profileManagerMessageReceived(QStringLiteral("Could not update profile: offline"));
+            QVERIFY(!picker.loading());
+            QCOMPARE(picker.managerMessage(), QStringLiteral("Could not update profile: offline"));
+            QCOMPARE(picker.managerMessageOperationId(), updateOperationId);
+
+            picker.deleteProfile(QStringLiteral("sub-2"));
+            QVERIFY(picker.loading());
+            const quint64 deleteOperationId = picker.lastSubmittedOperationId();
+            QVERIFY(deleteOperationId != 0);
+            QVERIFY(deleteOperationId != updateOperationId);
+            emit bridge.profileManagerMessageReceived(QStringLiteral("Could not delete profile: offline"));
+            QVERIFY(!picker.loading());
+            QCOMPARE(picker.managerMessage(), QStringLiteral("Could not delete profile: offline"));
+            QCOMPARE(picker.managerMessageOperationId(), deleteOperationId);
+
+            // The success acknowledgment also settles a pending operation.
+            picker.deleteProfile(QStringLiteral("sub-2"));
+            QVERIFY(picker.loading());
+            QVERIFY(picker.lastSubmittedOperationId() != 0);
+            emit bridge.profileManagerOperationCompleted();
+            QVERIFY(!picker.loading());
+            QCOMPARE(picker.lastSubmittedOperationId(), quint64 {0});
+        }
+
+        bridge.shutdownSession();
+        QVERIFY(bridge.sessionShutDown());
     }
 };
 
