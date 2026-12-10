@@ -19,7 +19,8 @@ struct ImageResultData;
 struct LibrarySyncData;
 struct NavigationStateData;
 struct PlayerOpeningData;
-struct ProfileItem;
+struct CloudProfileItem;
+struct CloudProfilesData;
 struct RatingsData;
 struct SearchResultsSyncData;
 struct SearchSuggestionData;
@@ -35,7 +36,8 @@ void on_profile_switched_cleanup(std::size_t receiver);
 void on_images_refreshed(std::size_t receiver, rust::Slice<const rust::String> urls);
 void on_select_tab(std::size_t receiver, std::int32_t tab);
 
-void on_local_profiles_updated(std::size_t receiver, rust::Slice<const ProfileItem> profiles, rust::Str selected_id);
+void on_cloud_profiles_updated(std::size_t receiver, const CloudProfilesData& data);
+void on_addon_permissions_changed(std::size_t receiver, bool addons_locked, bool can_manage_addons);
 void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error);
 void on_profile_manager_message(std::size_t receiver, rust::Str message);
 

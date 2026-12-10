@@ -16,7 +16,7 @@ ProfilePickerController::ProfilePickerController(BridgeClient* bridge, QObject* 
     , m_bridge(bridge)
     , m_profilesModel(new ProfileListModel(this)) {
     if (m_bridge != nullptr) {
-        connect(m_bridge, &BridgeClient::localProfilesUpdated, this, &ProfilePickerController::handleProfilesUpdated);
+        connect(m_bridge, &BridgeClient::cloudProfilesUpdated, this, &ProfilePickerController::handleProfilesUpdated);
         connect(m_bridge, &BridgeClient::profilePickerStateUpdated, this, &ProfilePickerController::handlePickerState);
         connect(m_bridge, &BridgeClient::profileManagerMessageReceived, this,
                 &ProfilePickerController::handleManagerMessage);
@@ -64,6 +64,30 @@ QString ProfilePickerController::selectedProfileName() const {
     return m_selectedProfileName;
 }
 
+bool ProfilePickerController::isMasterAccount() const {
+    return m_isMasterAccount;
+}
+
+bool ProfilePickerController::canManageProfiles() const {
+    return m_canManageProfiles;
+}
+
+quint32 ProfilePickerController::maxProfiles() const {
+    return m_maxProfiles;
+}
+
+QString ProfilePickerController::activeProfileId() const {
+    return m_selectedProfileId;
+}
+
+bool ProfilePickerController::addonsLocked() const {
+    return m_addonsLocked;
+}
+
+bool ProfilePickerController::canManageAddons() const {
+    return m_canManageAddons;
+}
+
 ProfileListModel* ProfilePickerController::profiles() const {
     return m_profilesModel;
 }
@@ -102,34 +126,41 @@ void ProfilePickerController::selectProfile(const QString& profileId, const QStr
         [&idUtf8, &pinUtf8](const auto& session) { session.select_profile(toRustStr(idUtf8), toRustStr(pinUtf8)); });
 }
 
-void ProfilePickerController::createProfile(const QString& name, const QString& role, const QString& profilePin,
-                                            const QString& ownerPin) {
+void ProfilePickerController::selectProfileForEdit(const QString& profileId) {
+    if (m_bridge.isNull()) {
+        return;
+    }
+    const QByteArray idUtf8 = profileId.toUtf8();
+    m_bridge->withSession([&idUtf8](const auto& session) { session.select_profile_for_edit(toRustStr(idUtf8)); });
+}
+
+void ProfilePickerController::createProfile(const QString& name, bool cloneAddons, const QString& pin,
+                                            bool canManageAddons, int avatar, const QString& gravatarHash) {
     const quint64 operationId = beginManagerOperation();
     if (operationId == 0) {
         return;
     }
     clearManagerMessage();
     const QByteArray nameUtf8 = name.toUtf8();
-    const QByteArray roleUtf8 = role.toUtf8();
-    const QByteArray pinUtf8 = profilePin.toUtf8();
-    const QByteArray ownerPinUtf8 = ownerPin.toUtf8();
+    const QByteArray pinUtf8 = pin.toUtf8();
+    const QByteArray gravatarUtf8 = gravatarHash.toUtf8();
     if (!m_bridge->withActiveSession([&](const auto& session) {
-            session.create_profile(toRustStr(nameUtf8), toRustStr(roleUtf8), toRustStr(pinUtf8),
-                                   toRustStr(ownerPinUtf8));
+            session.create_profile(toRustStr(nameUtf8), cloneAddons, toRustStr(pinUtf8), canManageAddons, avatar,
+                                   toRustStr(gravatarUtf8));
         })) {
         clearPendingManagerOperation();
     }
 }
 
-void ProfilePickerController::updateProfile(const QString& profileId, const QString& name, const QString& role,
-                                            const QString& newPin, bool clearPin, const QString& ownerPin) {
+void ProfilePickerController::updateProfile(const QString& profileId, const QString& name, const QString& pin,
+                                            bool canManageAddons, int avatar, const QString& gravatarHash) {
     const quint64 operationId = beginManagerOperation();
     if (operationId == 0) {
         return;
     }
     clearManagerMessage();
     static const QRegularExpression validPin(QStringLiteral("\\A[0-9]{4,12}\\z"));
-    if (!clearPin && !newPin.isEmpty() && !validPin.match(newPin).hasMatch()) {
+    if (!pin.isEmpty() && !validPin.match(pin).hasMatch()) {
         m_managerMessage = tr("PIN must contain between 4 and 12 digits");
         m_managerIsSuccess = false;
         m_managerMessageOperationId = 0;
@@ -139,27 +170,24 @@ void ProfilePickerController::updateProfile(const QString& profileId, const QStr
     }
     const QByteArray idUtf8 = profileId.toUtf8();
     const QByteArray nameUtf8 = name.toUtf8();
-    const QByteArray roleUtf8 = role.toUtf8();
-    const QByteArray pinUtf8 = newPin.toUtf8();
-    const QByteArray ownerPinUtf8 = ownerPin.toUtf8();
+    const QByteArray pinUtf8 = pin.toUtf8();
+    const QByteArray gravatarUtf8 = gravatarHash.toUtf8();
     if (!m_bridge->withActiveSession([&](const auto& session) {
-            session.update_profile(toRustStr(idUtf8), toRustStr(nameUtf8), toRustStr(roleUtf8), toRustStr(pinUtf8),
-                                   clearPin, toRustStr(ownerPinUtf8));
+            session.update_profile(toRustStr(idUtf8), toRustStr(nameUtf8), toRustStr(pinUtf8), canManageAddons, avatar,
+                                   toRustStr(gravatarUtf8));
         })) {
         clearPendingManagerOperation();
     }
 }
 
-void ProfilePickerController::deleteProfile(const QString& profileId, const QString& ownerPin) {
+void ProfilePickerController::deleteProfile(const QString& profileId) {
     const quint64 operationId = beginManagerOperation();
     if (operationId == 0) {
         return;
     }
     clearManagerMessage();
     const QByteArray idUtf8 = profileId.toUtf8();
-    const QByteArray ownerPinUtf8 = ownerPin.toUtf8();
-    if (!m_bridge->withActiveSession(
-            [&](const auto& session) { session.delete_profile(toRustStr(idUtf8), toRustStr(ownerPinUtf8)); })) {
+    if (!m_bridge->withActiveSession([&](const auto& session) { session.delete_profile(toRustStr(idUtf8)); })) {
         clearPendingManagerOperation();
     }
 }
@@ -203,13 +231,16 @@ void ProfilePickerController::clearPendingManagerOperation() {
     emit managerOperationChanged();
 }
 
-void ProfilePickerController::handleProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId) {
-    m_profilesModel->setProfiles(profiles);
-    if (!selectedId.isEmpty()) {
-        m_selectedProfileId = selectedId;
-    }
+void ProfilePickerController::handleProfilesUpdated(const CloudProfilesState& state) {
+    m_profilesModel->setProfiles(state.profiles);
+    m_isMasterAccount = state.isMasterAccount;
+    m_canManageProfiles = state.canManageProfiles;
+    m_maxProfiles = state.maxProfiles;
+    m_addonsLocked = state.addonsLocked;
+    m_canManageAddons = state.canManageAddons;
+    m_selectedProfileId = state.activeProfileId;
     m_selectedProfileName.clear();
-    for (const auto& entry : profiles) {
+    for (const auto& entry : state.profiles) {
         if (entry.id == m_selectedProfileId) {
             m_selectedProfileName = entry.name;
             break;
@@ -228,9 +259,8 @@ void ProfilePickerController::handlePickerState(bool open, const QString& error)
 }
 
 void ProfilePickerController::handleManagerMessage(const QString& message) {
-    const bool isWarning = message.startsWith(QLatin1String("Profile deleted, but"));
-    const bool isSuccess = message == QLatin1String("Profile created") || message == QLatin1String("Profile updated") ||
-                           message.startsWith(QLatin1String("Profile deleted"));
+    const bool isWarning = false;
+    const bool isSuccess = false;
     const quint64 operationId = message.isEmpty() ? 0 : std::exchange(m_pendingManagerOperationId, 0);
     if (m_managerMessage == message && m_managerIsSuccess == isSuccess && m_managerIsWarning == isWarning &&
         m_managerMessageOperationId == operationId) {

@@ -19,10 +19,14 @@ public:
     enum Role {
         ProfileIdRole = Qt::UserRole + 1,
         NameRole,
-        AvatarRole,
         AvatarLetterRole,
-        RoleNameRole,
         HasPinRole,
+        CanManageAddonsRole,
+        LockedRole,
+        AvatarRole,
+        GravatarRole,
+        IsMasterRole,
+        SelectedRole,
     };
     Q_ENUM(Role)
 

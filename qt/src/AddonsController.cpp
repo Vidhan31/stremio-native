@@ -50,6 +50,8 @@ AddonsController::AddonsController(BridgeClient* bridge, QObject* parent)
                 &AddonsController::handleCommunityAddonsUnavailable);
         connect(m_bridge, &BridgeClient::communityAdultUnlocked, this, &AddonsController::handleCommunityAdultUnlocked);
         connect(m_bridge, &BridgeClient::profileSwitchedCleanup, this, &AddonsController::handleProfileSwitchedCleanup);
+        connect(m_bridge, &BridgeClient::addonPermissionsUpdated, this,
+                &AddonsController::handleAddonPermissionsUpdated);
         m_bridge->replayAddonsState();
     }
 }
@@ -111,8 +113,20 @@ bool AddonsController::hasNextPage() const {
 }
 
 bool AddonsController::canReorder() const {
-    return m_activeSource == QStringLiteral("Installed") && m_activeType == QStringLiteral("All") &&
-           m_searchQuery.trimmed().isEmpty();
+    return canMutateAddons() && m_activeSource == QStringLiteral("Installed") &&
+           m_activeType == QStringLiteral("All") && m_searchQuery.trimmed().isEmpty();
+}
+
+bool AddonsController::addonsLocked() const {
+    return m_addonsLocked;
+}
+
+bool AddonsController::canManageAddons() const {
+    return m_canManageAddons;
+}
+
+bool AddonsController::canMutateAddons() const {
+    return !m_addonsLocked && m_canManageAddons;
 }
 
 bool AddonsController::communityLoading() const {
@@ -550,6 +564,15 @@ void AddonsController::handleCommunityAdultUnlocked() {
     m_communityAppendPending = false;
     m_communityLoading = true;
     emit communityStateChanged();
+}
+
+void AddonsController::handleAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons) {
+    if (m_addonsLocked == addonsLocked && m_canManageAddons == canManageAddons) {
+        return;
+    }
+    m_addonsLocked = addonsLocked;
+    m_canManageAddons = canManageAddons;
+    emit addonsChanged();
 }
 
 void AddonsController::handleProfileSwitchedCleanup() {

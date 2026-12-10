@@ -102,7 +102,8 @@ signals:
     void showWindowRequested();
 
     // Forwarded Rust events consumed by focused controllers/models.
-    void localProfilesUpdated(const QVector<stremio::qt::ProfileEntry>& profiles, const QString& selectedId);
+    void cloudProfilesUpdated(const stremio::qt::CloudProfilesState& state);
+    void addonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
     void profilePickerStateUpdated(bool open, const QString& error);
     void profileManagerMessageReceived(const QString& message);
     void profileSwitchedCleanup();
@@ -166,7 +167,8 @@ private:
     void handleRustServerStatus(const QString& url, const QString& status);
     void handleRustProfileSwitchedCleanup();
     void handleRustSelectTab(int tab);
-    void handleRustLocalProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId);
+    void handleRustCloudProfilesUpdated(const CloudProfilesState& state);
+    void handleRustAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
     void handleRustProfilePickerState(bool open, const QString& error);
     void handleRustProfileManagerMessage(const QString& message);
     void handleRustAuthUpdated(const AuthState& state);

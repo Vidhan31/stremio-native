@@ -320,7 +320,6 @@ pub struct AddonsController {
     navigation: NavigationController,
     ui: UiHandle,
     ui_state: Arc<AppUiState>,
-    switch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl_opaque_debug!(AddonsController);
@@ -332,15 +331,25 @@ impl AddonsController {
         navigation: NavigationController,
         ui: UiHandle,
         ui_state: Arc<AppUiState>,
-        switch_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> Self {
         Self {
             runtime,
             navigation,
             ui,
             ui_state,
-            switch_lock,
         }
+    }
+
+    /// Whether the active profile may currently mutate add-ons.
+    /// Upstream gates this on `addons_locked` and the profile's
+    /// `can_manage_addons` permission; the UI mirrors the same flags
+    /// via `UiEvent::AddonPermissionsUpdated`.
+    fn mutations_allowed(&self) -> bool {
+        self.runtime.model().map_or(true, |model| {
+            crate::models::profiles_manager::can_mutate_addons(
+                &crate::models::profiles_manager::project_snapshot(&model),
+            )
+        })
     }
 
     pub fn load_persisted_order(&self) {
@@ -405,6 +414,12 @@ impl AddonsController {
     }
 
     pub fn install_addon(&self, manifest_url: String) {
+        if !self.mutations_allowed() {
+            self.ui.emit(UiEvent::ErrorMessage(
+                "This profile cannot manage add-ons.".to_owned(),
+            ));
+            return;
+        }
         self.ui.emit(UiEvent::Loading(true));
         let rt = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
@@ -448,6 +463,12 @@ impl AddonsController {
     }
 
     pub fn uninstall_addon(&self, transport_url: String) {
+        if !self.mutations_allowed() {
+            self.ui.emit(UiEvent::ErrorMessage(
+                "This profile cannot manage add-ons.".to_owned(),
+            ));
+            return;
+        }
         self.ui.emit(UiEvent::Loading(true));
         let rt = Arc::clone(&self.runtime);
         let ui = self.ui.clone();
@@ -474,10 +495,10 @@ impl AddonsController {
     }
 
     pub fn reorder_addon(&self, from: i32, to: i32) {
-        let Ok(_switch_guard) = self.switch_lock.try_lock() else {
-            tracing::debug!("ignoring addon reorder while profile switch is in progress");
+        if !self.mutations_allowed() {
+            tracing::debug!("ignoring addon reorder while add-on mutations are not permitted");
             return;
-        };
+        }
         let Some((mut profile, remote_addons)) = self
             .runtime
             .model()

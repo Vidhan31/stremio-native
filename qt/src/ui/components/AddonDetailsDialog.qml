@@ -350,7 +350,9 @@ T.Popup {
                 variant: AddonsController.detailsIsInstalled ? "danger" : "primary"
                 Accessible.defaultButton: true
                 KeyNavigation.tab: closeAddonButton
-                enabled: !AddonsController.detailsIsInstalled || !AddonsController.detailsProtectedAddon
+                enabled: (AddonsController.detailsConfigurationRequired && !AddonsController.detailsIsInstalled) || (
+                             AddonsController.canMutateAddons && (!AddonsController.detailsIsInstalled ||
+                                                                  !AddonsController.detailsProtectedAddon))
                 text: AddonsController.detailsIsInstalled ? qsTr("Uninstall") : (
                                                                 AddonsController.detailsConfigurationRequired ? qsTr(
                                                                                                                     "Configure") :

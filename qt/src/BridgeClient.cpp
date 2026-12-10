@@ -230,10 +230,13 @@ struct CallbackAccess {
         postToReceiver(receiver, [tab](BridgeClient* client) { client->handleRustSelectTab(tab); });
     }
 
-    static void onLocalProfiles(std::size_t receiver, const QVector<ProfileEntry>& profiles,
-                                const QString& selectedId) {
-        postToReceiver(receiver, [profiles, selectedId](BridgeClient* client) {
-            client->handleRustLocalProfilesUpdated(profiles, selectedId);
+    static void onCloudProfiles(std::size_t receiver, const CloudProfilesState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustCloudProfilesUpdated(state); });
+    }
+
+    static void onAddonPermissions(std::size_t receiver, bool addonsLocked, bool canManageAddons) {
+        postToReceiver(receiver, [addonsLocked, canManageAddons](BridgeClient* client) {
+            client->handleRustAddonPermissionsUpdated(addonsLocked, canManageAddons);
         });
     }
 
@@ -449,8 +452,7 @@ struct BridgeClient::Impl {
     std::optional<rust::Box<stremio::bridge::SessionHandle>> session;
     std::optional<float> pendingLogicalWidth;
 
-    std::optional<QVector<ProfileEntry>> lastProfiles;
-    QString lastSelectedProfileId;
+    std::optional<CloudProfilesState> lastProfiles;
     std::optional<std::pair<bool, QString>> lastPickerState;
     std::optional<AuthState> lastAuth;
     std::optional<NavigationSnapshotState> lastNav;
@@ -827,8 +829,7 @@ bool BridgeClient::copyTextToClipboard(const QString& text) const {
 
 void BridgeClient::replayProfilesState() const {
     if (m_impl->lastProfiles.has_value()) {
-        emit const_cast<BridgeClient*>(this)->localProfilesUpdated(*m_impl->lastProfiles,
-                                                                   m_impl->lastSelectedProfileId);
+        emit const_cast<BridgeClient*>(this)->cloudProfilesUpdated(*m_impl->lastProfiles);
     }
     if (m_impl->lastPickerState.has_value()) {
         emit const_cast<BridgeClient*>(this)->profilePickerStateUpdated(m_impl->lastPickerState->first,
@@ -981,10 +982,13 @@ void BridgeClient::handleRustSelectTab(int tab) {
     emit selectTabRequested(tab);
 }
 
-void BridgeClient::handleRustLocalProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId) {
-    m_impl->lastProfiles = profiles;
-    m_impl->lastSelectedProfileId = selectedId;
-    emit localProfilesUpdated(profiles, selectedId);
+void BridgeClient::handleRustCloudProfilesUpdated(const CloudProfilesState& state) {
+    m_impl->lastProfiles = state;
+    emit cloudProfilesUpdated(state);
+}
+
+void BridgeClient::handleRustAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons) {
+    emit addonPermissionsUpdated(addonsLocked, canManageAddons);
 }
 
 void BridgeClient::handleRustProfilePickerState(bool open, const QString& error) {
@@ -1270,19 +1274,33 @@ void on_select_tab(std::size_t receiver, std::int32_t tab) {
     stremio::qt::CallbackAccess::onSelectTab(receiver, tab);
 }
 
-void on_local_profiles_updated(std::size_t receiver, rust::Slice<const ProfileItem> profiles, rust::Str selected_id) {
-    QVector<stremio::qt::ProfileEntry> converted;
-    converted.reserve(static_cast<qsizetype>(profiles.size()));
-    for (const auto& item : profiles) {
-        converted.append(stremio::qt::ProfileEntry {
+void on_cloud_profiles_updated(std::size_t receiver, const CloudProfilesData& data) {
+    stremio::qt::CloudProfilesState state;
+    state.profiles.reserve(static_cast<qsizetype>(data.profiles.size()));
+    for (const auto& item : data.profiles) {
+        state.profiles.append(stremio::qt::ProfileEntry {
             .id = stremio::qt::toQString(item.id),
             .name = stremio::qt::toQString(item.name),
-            .avatar = stremio::qt::toQString(item.avatar),
-            .role = stremio::qt::toQString(item.role),
             .hasPin = item.has_pin,
+            .canManageAddons = item.can_manage_addons,
+            .locked = item.locked,
+            .avatar = item.avatar,
+            .gravatar = stremio::qt::toQString(item.gravatar),
+            .isMaster = item.is_master,
+            .selected = item.selected,
         });
     }
-    stremio::qt::CallbackAccess::onLocalProfiles(receiver, converted, stremio::qt::toQString(selected_id));
+    state.isMasterAccount = data.is_master_account;
+    state.canManageProfiles = data.can_manage_profiles;
+    state.maxProfiles = data.max_profiles;
+    state.activeProfileId = stremio::qt::toQString(data.active_profile_id);
+    state.addonsLocked = data.addons_locked;
+    state.canManageAddons = data.can_manage_addons;
+    stremio::qt::CallbackAccess::onCloudProfiles(receiver, state);
+}
+
+void on_addon_permissions_changed(std::size_t receiver, bool addons_locked, bool can_manage_addons) {
+    stremio::qt::CallbackAccess::onAddonPermissions(receiver, addons_locked, can_manage_addons);
 }
 
 void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error) {

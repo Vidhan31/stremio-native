@@ -13,9 +13,23 @@ namespace stremio::qt {
 struct ProfileEntry {
     QString id;
     QString name;
-    QString avatar;
-    QString role;
     bool hasPin = false;
+    bool canManageAddons = true;
+    bool locked = false;
+    int avatar = 0;
+    QString gravatar;
+    bool isMaster = false;
+    bool selected = false;
+};
+
+struct CloudProfilesState {
+    QVector<ProfileEntry> profiles;
+    bool isMasterAccount = false;
+    bool canManageProfiles = false;
+    quint32 maxProfiles = 0;
+    QString activeProfileId;
+    bool addonsLocked = false;
+    bool canManageAddons = true;
 };
 
 struct AuthState {

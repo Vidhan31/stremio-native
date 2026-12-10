@@ -10,7 +10,7 @@ pub fn install(store: Arc<dyn CredentialStore>) {
     let _ = STORE.set(store);
 }
 
-pub struct PreparedScope {
+struct PreparedScope {
     scope_id: String,
     key: Vec<u8>,
 }
@@ -25,7 +25,7 @@ impl std::fmt::Debug for PreparedScope {
     }
 }
 
-pub async fn prepare_scope(
+async fn prepare_scope(
     scope_id: &str,
     legacy_tidb_key: Option<String>,
 ) -> Result<PreparedScope, CredentialError> {
@@ -59,7 +59,7 @@ pub async fn prepare_scope(
     })
 }
 
-pub fn commit_prepared_scope(prepared: PreparedScope) {
+fn commit_prepared_scope(prepared: PreparedScope) {
     replace_cached_secret(prepared.key);
     *ACTIVE_SCOPE
         .write()
@@ -116,19 +116,6 @@ pub fn has_tidb_api_key() -> bool {
         .is_empty()
 }
 
-pub fn clear_session_secrets() {
-    replace_cached_secret(Vec::new());
-}
-
-pub async fn delete_scope_credentials(scope_id: &str) -> Result<(), CredentialError> {
-    let reference = tidb_reference(scope_id)?;
-    let store = STORE.get().ok_or(CredentialError::Unavailable)?;
-    match store.delete(&reference).await {
-        Ok(()) | Err(CredentialError::Missing) => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 fn replace_cached_secret(value: Vec<u8>) {
     let mut cached = TIDB_API_KEY
         .write()
@@ -137,7 +124,7 @@ fn replace_cached_secret(value: Vec<u8>) {
     *cached = value;
 }
 
-pub fn tidb_reference(scope_id: &str) -> Result<CredentialRef, CredentialError> {
+fn tidb_reference(scope_id: &str) -> Result<CredentialRef, CredentialError> {
     CredentialRef::new(format!("provider/{scope_id}/theintrodb"))
 }
 

@@ -20,7 +20,7 @@ const DB_BUSY_TIMEOUT_MS: u64 = 1_000;
 const SHUTDOWN_CHECKPOINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_LOG_ROWS: i64 = 10_000;
 const LOG_CLEANUP_INTERVAL: usize = 64;
-const LATEST_SCHEMA_VERSION: i64 = 3;
+const LATEST_SCHEMA_VERSION: i64 = 4;
 
 #[tracing::instrument(skip(database_path))]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -225,6 +225,7 @@ async fn run_migrations(conn: &mut Connection) -> anyhow::Result<()> {
             1 => migrate_profiles(&transaction).await?,
             2 => migrate_downloads_and_local_media(&transaction).await?,
             3 => migrate_to_single_account_scope(&transaction).await?,
+            4 => migrate_profile_settings_scope(&transaction).await?,
             unsupported => {
                 return Err(anyhow::anyhow!(
                     "no database migration is registered for version {unsupported}"
@@ -465,6 +466,30 @@ async fn migrate_to_single_account_scope(
     Ok(())
 }
 
+/// Rebuilds `profile_settings` without the `local_profiles` foreign
+/// key: desktop per-account settings are now keyed by the plain
+/// upstream scope string (active `UserId`, or `"default"`), which has
+/// no row in the legacy local-profiles table.
+async fn migrate_profile_settings_scope(
+    transaction: &turso::transaction::Transaction<'_>,
+) -> anyhow::Result<()> {
+    transaction
+        .execute_batch(
+            "CREATE TABLE profile_settings_new (
+                 profile_id TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 PRIMARY KEY(profile_id, key)
+             );
+             INSERT OR IGNORE INTO profile_settings_new (profile_id, key, value)
+             SELECT profile_id, key, value FROM profile_settings;
+             DROP TABLE profile_settings;
+             ALTER TABLE profile_settings_new RENAME TO profile_settings;",
+        )
+        .await?;
+    Ok(())
+}
+
 async fn run_startup_maintenance() -> anyhow::Result<()> {
     let conn = get_conn().await?;
     // The active image pipeline uses the bounded memory and filesystem caches.
@@ -581,6 +606,53 @@ pub async fn set_settings(values: &[(&str, &str)]) -> anyhow::Result<()> {
             .await?;
     }
     transaction.commit().await?;
+    Ok(())
+}
+
+// === Per-account settings helpers ===
+//
+// Desktop-only settings that follow the signed-in account (theme
+// manifest, home layout, ranking preferences). `scope_id` is the
+// plain upstream scope string from `crate::profile_scope` (active
+// `UserId`, or `"default"` when logged out), stored in the legacy
+// `profile_settings.profile_id` column without a foreign key.
+
+/// Reads one per-account setting, if present.
+pub async fn get_profile_setting(scope_id: &str, key: &str) -> anyhow::Result<Option<String>> {
+    let conn = get_conn().await?;
+    let mut rows = conn
+        .query(
+            "SELECT value FROM profile_settings WHERE profile_id = ? AND key = ?",
+            (scope_id, key),
+        )
+        .await?;
+    let value = match rows.next().await? {
+        Some(row) => Some(row.get::<String>(0)?),
+        None => None,
+    };
+    Ok(value)
+}
+
+/// Writes one per-account setting.
+pub async fn set_profile_setting(scope_id: &str, key: &str, value: &str) -> anyhow::Result<()> {
+    let conn = get_conn().await?;
+    conn.execute(
+        "INSERT INTO profile_settings(profile_id, key, value) VALUES (?, ?, ?)
+         ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value",
+        (scope_id, key, value),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Deletes one per-account setting, if present.
+pub async fn delete_profile_setting(scope_id: &str, key: &str) -> anyhow::Result<()> {
+    let conn = get_conn().await?;
+    conn.execute(
+        "DELETE FROM profile_settings WHERE profile_id = ? AND key = ?",
+        (scope_id, key),
+    )
+    .await?;
     Ok(())
 }
 

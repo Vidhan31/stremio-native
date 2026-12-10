@@ -9,15 +9,12 @@ use std::{
     hash::{Hash, Hasher},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use stremio_core::types::{
-    api::AuthRequest,
-    profile::{AuthKey, UID},
-};
+use stremio_core::types::{api::AuthRequest, profile::AuthKey};
 
 #[derive(Debug)]
 pub struct AppUiState {
@@ -27,57 +24,7 @@ pub struct AppUiState {
     addon_details_open: AtomicBool,
     guest_mode: AtomicBool,
     profile_addons_sync: Mutex<ProfileAddonsSyncState>,
-    profile_generation: AtomicU64,
     auth: Mutex<AuthState>,
-    /// All phases of the profile-switch refresh barrier under one
-    /// lock (pending ticket, switch started but ticket not yet
-    /// created, failed-switch restoration running), so
-    /// `switch_barrier_active` reads one consistent snapshot and
-    /// refresh admission can be coordinated with the same state: a
-    /// handoff between phases (e.g. marker cleared as the ticket is
-    /// installed) must never read as "no barrier".
-    switch_barrier: Mutex<SwitchBarrierState>,
-    /// Serializes storage-scope and prepared-secrets commits between
-    /// profile selection and failed-switch rollback. The generation
-    /// is rechecked while holding it, so a rollback that read its
-    /// target before a newer selection armed cannot clobber the new
-    /// selection's scope or secrets after the fact.
-    profile_transition: Mutex<()>,
-    /// Generation whose auth projection must not be cached yet because
-    /// core still shows the outgoing profile after the generation
-    /// advanced. Set immediately before advancing, cleared when the
-    /// switch resolves (ticket consumed or guest logout confirmed).
-    auth_projection_barrier: Mutex<Option<u64>>,
-    /// Local profile whose account core last successfully installed.
-    /// This is the rollback target for a failed switch: the persisted
-    /// active profile can already point at a profile whose pull is
-    /// still pending (or has failed), whose account was never installed.
-    last_installed_profile_id: Mutex<Option<String>>,
-    /// Tokenless (guest) profile selected but not yet confirmed by
-    /// core's logout, with the generation that selected it. Consumed
-    /// when the logout lands, which is when that profile's account
-    /// (the guest default) becomes the installed one.
-    pending_guest_install: Mutex<Option<(u64, String)>>,
-    /// Guest logout owed for a tokenless selection, by generation.
-    /// Dispatched only once no switch pull is in flight and no
-    /// cancelled auth attempt is running: core would otherwise
-    /// accept a superseded explicit-token pull's result after the
-    /// logout and install the wrong account under the guest scope.
-    pending_guest_logout: Mutex<Option<u64>>,
-    /// Rollback deferred until core's own logout (scheduled on an
-    /// expired-token switch failure) has landed, by generation.
-    /// Restoring the previous scope earlier would let that logout's
-    /// guest-profile write overwrite the restored profile.
-    pending_deferred_restore: Mutex<Option<(String, u64)>>,
-    /// Failed-switch rollback that could not finish reconciling the
-    /// persisted selection/secrets with the restored scope, by
-    /// generation. Kept (with the switch barrier's restore marker)
-    /// until a recovery retry succeeds, so account work stays gated
-    /// against the mismatched state meanwhile.
-    failed_profile_restore: Mutex<Option<(String, u64)>>,
-    /// Serializes whole profile selections against rollback
-    /// persisted-selection writes. Shared with `ProfileController`.
-    profile_switch_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     user_pull: Mutex<UserPullState>,
     last_sync_started: Mutex<Option<Instant>>,
     local_search: Mutex<LocalSearchQueryState>,
@@ -301,101 +248,24 @@ struct AuthState {
     /// core: dispatch the logout only once that attempt settles, so core
     /// cannot consume its late result as an identical retry's.
     logout_on_settle: bool,
-    /// Generation for which a logout was already dispatched by the
-    /// cancelled attempt's settle handler. Keyed by generation (which
-    /// advances on every profile selection) so a logout dispatched
-    /// for an earlier selection/account can never satisfy a later
-    /// selection's guest logout or a later account's explicit
-    /// sign-out. Lets a caller racing that settlement tell "already
-    /// logged out for my generation" apart from "settled without a
-    /// logout for me".
-    logout_dispatched_on_settle: Option<u64>,
+    /// A logout was already dispatched by the cancelled attempt's
+    /// settle handler. Lets a caller racing that settlement tell
+    /// "already logged out" apart from "settled without a logout".
+    logout_dispatched_on_settle: bool,
     next_attempt_id: u64,
 }
 
-#[derive(Debug)]
-struct PostUserPullSync {
-    generation: u64,
-    uid: UID,
-    /// Local profile that was active before the switch, so a failed switch
-    /// can restore its storage scope before any refresh is dispatched
-    /// against the still-installed outgoing account.
-    previous_profile_id: Option<String>,
-}
-
-/// Phases of the profile-switch refresh barrier, kept under one lock
-/// so the barrier always reads as one state across handoffs between
-/// phases (see the `switch_barrier` field).
-#[derive(Debug, Default)]
-struct SwitchBarrierState {
-    /// Deferred library/notification sync ticket of the in-flight
-    /// profile switch.
-    ticket: Option<PostUserPullSync>,
-    /// Generation of a switch that started (persisted selection and
-    /// storage scope already changing) but whose ticket has not been
-    /// created yet — or, for a tokenless selection, whose guest
-    /// logout core has not confirmed yet. Covers the windows in
-    /// which a manual refresh must not dispatch against the outgoing
-    /// account under the target scope.
-    pending: Option<u64>,
-    /// Generation whose failed-switch scope restoration is still
-    /// running; manual refreshes stay retained until it finishes.
-    restore: Option<u64>,
-    /// Predecessor state captured when the current `pending`
-    /// generation was armed, so a successor whose persisted-selection
-    /// write fails before committing can hand ownership back to the
-    /// predecessor switch (whose ticket/pending marker it displaced)
-    /// instead of orphaning it.
-    arm_rollback: Option<SwitchArmRollback>,
-}
-
-#[derive(Debug)]
-struct SwitchArmRollback {
-    generation: u64,
-    predecessor_generation: u64,
-    predecessor_pending: Option<u64>,
-    predecessor_auth_barrier: Option<u64>,
-}
-
-impl SwitchBarrierState {
-    fn is_active(&self, current_generation: u64) -> bool {
-        // A restore marker from a superseded generation no longer
-        // owns the barrier (a newer selection armed since); the
-        // newer pending marker/ticket keeps it active on its own.
-        self.ticket.is_some() || self.pending.is_some() || self.restore == Some(current_generation)
-    }
-}
-
-/// Which user pull currently owns the single in-flight slot. Core reports
-/// completions with only an account UID (success) or the still-installed
-/// profile's UID (failure), so overlapping pulls cannot be told apart by
-/// their completions; serializing dispatch keeps each completion correlated
-/// with the pull that owns it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum UserPullKind {
-    /// Tokenless refresh pull against the installed profile.
-    Refresh,
-    /// Profile-switch pull carrying the target profile's token. The
-    /// profile id names the account this pull installs on success, so a
-    /// superseded success can update the newer ticket's rollback target.
-    Switch { generation: u64, profile_id: String },
-}
-
-/// A profile-switch pull deferred until the in-flight pull completes.
-#[derive(Debug)]
-struct QueuedSwitchUserPull {
-    token: AuthKey,
-    generation: u64,
-    profile_id: String,
-}
-
+/// Refresh user-pull slot state. Core reports completions with only
+/// an account UID (success) or the still-installed profile's UID
+/// (failure), so overlapping pulls cannot be told apart; serializing
+/// dispatch keeps each completion correlated with its pull.
 #[derive(Debug, Default)]
 struct UserPullState {
-    in_flight: Option<UserPullKind>,
-    queued_switch: Option<QueuedSwitchUserPull>,
+    /// A tokenless refresh pull is currently in flight.
+    refresh_in_flight: bool,
     /// A manual refresh retained while a pull was in flight. Kept under
-    /// this lock (not a separate atomic) so the claim-or-queue decision
-    /// in `try_claim_refresh_user_pull` is atomic with the slot release
+    /// this lock so the claim-or-queue decision in
+    /// `try_claim_refresh_user_pull` is atomic with the slot release
     /// in the consume paths: a request either queues here before the
     /// release drain, or claims the freed slot afterwards.
     pending_sync: bool,
@@ -404,41 +274,8 @@ struct UserPullState {
 /// Outcome of consuming one user-pull completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserPullCompletion {
-    /// `Some` only when the completion belonged to the current profile
-    /// switch's pull and consumed its ticket; the inner value is the
-    /// ticket's account UID.
-    pub resolved_switch_uid: Option<UID>,
-    /// A switch pull deferred behind this one, now claimed; the caller
-    /// dispatches it.
-    pub queued_switch_token: Option<AuthKey>,
     /// The completed pull was a tokenless refresh.
     pub completed_refresh: bool,
-    /// Local profile active before the resolved switch. Set only when the
-    /// completion consumed the pending switch ticket, so a failure handler
-    /// can restore that profile's scope before dispatching a refresh.
-    pub previous_profile_id: Option<String>,
-    /// Generation of the resolved switch ticket, paired with
-    /// `previous_profile_id` so a delayed restore cannot clobber a newer
-    /// switch that has already advanced the generation.
-    pub resolved_switch_generation: Option<u64>,
-}
-
-/// Takes the queued switch pull (if any) and claims it as the next
-/// in-flight pull, but only when it still belongs to the current
-/// profile selection. A token queued for a superseded selection (a
-/// newer profile, tokenless guest included, was selected after it
-/// queued) is discarded unclaimed, so no handoff can dispatch a stale
-/// token and install an account the user has moved away from.
-fn take_queued_switch_pull(state: &mut UserPullState, current_generation: u64) -> Option<AuthKey> {
-    let queued = state.queued_switch.take()?;
-    if queued.generation != current_generation {
-        return None;
-    }
-    state.in_flight = Some(UserPullKind::Switch {
-        generation: queued.generation,
-        profile_id: queued.profile_id,
-    });
-    Some(queued.token)
 }
 
 impl Default for AppUiState {
@@ -457,17 +294,7 @@ impl AppUiState {
             addon_details_open: AtomicBool::new(false),
             guest_mode: AtomicBool::new(false),
             profile_addons_sync: Mutex::new(ProfileAddonsSyncState::default()),
-            profile_generation: AtomicU64::new(0),
             auth: Mutex::new(AuthState::default()),
-            switch_barrier: Mutex::new(SwitchBarrierState::default()),
-            profile_transition: Mutex::new(()),
-            auth_projection_barrier: Mutex::new(None),
-            last_installed_profile_id: Mutex::new(None),
-            pending_guest_install: Mutex::new(None),
-            pending_guest_logout: Mutex::new(None),
-            pending_deferred_restore: Mutex::new(None),
-            failed_profile_restore: Mutex::new(None),
-            profile_switch_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             user_pull: Mutex::new(UserPullState::default()),
             last_sync_started: Mutex::new(None),
             local_search: Mutex::new(LocalSearchQueryState::default()),
@@ -873,898 +700,53 @@ impl AppUiState {
             .pull_completed
     }
 
-    pub fn advance_profile_generation(&self) -> u64 {
-        self.profile_generation.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    /// Starts a profile switch's barrier before the persisted
-    /// selection or storage scope changes: arms the auth-projection
-    /// barrier, advances the generation, and marks the switch pending
-    /// so manual refreshes stay retained from this moment until the
-    /// switch resolves (ticket created/consumed, tokenless selection,
-    /// failure release, or rollback finishing). Returns the new
-    /// generation, which the switch ticket must reuse.
-    pub fn arm_switch_barrier(&self) -> u64 {
-        let predecessor_generation = self.profile_generation();
-        let predecessor_auth_barrier = *self
-            .auth_projection_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.begin_auth_projection_barrier();
-        let generation = self.advance_profile_generation();
-        {
-            let mut barrier = self
-                .switch_barrier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            barrier.arm_rollback = Some(SwitchArmRollback {
-                generation,
-                predecessor_generation,
-                predecessor_pending: barrier.pending,
-                predecessor_auth_barrier,
-            });
-            barrier.pending = Some(generation);
-        }
-        // A failed-switch restore owed by an older generation is
-        // superseded by this selection: its retry target must not be
-        // replayed against the new profile.
-        self.clear_failed_profile_restore_for_other_generation(generation);
-        generation
-    }
-
-    /// Commits an armed switch barrier once its persisted selection
-    /// succeeded: the predecessor state captured at arm time is no
-    /// longer restorable (the successor now owns the barrier).
-    pub fn commit_switch_arm(&self, generation: u64) {
-        let mut barrier = self
-            .switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if barrier
-            .arm_rollback
-            .as_ref()
-            .is_some_and(|rollback| rollback.generation == generation)
-        {
-            barrier.arm_rollback = None;
-        }
-    }
-
-    /// Rolls back an armed-but-uncommitted switch barrier after its
-    /// persisted-selection write failed, handing ownership back to
-    /// the predecessor switch: generation, pending marker, and auth
-    /// projection barrier return to their pre-arm values so the
-    /// predecessor's ticket can still complete (or fail and roll
-    /// back) normally. Returns `false` when the arm already
-    /// committed (or a newer selection superseded it), in which case
-    /// nothing was restored. Selections are serialized by the switch
-    /// lock, so no newer arm can interleave with this rollback.
-    pub fn rollback_failed_switch_arm(&self, generation: u64) -> bool {
-        let snapshot = {
-            let mut barrier = self
-                .switch_barrier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(rollback) = barrier.arm_rollback.as_ref() else {
-                return false;
-            };
-            if rollback.generation != generation || barrier.pending != Some(generation) {
-                return false;
-            }
-            if self.profile_generation() != generation {
-                return false;
-            }
-            let snapshot = barrier.arm_rollback.take().expect("checked above");
-            barrier.pending = snapshot.predecessor_pending;
-            snapshot
-        };
-        self.profile_generation
-            .store(snapshot.predecessor_generation, Ordering::SeqCst);
-        {
-            let mut barrier = self
-                .auth_projection_barrier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *barrier == Some(generation) {
-                *barrier = snapshot.predecessor_auth_barrier;
-            }
-        }
-        true
-    }
-
-    /// Releases the switch-pending marker without a ticket (failed
-    /// switch startup before the ticket existed), but only when the
-    /// marker still belongs to `generation`: a selection that failed
-    /// before arming must not clear a newer switch's barrier.
-    pub fn release_switch_pending_for(&self, generation: u64) {
-        self.clear_switch_pending_for(generation);
-    }
-
-    fn clear_switch_pending_for(&self, generation: u64) {
-        let mut barrier = self
-            .switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if barrier.pending == Some(generation) {
-            barrier.pending = None;
-        }
-    }
-
-    /// Arms the auth-projection barrier for the next generation. Must be
-    /// called immediately before [`Self::advance_profile_generation`] on
-    /// a profile switch, even when no auth attempt is pending: a queued
-    /// pre-switch model update processed after the advance would
-    /// otherwise cache the outgoing profile's email/avatar under the new
-    /// generation and suppress the target profile's identical projection.
-    pub fn begin_auth_projection_barrier(&self) {
-        let next = self.profile_generation() + 1;
-        *self
-            .auth_projection_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
-    }
-
-    /// Whether auth projections for the current generation must not be
-    /// cached yet (see [`Self::begin_auth_projection_barrier`]).
-    #[must_use]
-    pub fn auth_projection_barrier_active(&self) -> bool {
-        let barrier = self
-            .auth_projection_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *barrier == Some(self.profile_generation())
-    }
-
-    /// Clears the barrier when the current generation's switch resolves
-    /// without a ticket (guest logout confirmed).
-    pub fn end_auth_projection_barrier_current(&self) {
-        let mut barrier = self
-            .auth_projection_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *barrier == Some(self.profile_generation()) {
-            *barrier = None;
-        }
-    }
-
-    /// Clears the auth-projection barrier only when it belongs to
-    /// `generation` (failed switch startup released its own barrier
-    /// without touching a newer switch's).
-    pub fn end_auth_projection_barrier_for(&self, generation: u64) {
-        let mut barrier = self
-            .auth_projection_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *barrier == Some(generation) {
-            *barrier = None;
-        }
-    }
-
-    #[must_use]
-    pub fn profile_generation(&self) -> u64 {
-        self.profile_generation.load(Ordering::Acquire)
-    }
-
-    /// Records `profile_id` as the local profile whose account core has
-    /// installed. Used at startup (the persisted profile's account is
-    /// what core loaded) and whenever an install is observed.
-    pub fn note_profile_installed(&self, profile_id: &str) {
-        *self
-            .last_installed_profile_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(profile_id.to_owned());
-    }
-
-    fn last_installed_profile_id(&self) -> Option<String> {
-        self.last_installed_profile_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Defers library/notification sync until the pulled account is installed.
-    ///
-    /// The rollback target is the last successfully installed profile,
-    /// not the most recently persisted selection: while B's pull is
-    /// pending A is still installed, so a switch to C keeps A as the
-    /// target even though B is already persisted; if B's superseded
-    /// pull then installs, [`Self::consume_user_pull_success`] advances
-    /// both the tracker and this ticket's target to B. The pending
-    /// ticket's own target is inherited next (it encodes the same
-    /// installed account), and `previous_profile_id` (the persisted
-    /// selection before this switch) is only the fallback for when no
-    /// install has been observed yet, in which case it also seeds the
-    /// tracker.
-    pub fn begin_post_user_pull_sync(
-        &self,
-        generation: u64,
-        uid: UID,
-        previous_profile_id: Option<String>,
-    ) {
-        // Read the tracker and write the ticket under the same lock
-        // acquisition, so a superseded pull installing concurrently
-        // either lands before (tracker already advanced) or after
-        // (its completion path updates this ticket's target).
-        let (installed, resolved) = {
-            let mut barrier = self
-                .switch_barrier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let installed = self.last_installed_profile_id();
-            let inherited = barrier
-                .ticket
-                .as_ref()
-                .and_then(|ticket| ticket.previous_profile_id.clone());
-            let resolved = installed.clone().or(inherited).or(previous_profile_id);
-            barrier.ticket = Some(PostUserPullSync {
-                generation,
-                uid,
-                previous_profile_id: resolved.clone(),
-            });
-            // The ticket now owns the switch barrier for this
-            // generation. Clearing the pending marker in the same
-            // locked transition keeps the barrier continuously
-            // active across the handoff.
-            if barrier.pending == Some(generation) {
-                barrier.pending = None;
-            }
-            (installed, resolved)
-        };
-        if installed.is_none()
-            && let Some(seeded) = resolved
-        {
-            // Seed only if still absent: a real install observed in
-            // the meantime wins over this fallback.
-            let mut tracker = self
-                .last_installed_profile_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if tracker.is_none() {
-                *tracker = Some(seeded);
-            }
-        }
-    }
-
-    /// Retires the pending switch ticket when a newer selection has
-    /// superseded it. Only a ticket from an older generation is
-    /// dropped: a ticket belonging to the current generation (a newer
-    /// switch that already took over) is left untouched, so a delayed
-    /// retirement cannot clear it.
-    pub fn retire_superseded_post_user_pull_sync(&self) {
-        let current = self.profile_generation();
-        let mut barrier = self
-            .switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if barrier
-            .ticket
-            .as_ref()
-            .is_some_and(|ticket| ticket.generation != current)
-        {
-            barrier.ticket = None;
-        }
-    }
-
-    /// Starts a tokenless (guest) profile selection: retires the
-    /// superseded switch ticket immediately (no pull will ever resolve
-    /// it, and leaving it would hold the switch barrier forever) and
-    /// remembers the selected profile so its install can be recorded
-    /// when core confirms the logout (see
-    /// [`Self::note_guest_profile_installed`]).
-    ///
-    /// The switch-pending barrier marker is deliberately NOT cleared
-    /// here: no ticket will own this generation's barrier, so it
-    /// stays active until the guest install is confirmed on logout.
-    /// Clearing it early would let a manual refresh dispatch against
-    /// the outgoing account while the guest storage scope is already
-    /// active (worst when the logout is deferred behind a cancelled
-    /// login that has not settled yet).
-    pub fn begin_tokenless_profile_selection(&self, profile_id: &str) {
-        self.retire_superseded_post_user_pull_sync();
-        *self
-            .pending_guest_install
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((self.profile_generation(), profile_id.to_owned()));
-    }
-
-    /// Records the tokenless profile's install on core's logout
-    /// confirmation: it becomes the last installed profile, and a
-    /// newer switch ticket pending since (selected before the logout
-    /// landed) gets it as its rollback target, since core processes
-    /// the logout before that switch's pull.
-    pub fn note_guest_profile_installed(&self) {
-        let pending_guest = self
-            .pending_guest_install
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some((guest_generation, profile_id)) = pending_guest else {
-            return;
-        };
-        self.note_profile_installed(&profile_id);
-        let mut barrier = self
-            .switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ticket) = barrier.ticket.as_mut()
-            && ticket.generation != guest_generation
-        {
-            ticket.previous_profile_id = Some(profile_id);
-        }
-        // The guest install also releases this selection's pending
-        // barrier marker (a newer switch's marker/ticket, if any,
-        // keeps the barrier active on its own).
-        if barrier.pending == Some(guest_generation) {
-            barrier.pending = None;
-        }
-    }
-
-    /// The lock serializing whole profile selections (shared with
-    /// `ProfileController`).
-    #[must_use]
-    pub fn profile_switch_lock(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-        std::sync::Arc::clone(&self.profile_switch_lock)
-    }
-
-    /// The transition lock guarding storage-scope/secrets commits;
-    /// refresh admission (`dispatch_sync_now_actions`) holds it
-    /// across claim + dispatch so admission and scope changes are
-    /// serialized against each other.
-    pub fn profile_transition_lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.profile_transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Records the guest logout owed for a tokenless selection.
-    pub fn store_pending_guest_logout(&self, generation: u64) {
-        *self
-            .pending_guest_logout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(generation);
-    }
-
-    /// Drops a pending guest logout (its logout was dispatched by
-    /// another path).
-    pub fn clear_pending_guest_logout(&self) {
-        *self
-            .pending_guest_logout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    /// Drops the pending guest logout only when it still belongs to
-    /// `generation`: a delayed clear for an older selection must not
-    /// erase a newer selection's pending logout.
-    pub fn clear_pending_guest_logout_for(&self, generation: u64) {
-        let mut pending = self
-            .pending_guest_logout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *pending == Some(generation) {
-            *pending = None;
-        }
-    }
-
-    #[must_use]
-    pub fn guest_logout_pending(&self) -> bool {
-        self.pending_guest_logout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-    }
-
-    /// The generation owning the pending guest logout, if any.
-    #[must_use]
-    pub fn pending_guest_logout_generation(&self) -> Option<u64> {
-        *self
-            .pending_guest_logout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Dispatches the pending guest logout when it may dispatch now,
-    /// as one operation ordered against profile selection and
-    /// switch-pull admission: the pending generation, the current
-    /// generation, the switch-pull slot, and the cancelled-auth
-    /// state are all validated while holding the pending-logout and
-    /// user-pull locks, and `dispatch` runs under those same locks,
-    /// so a newer selection cannot store its own pending logout or
-    /// claim the pull slot between validation and dispatch. (Lock
-    /// order: pending guest logout, then user pull, then auth.)
-    /// A superseded pending logout is dropped under the same guard
-    /// that observed it.
-    pub fn dispatch_pending_guest_logout_if_ready(&self, dispatch: impl FnOnce()) -> bool {
-        let mut pending = self
-            .pending_guest_logout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.profile_generation();
-        match *pending {
-            Some(generation) if generation == current => {}
-            Some(_) => {
-                *pending = None;
-                return false;
-            }
-            None => return false,
-        }
-        let state = self
-            .user_pull
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(state.in_flight, Some(UserPullKind::Switch { .. })) {
-            return false;
-        }
-        if self.has_cancelled_auth() {
-            return false;
-        }
-        dispatch();
-        *pending = None;
-        true
-    }
-
-    /// Takes the pending guest logout when it may dispatch now (see
-    /// [`Self::dispatch_pending_guest_logout_if_ready`]).
-    pub fn take_pending_guest_logout_if_ready(&self) -> bool {
-        self.dispatch_pending_guest_logout_if_ready(|| {})
-    }
-
-    /// Defers a failed switch's rollback until core's logout lands.
-    pub fn store_pending_deferred_restore(&self, profile_id: String, generation: u64) {
-        *self
-            .pending_deferred_restore
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((profile_id, generation));
-    }
-
-    /// Takes a deferred rollback, if any.
-    pub fn take_pending_deferred_restore(&self) -> Option<(String, u64)> {
-        self.pending_deferred_restore
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-
-    /// Records a failed-switch rollback that did not finish
-    /// reconciling: its retry target stays owed until a recovery
-    /// retry succeeds (see [`Self::take_failed_profile_restore`]).
-    pub fn store_failed_profile_restore(&self, profile_id: String, generation: u64) {
-        *self
-            .failed_profile_restore
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((profile_id, generation));
-    }
-
-    /// Takes the failed-restore retry target, if any, for a recovery
-    /// retry (manual Refresh). A target from a superseded generation
-    /// is discarded: a newer selection owns reconciliation now.
-    pub fn take_failed_profile_restore(&self) -> Option<(String, u64)> {
-        let taken = self
-            .failed_profile_restore
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        taken.filter(|(_, generation)| *generation == self.profile_generation())
-    }
-
-    /// Whether a failed restore for `profile_id` is still owed under
-    /// `generation` (re-selecting the already-persisted profile must
-    /// retry reconciliation instead of taking the no-op branch).
-    #[must_use]
-    pub fn failed_profile_restore_matches(&self, profile_id: &str, generation: u64) -> bool {
-        self.failed_profile_restore
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|(id, stored_gen)| id == profile_id && *stored_gen == generation)
-    }
-
-    fn clear_failed_profile_restore_for_other_generation(&self, generation: u64) {
-        let mut failed = self
-            .failed_profile_restore
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if failed
-            .as_ref()
-            .is_some_and(|(_, stored_gen)| *stored_gen != generation)
-        {
-            *failed = None;
-        }
-    }
-
-    /// Commits a freshly selected profile's prepared secrets under
-    /// the profile-transition lock, serializing against rollback
-    /// writes (see `profile_transition`). Storage itself is no longer
-    /// scoped per local profile: upstream core storage is a single
-    /// account scope.
-    pub fn commit_prepared_scope(&self, prepared: crate::secure_settings::PreparedScope) {
-        let _guard = self
-            .profile_transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::secure_settings::commit_prepared_scope(prepared);
-    }
-
-    /// Commits a rollback's prepared secrets only if `generation` is
-    /// still current, checked under the transition lock together with
-    /// the writes. Returns `false` when superseded meanwhile.
-    pub fn commit_restored_scope_if_current(
-        &self,
-        generation: u64,
-        prepared: crate::secure_settings::PreparedScope,
-    ) -> bool {
-        let _guard = self
-            .profile_transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.profile_generation() != generation {
-            return false;
-        }
-        crate::secure_settings::commit_prepared_scope(prepared);
-        true
-    }
-
-    #[must_use]
-    pub fn post_user_pull_sync_pending(&self) -> bool {
-        self.switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ticket
-            .is_some()
-    }
-
-    /// Marks a failed switch's scope restoration as running for
-    /// `generation`, keeping manual refreshes retained (see
-    /// [`Self::switch_barrier_active`]) until it finishes.
-    pub fn begin_profile_restore(&self, generation: u64) {
-        self.switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .restore = Some(generation);
-    }
-
-    /// Clears the restoration marker for `generation` when it finishes.
-    pub fn end_profile_restore(&self, generation: u64) {
-        let mut barrier = self
-            .switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if barrier.restore == Some(generation) {
-            barrier.restore = None;
-        }
-    }
-
-    /// Whether a profile switch (or its failed-switch restoration) is
-    /// still resolving, so a manual refresh must be retained rather than
-    /// dispatched against a mismatched account/storage scope. Reads
-    /// all barrier phases under their one lock, so a handoff between
-    /// phases never reads as inactive.
-    #[must_use]
-    pub fn switch_barrier_active(&self) -> bool {
-        self.switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_active(self.profile_generation())
-    }
-
-    /// Returns true exactly once for the pending profile switch's pull.
-    ///
-    /// A success for a different account does not consume the ticket. Refresh
-    /// pulls are additionally serialized away while a ticket is pending (see
-    /// `WindowController::sync_now`), which covers local profiles that share
-    /// an account and therefore cannot be told apart by UID alone.
-    pub fn take_post_user_pull_sync(&self, uid: &UID) -> bool {
-        let mut barrier = self
-            .switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(ticket) = barrier.ticket.as_ref() else {
-            return false;
-        };
-        if ticket.generation != self.profile_generation() {
-            barrier.ticket = None;
-            return false;
-        }
-        if ticket.uid.is_some() && ticket.uid != *uid {
-            return false;
-        }
-        let generation = ticket.generation;
-        barrier.ticket = None;
-        let mut barrier = self
-            .auth_projection_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *barrier == Some(generation) {
-            *barrier = None;
-        }
-        true
-    }
-
-    /// Failure counterpart of [`Self::take_post_user_pull_sync`].
-    ///
-    /// A failed pull reports the account still installed in core rather than
-    /// the pull's target, so it cannot be correlated by UID; serialization of
-    /// refresh pulls while a ticket is pending is what keeps unrelated
-    /// failures from consuming it.
-    pub fn take_post_user_pull_sync_on_failure(&self) -> Option<UID> {
-        let ticket = self
-            .switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ticket
-            .take();
-        ticket
-            .filter(|ticket| ticket.generation == self.profile_generation())
-            .map(|ticket| ticket.uid)
-    }
-
-    /// Claims the single in-flight slot for a tokenless refresh pull.
-    /// When a pull is already in flight the refresh is retained as
-    /// pending in the same locked decision, so the queueing cannot be
-    /// overtaken by the in-flight pull's completion releasing the slot
-    /// and draining the (not yet queued) request. A request arriving
-    /// after that release instead claims the now-free slot directly.
-    /// Returns `true` when the caller may dispatch now, so at most one
-    /// user pull is ever outstanding.
-    ///
-    /// Admission is also coordinated with the switch barrier: while
-    /// a switch (or its restoration) owns the barrier, the refresh
-    /// is retained instead of claimed. The barrier is read under
-    /// the user-pull lock (lock order: user-pull, then switch
-    /// barrier — the same order the completion paths use), so a
-    /// switch arming between a caller's barrier check and this
-    /// claim cannot slip a refresh dispatch past it.
+    /// Claims the single in-flight slot for a refresh pull. When a pull
+    /// is already in flight the request is retained (`pending_sync`)
+    /// for the event loop to replay on completion.
     pub fn try_claim_refresh_user_pull(&self) -> bool {
         let mut state = self
             .user_pull
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.switch_barrier_active() {
+        if state.refresh_in_flight {
             state.pending_sync = true;
             return false;
         }
-        if state.in_flight.is_some() {
-            state.pending_sync = true;
-            return false;
-        }
-        state.in_flight = Some(UserPullKind::Refresh);
-        true
-    }
-
-    /// Claims the single in-flight slot for a profile-switch pull. When a
-    /// pull is already in flight (e.g. a refresh started before the switch)
-    /// the switch is queued instead and the caller must not dispatch yet;
-    /// the event loop dispatches it once the in-flight completion is
-    /// consumed, keeping completions correlated with their pull.
-    pub fn try_claim_switch_user_pull(
-        &self,
-        token: AuthKey,
-        generation: u64,
-        profile_id: &str,
-    ) -> bool {
-        self.claim_switch_user_pull_and_dispatch(token, generation, profile_id, || {})
-    }
-
-    /// Claims the switch pull and runs `dispatch` under the user-pull
-    /// lock, binding claim and dispatch to the same profile
-    /// transition: ownership (`generation` still current) is
-    /// revalidated at claim time — including when the slot is free,
-    /// so a delayed task racing a newer selection cannot send a
-    /// stale profile's token under the newer scope — and dispatch
-    /// happens before any newer selection can claim the slot.
-    /// Returns `true` when the pull was claimed and dispatched; a
-    /// stale generation is rejected without claiming or queuing.
-    pub fn claim_switch_user_pull_and_dispatch(
-        &self,
-        token: AuthKey,
-        generation: u64,
-        profile_id: &str,
-        dispatch: impl FnOnce(),
-    ) -> bool {
-        let mut state = self
-            .user_pull
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if generation != self.profile_generation() {
-            return false;
-        }
-        if state.in_flight.is_some() {
-            state.queued_switch = Some(QueuedSwitchUserPull {
-                token,
-                generation,
-                profile_id: profile_id.to_owned(),
-            });
-            return false;
-        }
-        state.in_flight = Some(UserPullKind::Switch {
-            generation,
-            profile_id: profile_id.to_owned(),
-        });
-        dispatch();
+        state.refresh_in_flight = true;
         true
     }
 
     /// Consumes the completion of the one in-flight pull.
-    ///
-    /// Only a completion of the current generation's switch pull resolves
-    /// (and consumes) the switch ticket; a refresh completion never touches
-    /// it, even when the refresh started before the switch was requested.
-    /// A completion with no claimed pull falls back to the UID/generation
-    /// ticket check, which is the best correlation available for it.
     #[must_use]
-    pub fn consume_user_pull_success(&self, uid: &UID) -> UserPullCompletion {
+    pub fn consume_user_pull_success(&self) -> UserPullCompletion {
         let mut state = self
             .user_pull
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let kind = state.in_flight.take();
-        let queued_switch_token = take_queued_switch_pull(&mut state, self.profile_generation());
-        let (resolved_switch_uid, completed_refresh, previous_profile_id, resolved_gen) = match kind
-        {
-            Some(UserPullKind::Refresh) => (None, true, None, None),
-            Some(UserPullKind::Switch {
-                generation,
-                profile_id,
-            }) => {
-                // This pull installed its profile's account in core.
-                // Record it even when superseded: it is from now on
-                // the last installed profile (and the rollback target
-                // of any newer pending ticket).
-                self.note_profile_installed(&profile_id);
-                let (uid, previous) = self.take_switch_ticket(generation);
-                if uid.is_none() {
-                    // A superseded switch pull still installed its
-                    // account in core: the newer ticket's rollback
-                    // target becomes this profile, whose account is
-                    // now the installed one.
-                    let mut barrier = self
-                        .switch_barrier
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(ticket) = barrier.ticket.as_mut()
-                        && ticket.generation != generation
-                    {
-                        ticket.previous_profile_id = Some(profile_id);
-                    }
-                }
-                let resolved_gen = uid.is_some().then_some(generation);
-                (uid, false, previous, resolved_gen)
-            }
-            None => {
-                let resolved = self.take_post_user_pull_sync(uid);
-                (resolved.then(|| uid.clone()), false, None, None)
-            }
-        };
-        UserPullCompletion {
-            resolved_switch_uid,
-            queued_switch_token,
-            completed_refresh,
-            previous_profile_id,
-            resolved_switch_generation: resolved_gen,
-        }
+        let completed_refresh = std::mem::take(&mut state.refresh_in_flight);
+        UserPullCompletion { completed_refresh }
     }
 
-    /// Failure counterpart of [`Self::consume_user_pull_success`]. A failed
-    /// refresh cannot consume the switch ticket, and a failed superseded
-    /// switch pull leaves the newer switch's ticket untouched.
+    /// Failure counterpart of [`Self::consume_user_pull_success`].
     #[must_use]
     pub fn consume_user_pull_failure(&self) -> UserPullCompletion {
         let mut state = self
             .user_pull
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let kind = state.in_flight.take();
-        let queued_switch_token = take_queued_switch_pull(&mut state, self.profile_generation());
-        let (resolved_switch_uid, completed_refresh, previous_profile_id, resolved_gen) = match kind
-        {
-            Some(UserPullKind::Refresh) => (None, true, None, None),
-            Some(UserPullKind::Switch { generation, .. }) => {
-                let (uid, previous) = self.take_switch_ticket(generation);
-                let resolved_gen = uid.is_some().then_some(generation);
-                (uid, false, previous, resolved_gen)
-            }
-            // An unclaimed failure cannot be correlated with the ticket at
-            // all, so it must not consume it.
-            None => (None, false, None, None),
-        };
-        UserPullCompletion {
-            resolved_switch_uid,
-            queued_switch_token,
-            completed_refresh,
-            previous_profile_id,
-            resolved_switch_generation: resolved_gen,
-        }
+        let completed_refresh = std::mem::take(&mut state.refresh_in_flight);
+        UserPullCompletion { completed_refresh }
     }
 
     /// Drops a tokenless refresh pull's claim after an account change whose
     /// result core discards silently instead of emitting a completion
     /// (logout, or a successful authentication installing another account).
-    /// A queued switch pull is claimed and returned for dispatch. A switch
-    /// pull's claim is left alone: core always emits its completion.
-    #[must_use]
-    pub fn invalidate_inflight_refresh_user_pull(&self) -> Option<AuthKey> {
+    pub fn invalidate_inflight_refresh_user_pull(&self) {
         let mut state = self
             .user_pull
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !matches!(state.in_flight, Some(UserPullKind::Refresh)) {
-            return None;
-        }
-        state.in_flight = None;
-        take_queued_switch_pull(&mut state, self.profile_generation())
-    }
-
-    /// Takes the switch ticket only when it belongs to `generation` and
-    /// that generation is still current. Returns the ticket's account UID
-    /// together with the profile active before the switch.
-    fn take_switch_ticket(&self, generation: u64) -> (Option<UID>, Option<String>) {
-        if generation != self.profile_generation() {
-            return (None, None);
-        }
-        let mut barrier = self
-            .switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = match barrier.ticket.as_ref() {
-            Some(ticket) if ticket.generation == generation => barrier
-                .ticket
-                .take()
-                .map_or((None, None), |t| (Some(t.uid), t.previous_profile_id)),
-            _ => (None, None),
-        };
-        // A resolved ticket ends the switch: its auth projection may be
-        // cached again (a failed switch returns its previous profile
-        // through the same path).
-        if result.0.is_some() {
-            let mut barrier = self
-                .auth_projection_barrier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *barrier == Some(generation) {
-                *barrier = None;
-            }
-        }
-        result
-    }
-
-    /// Peeks the rollback target for the in-flight switch pull's own
-    /// failure, without consuming the ticket. Lets the failure handler
-    /// restore the previous profile's storage scope *before* consuming
-    /// the ticket, so no concurrent refresh can dispatch against the
-    /// target scope while the outgoing account is still installed.
-    /// Returns `(previous_profile_id, generation)` only when the
-    /// in-flight pull is the current generation's switch pull and its
-    /// ticket carries a previous profile.
-    #[must_use]
-    pub fn pending_switch_failure_restore_target(&self) -> Option<(String, u64)> {
-        let generation = self.profile_generation();
-        let state = self
-            .user_pull
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let UserPullKind::Switch {
-            generation: pull_generation,
-            ..
-        } = state.in_flight.as_ref()?
-        else {
-            return None;
-        };
-        if *pull_generation != generation {
-            return None;
-        }
-        drop(state);
-        let barrier = self
-            .switch_barrier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ticket = barrier.ticket.as_ref()?;
-        if ticket.generation != generation {
-            return None;
-        }
-        ticket
-            .previous_profile_id
-            .clone()
-            .map(|previous| (previous, generation))
+        state.refresh_in_flight = false;
     }
 
     /// Retains a manual refresh requested while a profile-switch pull is
@@ -1822,7 +804,7 @@ impl AppUiState {
         state.next_attempt_id += 1;
         let id = state.next_attempt_id;
         state.pending = Some(PendingAuth { id, request });
-        state.logout_dispatched_on_settle = None;
+        state.logout_dispatched_on_settle = false;
         true
     }
 
@@ -1875,55 +857,23 @@ impl AppUiState {
         }
     }
 
-    /// Registers the deferred logout for an already-cancelled attempt
-    /// if it has not settled yet. Returns `false` when no cancelled
-    /// attempt remains (never cancelled, or already settled), in
-    /// which case the caller must dispatch its logout immediately
-    /// (unless the settle handler already did; see
-    /// [`Self::take_logout_dispatched_on_auth_settle`]). The check
-    /// and the registration are one locked transition against the
-    /// completion path's classification.
-    pub fn defer_logout_until_auth_settles(&self) -> bool {
-        let mut state = self
-            .auth
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.cancelled.is_some() {
-            state.logout_on_settle = true;
-            true
-        } else {
-            false
-        }
-    }
-
     /// Records that the cancelled attempt's settle handler already
-    /// dispatched a logout for `generation` (the profile generation
-    /// owning the logout when it was dispatched).
-    pub fn note_logout_dispatched_on_auth_settle(&self, generation: u64) {
+    /// dispatched a logout.
+    pub fn note_logout_dispatched_on_auth_settle(&self) {
         self.auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .logout_dispatched_on_settle = Some(generation);
+            .logout_dispatched_on_settle = true;
     }
 
     /// Consumes the record that a settle handler already dispatched
-    /// its logout, but only when that dispatch belongs to
-    /// `generation`: a dispatch made for an earlier selection (or
-    /// account) never satisfies a later generation's guest logout
-    /// or sign-out, and is left untouched for its own generation's
-    /// caller. Generations only advance, so a stale record simply
-    /// never matches again.
-    pub fn take_logout_dispatched_on_auth_settle(&self, generation: u64) -> bool {
+    /// its logout.
+    pub fn take_logout_dispatched_on_auth_settle(&self) -> bool {
         let mut state = self
             .auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.logout_dispatched_on_settle == Some(generation) {
-            state.logout_dispatched_on_settle = None;
-            true
-        } else {
-            false
-        }
+        std::mem::take(&mut state.logout_dispatched_on_settle)
     }
 
     /// Consumes a deferred-logout request, if any.
@@ -2275,186 +1225,6 @@ mod tests {
     }
 
     #[test]
-    fn post_user_pull_sync_only_fires_for_current_generation_and_account() {
-        use stremio_core::types::profile::UserId;
-
-        let ui_state = AppUiState::new();
-        let generation = ui_state.advance_profile_generation();
-        let target_uid = Some(UserId("target-user".to_owned()));
-        let other_uid = Some(UserId("other-user".to_owned()));
-        ui_state.begin_post_user_pull_sync(generation, target_uid.clone(), None);
-        // An unrelated pull for another account cannot consume the ticket.
-        assert!(!ui_state.take_post_user_pull_sync(&other_uid));
-        assert!(ui_state.post_user_pull_sync_pending());
-        assert!(ui_state.take_post_user_pull_sync(&target_uid));
-        assert!(!ui_state.take_post_user_pull_sync(&target_uid));
-
-        ui_state.begin_post_user_pull_sync(generation, target_uid.clone(), None);
-        ui_state.advance_profile_generation();
-        assert!(!ui_state.take_post_user_pull_sync(&target_uid));
-
-        // Failure consumption is exactly-once for the current generation and
-        // reports the ticket's account for ownership checks.
-        let generation = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(generation, target_uid.clone(), None);
-        assert_eq!(
-            ui_state.take_post_user_pull_sync_on_failure(),
-            Some(target_uid)
-        );
-        assert_eq!(ui_state.take_post_user_pull_sync_on_failure(), None);
-    }
-
-    #[test]
-    fn refresh_user_pull_cannot_consume_pending_switch_ticket() {
-        use stremio_core::types::profile::UserId;
-
-        let ui_state = AppUiState::new();
-        let generation = ui_state.advance_profile_generation();
-        let target_uid = Some(UserId("target-user".to_owned()));
-        let switch_token = AuthKey("switch-token".to_owned());
-
-        // A tokenless refresh is already in flight when the switch to the
-        // target profile is requested.
-        assert!(ui_state.try_claim_refresh_user_pull());
-        ui_state.begin_post_user_pull_sync(
-            generation,
-            target_uid.clone(),
-            Some("previous-profile".to_owned()),
-        );
-        assert!(!ui_state.try_claim_switch_user_pull(
-            switch_token.clone(),
-            generation,
-            "target-profile"
-        ));
-
-        // The refresh fails against the still-installed outgoing account:
-        // it must not consume the switch ticket, and the queued switch pull
-        // takes over the in-flight slot.
-        let failed = ui_state.consume_user_pull_failure();
-        assert_eq!(failed.resolved_switch_uid, None);
-        assert!(failed.completed_refresh);
-        assert_eq!(failed.queued_switch_token, Some(switch_token));
-        assert!(ui_state.post_user_pull_sync_pending());
-
-        // The switch pull itself then resolves the ticket exactly once.
-        let succeeded = ui_state.consume_user_pull_success(&target_uid);
-        assert_eq!(succeeded.resolved_switch_uid, Some(target_uid));
-        assert!(!succeeded.completed_refresh);
-        assert_eq!(succeeded.queued_switch_token, None);
-        assert_eq!(
-            succeeded.previous_profile_id,
-            Some("previous-profile".to_owned())
-        );
-        assert_eq!(succeeded.resolved_switch_generation, Some(generation));
-        assert!(!ui_state.post_user_pull_sync_pending());
-    }
-
-    #[test]
-    fn superseded_switch_user_pull_leaves_newer_ticket_untouched() {
-        use stremio_core::types::profile::UserId;
-
-        let ui_state = AppUiState::new();
-        let first_generation = ui_state.advance_profile_generation();
-        let first_token = AuthKey("first-token".to_owned());
-        let second_token = AuthKey("second-token".to_owned());
-        let second_uid = Some(UserId("second-user".to_owned()));
-
-        assert!(ui_state.try_claim_switch_user_pull(first_token, first_generation, "b-profile"));
-        ui_state.begin_post_user_pull_sync(first_generation, None, Some("a-profile".to_owned()));
-
-        // C is selected before B's pull finishes. B never installed, so
-        // the rollback target inherited by C's ticket is A (whose account
-        // is still installed), not B.
-        let second_generation = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(
-            second_generation,
-            second_uid.clone(),
-            Some("b-profile".to_owned()),
-        );
-        assert!(!ui_state.try_claim_switch_user_pull(
-            second_token.clone(),
-            second_generation,
-            "c-profile"
-        ));
-
-        // The first pull's failure resolves nothing and dispatches the
-        // second switch, whose pull then resolves its own ticket.
-        let failed = ui_state.consume_user_pull_failure();
-        assert_eq!(failed.resolved_switch_uid, None);
-        assert_eq!(failed.previous_profile_id, None);
-        assert_eq!(failed.queued_switch_token, Some(second_token));
-        assert!(ui_state.post_user_pull_sync_pending());
-        assert_eq!(
-            ui_state.pending_switch_failure_restore_target(),
-            Some(("a-profile".to_owned(), second_generation))
-        );
-
-        // C's pull fails too: double failure restores A, matching the
-        // account still installed in core.
-        let failed_second = ui_state.consume_user_pull_failure();
-        assert_eq!(failed_second.resolved_switch_uid, Some(second_uid));
-        assert_eq!(
-            failed_second.previous_profile_id,
-            Some("a-profile".to_owned())
-        );
-        assert_eq!(
-            failed_second.resolved_switch_generation,
-            Some(second_generation)
-        );
-        assert!(!ui_state.post_user_pull_sync_pending());
-    }
-
-    #[test]
-    fn superseded_switch_success_updates_newer_ticket_rollback_target() {
-        use stremio_core::types::profile::UserId;
-
-        let ui_state = AppUiState::new();
-        let first_generation = ui_state.advance_profile_generation();
-        let first_token = AuthKey("first-token".to_owned());
-        let second_token = AuthKey("second-token".to_owned());
-        let first_uid = Some(UserId("first-user".to_owned()));
-        let second_uid = Some(UserId("second-user".to_owned()));
-
-        assert!(ui_state.try_claim_switch_user_pull(first_token, first_generation, "b-profile"));
-        ui_state.begin_post_user_pull_sync(
-            first_generation,
-            first_uid.clone(),
-            Some("a-profile".to_owned()),
-        );
-        let second_generation = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(
-            second_generation,
-            second_uid,
-            Some("b-profile".to_owned()),
-        );
-        assert!(!ui_state.try_claim_switch_user_pull(
-            second_token.clone(),
-            second_generation,
-            "c-profile"
-        ));
-
-        // B's pull succeeds after being superseded: B's account is now
-        // installed, so C's rollback target becomes B.
-        let superseded = ui_state.consume_user_pull_success(&first_uid);
-        assert_eq!(superseded.resolved_switch_uid, None);
-        assert_eq!(superseded.queued_switch_token, Some(second_token));
-        assert_eq!(
-            ui_state.pending_switch_failure_restore_target(),
-            Some(("b-profile".to_owned(), second_generation))
-        );
-
-        let failed_second = ui_state.consume_user_pull_failure();
-        assert_eq!(
-            failed_second.previous_profile_id,
-            Some("b-profile".to_owned())
-        );
-        assert_eq!(
-            failed_second.resolved_switch_generation,
-            Some(second_generation)
-        );
-    }
-
-    #[test]
     fn finish_cancelled_auth_retirement_is_visible_to_concurrent_retry() {
         use std::sync::{Arc, Barrier};
 
@@ -2637,94 +1407,6 @@ mod tests {
     }
 
     #[test]
-    fn auth_projection_barrier_covers_switch_without_pending_auth() {
-        use stremio_core::types::profile::UserId;
-
-        let ui_state = AppUiState::new();
-        let target_uid = Some(UserId("target-user".to_owned()));
-
-        // No auth attempt is pending (hence no cancelled barrier), yet a
-        // queued pre-switch update must not cache its projection under
-        // the new generation.
-        assert!(!ui_state.auth_projection_barrier_active());
-        ui_state.begin_auth_projection_barrier();
-        let generation = ui_state.advance_profile_generation();
-        assert!(ui_state.auth_projection_barrier_active());
-
-        // The switch resolves through its ticket: barrier lifts.
-        ui_state.begin_post_user_pull_sync(generation, target_uid.clone(), None);
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("switch-token".to_owned()),
-            generation,
-            "target-profile"
-        ));
-        let succeeded = ui_state.consume_user_pull_success(&target_uid);
-        assert_eq!(succeeded.resolved_switch_uid, Some(target_uid));
-        assert!(!ui_state.auth_projection_barrier_active());
-
-        // A superseded generation's barrier is not lifted by the older
-        // ticket resolving.
-        ui_state.begin_auth_projection_barrier();
-        let first = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("first-token".to_owned()),
-            first,
-            "b-profile"
-        ));
-        ui_state.begin_auth_projection_barrier();
-        let second = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(second, None, Some("b-profile".to_owned()));
-        let _ = ui_state.consume_user_pull_failure();
-        assert!(ui_state.auth_projection_barrier_active());
-        assert_eq!(ui_state.profile_generation(), second);
-    }
-
-    #[test]
-    fn switch_barrier_holds_until_profile_restore_finishes() {
-        use stremio_core::types::profile::UserId;
-
-        let ui_state = AppUiState::new();
-        let generation = ui_state.advance_profile_generation();
-        let target_uid = Some(UserId("target-user".to_owned()));
-
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("switch-token".to_owned()),
-            generation,
-            "b-profile"
-        ));
-        ui_state.begin_post_user_pull_sync(generation, target_uid, Some("a-profile".to_owned()));
-        assert_eq!(
-            ui_state.pending_switch_failure_restore_target(),
-            Some(("a-profile".to_owned(), generation))
-        );
-
-        // Handler order: restore begins (scope restored synchronously,
-        // async restoration running) before the ticket is consumed, so
-        // the barrier never lifts in between.
-        ui_state.begin_profile_restore(generation);
-        let failed = ui_state.consume_user_pull_failure();
-        assert!(failed.resolved_switch_uid.is_some());
-        assert!(!ui_state.post_user_pull_sync_pending());
-        assert!(ui_state.switch_barrier_active());
-
-        ui_state.end_profile_restore(generation);
-        assert!(!ui_state.switch_barrier_active());
-    }
-
-    #[test]
-    fn refresh_failure_has_no_restore_target() {
-        let ui_state = AppUiState::new();
-        let generation = ui_state.advance_profile_generation();
-
-        assert!(ui_state.try_claim_refresh_user_pull());
-        ui_state.begin_post_user_pull_sync(generation, None, Some("a-profile".to_owned()));
-        // A refresh failure must not trigger scope restoration for the
-        // still-pending switch.
-        assert_eq!(ui_state.pending_switch_failure_restore_target(), None);
-    }
-
-    #[test]
     fn deferred_logout_on_auth_settle_is_exactly_once() {
         let ui_state = AppUiState::new();
 
@@ -2742,7 +1424,6 @@ mod tests {
 
         // No attempt: nothing to defer.
         assert!(!ui_state.cancel_auth_attempt_and_defer_logout());
-        assert!(!ui_state.defer_logout_until_auth_settles());
 
         assert!(ui_state.begin_auth(request.clone()));
         assert!(ui_state.cancel_auth_attempt_and_defer_logout());
@@ -2756,202 +1437,23 @@ mod tests {
         );
         ui_state.settle_cancelled_auth(&request);
         assert!(!ui_state.cancel_auth_attempt_and_defer_logout());
-        assert!(!ui_state.defer_logout_until_auth_settles());
 
         // The settle handler's dispatched logout is recorded exactly
-        // once for a racing caller of the same generation, and never
-        // satisfies a different generation.
-        let generation = ui_state.profile_generation();
-        ui_state.note_logout_dispatched_on_auth_settle(generation);
-        assert!(!ui_state.take_logout_dispatched_on_auth_settle(generation + 1));
-        assert!(ui_state.take_logout_dispatched_on_auth_settle(generation));
-        assert!(!ui_state.take_logout_dispatched_on_auth_settle(generation));
-    }
-
-    #[test]
-    fn failed_switch_keeps_last_installed_profile_as_rollback_target() {
-        let ui_state = AppUiState::new();
-        // A is installed; switching to B persists B before its pull lands.
-        let first = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("b-token".to_owned()),
-            first,
-            "b-profile"
-        ));
-
-        // B's pull fails: B was never installed, so A remains the
-        // last installed profile even though the persisted selection
-        // still points at B while the restore runs.
-        let failed = ui_state.consume_user_pull_failure();
-        assert_eq!(failed.previous_profile_id, Some("a-profile".to_owned()));
-
-        // Switching on to C with B as the persisted previous profile
-        // must still roll back to A, not to the never-installed B.
-        let second = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(second, None, Some("b-profile".to_owned()));
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("c-token".to_owned()),
-            second,
-            "c-profile"
-        ));
-        assert_eq!(
-            ui_state.pending_switch_failure_restore_target(),
-            Some(("a-profile".to_owned(), second))
-        );
-    }
-
-    #[test]
-    fn superseded_install_advances_last_installed_profile() {
-        let ui_state = AppUiState::new();
-        let first = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("b-token".to_owned()),
-            first,
-            "b-profile"
-        ));
-        let second = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(second, None, Some("b-profile".to_owned()));
-        assert!(!ui_state.try_claim_switch_user_pull(
-            AuthKey("c-token".to_owned()),
-            second,
-            "c-profile"
-        ));
-
-        // B installs after being superseded by C: B is now the last
-        // installed profile.
-        let _ = ui_state.consume_user_pull_success(&None);
-        // C then fails and its ticket is consumed.
-        let failed = ui_state.consume_user_pull_failure();
-        assert_eq!(failed.previous_profile_id, Some("b-profile".to_owned()));
-
-        // A further switch to D, persisted from C, still rolls back to
-        // B -- the last profile actually installed.
-        let third = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(third, None, Some("c-profile".to_owned()));
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("d-token".to_owned()),
-            third,
-            "d-profile"
-        ));
-        assert_eq!(
-            ui_state.pending_switch_failure_restore_target(),
-            Some(("b-profile".to_owned(), third))
-        );
-    }
-
-    #[test]
-    fn tokenless_selection_retires_superseded_ticket_and_records_install() {
-        let ui_state = AppUiState::new();
-        let first = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
-
-        // Selecting a tokenless profile supersedes B's ticket: it is
-        // retired when the selection starts, not left to hold the
-        // switch barrier forever.
-        ui_state.advance_profile_generation();
-        ui_state.begin_tokenless_profile_selection("guest-profile");
-        assert!(!ui_state.post_user_pull_sync_pending());
-
-        // The guest install lands at logout confirmation and becomes
-        // the last installed profile.
-        ui_state.note_guest_profile_installed();
-        let third = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(third, None, Some("b-profile".to_owned()));
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("d-token".to_owned()),
-            third,
-            "d-profile"
-        ));
-        assert_eq!(
-            ui_state.pending_switch_failure_restore_target(),
-            Some(("guest-profile".to_owned(), third))
-        );
-    }
-
-    #[test]
-    fn retire_superseded_ticket_never_clears_current_switch_ticket() {
-        let ui_state = AppUiState::new();
-        let generation = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(generation, None, Some("a-profile".to_owned()));
-
-        // The ticket belongs to the current generation: a delayed
-        // retirement from an older selection must not clear it.
-        ui_state.retire_superseded_post_user_pull_sync();
-        assert!(ui_state.post_user_pull_sync_pending());
-
-        // Once a newer selection supersedes it, retirement drops it.
-        ui_state.advance_profile_generation();
-        ui_state.retire_superseded_post_user_pull_sync();
-        assert!(!ui_state.post_user_pull_sync_pending());
-    }
-
-    #[test]
-    fn superseded_queued_switch_token_is_discarded_at_handoff() {
-        use stremio_core::types::profile::UserId;
-
-        let ui_state = AppUiState::new();
-        // A refresh is in flight; the switch to B queues behind it.
-        assert!(ui_state.try_claim_refresh_user_pull());
-        let first = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
-        assert!(!ui_state.try_claim_switch_user_pull(
-            AuthKey("b-token".to_owned()),
-            first,
-            "b-profile"
-        ));
-
-        // A tokenless profile is selected instead: B's queued token no
-        // longer belongs to the current selection and must be
-        // discarded, not dispatched, at the refresh handoff.
-        ui_state.arm_switch_barrier();
-        ui_state.begin_tokenless_profile_selection("guest-profile");
-        assert_eq!(ui_state.invalidate_inflight_refresh_user_pull(), None);
-        // The slot is free, but the tokenless selection's barrier
-        // holds refresh admission until the guest logout confirms.
-        assert!(!ui_state.try_claim_refresh_user_pull());
-        ui_state.note_guest_profile_installed();
-        assert!(ui_state.try_claim_refresh_user_pull());
-
-        // The same rejection applies on the pull-completion handoff.
-        let third = ui_state.advance_profile_generation();
-        assert!(!ui_state.try_claim_switch_user_pull(
-            AuthKey("d-token".to_owned()),
-            third,
-            "d-profile"
-        ));
-        ui_state.advance_profile_generation();
-        let completed = ui_state.consume_user_pull_success(&Some(UserId("a-user".to_owned())));
-        assert!(completed.completed_refresh);
-        assert_eq!(completed.queued_switch_token, None);
-    }
-
-    #[test]
-    fn current_queued_switch_token_is_still_handed_off() {
-        let ui_state = AppUiState::new();
-        assert!(ui_state.try_claim_refresh_user_pull());
-        let generation = ui_state.advance_profile_generation();
-        ui_state.begin_post_user_pull_sync(generation, None, Some("a-profile".to_owned()));
-        let token = AuthKey("switch-token".to_owned());
-        assert!(!ui_state.try_claim_switch_user_pull(token.clone(), generation, "b-profile"));
-        assert_eq!(
-            ui_state.invalidate_inflight_refresh_user_pull(),
-            Some(token)
-        );
+        // once for a racing caller.
+        ui_state.note_logout_dispatched_on_auth_settle();
+        assert!(ui_state.take_logout_dispatched_on_auth_settle());
+        assert!(!ui_state.take_logout_dispatched_on_auth_settle());
     }
 
     #[test]
     fn refresh_claim_or_queue_is_atomic_with_slot_release() {
-        use stremio_core::types::profile::UserId;
-
         let ui_state = AppUiState::new();
         assert!(ui_state.try_claim_refresh_user_pull());
 
         // Busy: the claim itself queues the refresh, so a completion
         // releasing the slot right after cannot drain past it.
         assert!(!ui_state.try_claim_refresh_user_pull());
-        let _ = ui_state.consume_user_pull_success(&Some(UserId("a-user".to_owned())));
+        let _ = ui_state.consume_user_pull_success();
         assert!(ui_state.take_pending_sync());
 
         // After the release, a new request claims the free slot
@@ -3031,47 +1533,6 @@ mod tests {
     }
 
     #[test]
-    fn switch_barrier_covers_window_before_ticket_creation() {
-        let ui_state = AppUiState::new();
-
-        // Armed at switch start (before scope change): refreshes are
-        // retained even though no ticket exists yet.
-        let generation = ui_state.arm_switch_barrier();
-        assert!(ui_state.switch_barrier_active());
-        assert!(ui_state.auth_projection_barrier_active());
-
-        // Creating the ticket hands the barrier over to it.
-        ui_state.begin_post_user_pull_sync(generation, None, Some("a-profile".to_owned()));
-        assert!(ui_state.switch_barrier_active());
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("b-token".to_owned()),
-            generation,
-            "b-profile"
-        ));
-        let _ = ui_state.consume_user_pull_failure();
-        assert!(!ui_state.switch_barrier_active());
-
-        // Failure before any ticket: explicit release lifts it, and
-        // only for the generation that armed it (releasing a wrong
-        // generation leaves the barrier in place).
-        let generation = ui_state.arm_switch_barrier();
-        ui_state.release_switch_pending_for(generation + 1);
-        assert!(ui_state.switch_barrier_active());
-        ui_state.release_switch_pending_for(generation);
-        ui_state.end_auth_projection_barrier_for(generation);
-        assert!(!ui_state.switch_barrier_active());
-        assert!(!ui_state.auth_projection_barrier_active());
-
-        // Tokenless selection keeps the barrier active until core
-        // confirms the guest logout (note_guest_profile_installed).
-        let _generation = ui_state.arm_switch_barrier();
-        ui_state.begin_tokenless_profile_selection("guest-profile");
-        assert!(ui_state.switch_barrier_active());
-        ui_state.note_guest_profile_installed();
-        assert!(!ui_state.switch_barrier_active());
-    }
-
-    #[test]
     fn pending_sync_is_single_and_exactly_once() {
         let ui_state = AppUiState::new();
 
@@ -3084,82 +1545,5 @@ mod tests {
         ui_state.mark_sync_started();
         assert!(!ui_state.focus_sync_elapsed(Duration::from_secs(5)));
         assert!(ui_state.focus_sync_elapsed(Duration::from_secs(0)));
-    }
-
-    #[test]
-    fn failed_successor_arm_rollback_preserves_predecessor_ticket() {
-        use stremio_core::types::profile::UserId;
-
-        let ui_state = AppUiState::new();
-        // Predecessor switch A owns a ticket.
-        let first = ui_state.arm_switch_barrier();
-        ui_state.begin_post_user_pull_sync(first, None, Some("a-profile".to_owned()));
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("a-token".to_owned()),
-            first,
-            "b-profile"
-        ));
-
-        // Successor B arms, then its persisted-selection write fails
-        // before commit: rolling back the arm restores A's ownership.
-        let second = ui_state.arm_switch_barrier();
-        assert!(ui_state.rollback_failed_switch_arm(second));
-        assert_eq!(ui_state.profile_generation(), first);
-        assert!(ui_state.auth_projection_barrier_active());
-        assert!(ui_state.post_user_pull_sync_pending());
-
-        // A's pull can now complete normally and consume its ticket.
-        let outcome = ui_state.consume_user_pull_success(&Some(UserId("b-user".to_owned())));
-        assert!(outcome.resolved_switch_uid.is_some());
-        assert!(!ui_state.switch_barrier_active());
-    }
-
-    #[test]
-    fn stale_switch_pull_claim_is_rejected_without_queueing() {
-        let ui_state = AppUiState::new();
-        let first = ui_state.advance_profile_generation();
-        let _second = ui_state.advance_profile_generation();
-
-        // Slot is free, but the claim belongs to a superseded
-        // generation: it must not claim (or queue) the slot.
-        assert!(!ui_state.try_claim_switch_user_pull(
-            AuthKey("stale-token".to_owned()),
-            first,
-            "b-profile"
-        ));
-        assert!(ui_state.try_claim_refresh_user_pull());
-    }
-
-    #[test]
-    fn pending_guest_logout_dispatch_is_atomic_and_generation_scoped() {
-        let ui_state = AppUiState::new();
-        let generation = ui_state.arm_switch_barrier();
-        ui_state.store_pending_guest_logout(generation);
-
-        // A switch pull in flight blocks dispatch (and keeps the
-        // pending logout for its completion).
-        ui_state.begin_post_user_pull_sync(generation, None, Some("a-profile".to_owned()));
-        assert!(ui_state.try_claim_switch_user_pull(
-            AuthKey("b-token".to_owned()),
-            generation,
-            "b-profile"
-        ));
-        let mut dispatched = false;
-        assert!(!ui_state.dispatch_pending_guest_logout_if_ready(|| dispatched = true));
-        assert!(!dispatched);
-        assert!(ui_state.guest_logout_pending());
-
-        // Once no switch pull is in flight, dispatch runs it once.
-        let _ = ui_state.consume_user_pull_failure();
-        assert!(ui_state.dispatch_pending_guest_logout_if_ready(|| dispatched = true));
-        assert!(dispatched);
-        assert!(!ui_state.guest_logout_pending());
-
-        // A stale pending logout is dropped under the same guard,
-        // and clearing for an old generation cannot erase a newer's.
-        let newer = ui_state.arm_switch_barrier();
-        ui_state.store_pending_guest_logout(newer);
-        ui_state.clear_pending_guest_logout_for(generation);
-        assert_eq!(ui_state.pending_guest_logout_generation(), Some(newer));
     }
 }

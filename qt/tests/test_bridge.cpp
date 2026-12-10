@@ -885,10 +885,10 @@ private slots:
         QCOMPARE(details.rankingMode(), QStringLiteral("Quality"));
         QVERIFY(details.showFilteredStreams());
 
-        emit bridge.profileManagerMessageReceived(
-            QStringLiteral("Profile deleted, but account and integration credential cleanup is pending."));
-        QVERIFY(profiles.managerIsSuccess());
-        QVERIFY(profiles.managerIsWarning());
+        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not switch profile: PIN is incorrect"));
+        QCOMPARE(profiles.managerMessage(), QStringLiteral("Could not switch profile: PIN is incorrect"));
+        QVERIFY(!profiles.managerIsSuccess());
+        QVERIFY(!profiles.managerIsWarning());
 
         stremio::qt::SearchSuggestionEntry suggestion;
         suggestion.title = QStringLiteral("Existing suggestion");
@@ -1128,28 +1128,40 @@ private slots:
         stremio::qt::AuthController auth(&bridge);
 
         stremio::qt::ProfileEntry owner;
-        owner.id = QStringLiteral("00000000-0000-0000-0000-000000000001");
+        owner.id = QStringLiteral("master-1");
         owner.name = QStringLiteral("Main");
-        owner.role = QStringLiteral("Owner");
+        owner.isMaster = true;
+        owner.selected = true;
         owner.hasPin = false;
 
         stremio::qt::ProfileEntry kids;
-        kids.id = QStringLiteral("00000000-0000-0000-0000-000000000002");
+        kids.id = QStringLiteral("sub-2");
         kids.name = QStringLiteral("Kids");
-        kids.role = QStringLiteral("Kids");
         kids.hasPin = true;
+        kids.canManageAddons = false;
 
-        emit bridge.localProfilesUpdated({owner, kids}, owner.id);
+        stremio::qt::CloudProfilesState cloudState;
+        cloudState.profiles = {owner, kids};
+        cloudState.isMasterAccount = true;
+        cloudState.canManageProfiles = true;
+        cloudState.maxProfiles = 5;
+        cloudState.activeProfileId = owner.id;
+
+        emit bridge.cloudProfilesUpdated(cloudState);
         QCOMPARE(picker.profiles()->count(), 2);
         QCOMPARE(picker.selectedProfileId(), owner.id);
         QCOMPARE(picker.selectedProfileName(), QStringLiteral("Main"));
+        QVERIFY(picker.isMasterAccount());
+        QVERIFY(picker.canManageProfiles());
+        QCOMPARE(picker.maxProfiles(), quint32 {5});
+        QCOMPARE(picker.activeProfileId(), owner.id);
 
         emit bridge.profilePickerStateUpdated(true, QString());
         QVERIFY(picker.open());
 
         emit bridge.profileManagerMessageReceived(QStringLiteral("Profile created"));
         QCOMPARE(picker.managerMessage(), QStringLiteral("Profile created"));
-        QVERIFY(picker.managerIsSuccess());
+        QVERIFY(!picker.managerIsSuccess());
 
         emit bridge.profileManagerMessageReceived(QStringLiteral("PIN is incorrect"));
         QCOMPARE(picker.managerMessage(), QStringLiteral("PIN is incorrect"));

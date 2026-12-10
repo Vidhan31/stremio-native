@@ -197,7 +197,8 @@ T.ApplicationWindow {
         enabled: !ProfilePickerController.open
     }
 
-    // Startup / in-session local profile selection gate
+    // Post-login / in-session cloud profile switcher (opened from the
+    // top bar, or automatically when signed in with multiple profiles)
     ProfilePickerView {
         anchors.fill: parent
         canDismiss: BridgeClient.sessionReady

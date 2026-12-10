@@ -655,25 +655,40 @@ pub(crate) fn dispatch_ui_event(
                 let state = to_navigation_state(snapshot);
                 ffi::on_navigation_changed(receiver, &state);
             }
-            UiEvent::LocalProfilesUpdated {
-                profiles,
-                selected_id,
-            } => {
-                let items: Vec<ffi::ProfileItem> = profiles
+            UiEvent::CloudProfilesUpdated(snapshot) => {
+                let items: Vec<ffi::CloudProfileItem> = snapshot
+                    .profiles
                     .iter()
-                    .map(|profile| ffi::ProfileItem {
+                    .map(|profile| ffi::CloudProfileItem {
                         id: profile.id.clone(),
                         name: profile.name.clone(),
-                        avatar: profile.avatar.clone(),
-                        role: profile.role.clone(),
                         has_pin: profile.has_pin,
+                        can_manage_addons: profile.can_manage_addons,
+                        locked: profile.locked,
+                        avatar: profile.avatar,
+                        gravatar: profile.gravatar.clone(),
+                        is_master: profile.is_master,
+                        selected: profile.selected,
                     })
                     .collect();
-                ffi::on_local_profiles_updated(
+                ffi::on_cloud_profiles_updated(
                     receiver,
-                    &items,
-                    selected_id.as_deref().unwrap_or(""),
+                    &ffi::CloudProfilesData {
+                        profiles: items,
+                        is_master_account: snapshot.is_master_account,
+                        can_manage_profiles: snapshot.can_manage_profiles,
+                        max_profiles: snapshot.max_profiles,
+                        active_profile_id: snapshot.active_profile_id.clone().unwrap_or_default(),
+                        addons_locked: snapshot.addons_locked,
+                        can_manage_addons: snapshot.can_manage_addons,
+                    },
                 );
+            }
+            UiEvent::AddonPermissionsUpdated {
+                addons_locked,
+                can_manage_addons,
+            } => {
+                ffi::on_addon_permissions_changed(receiver, *addons_locked, *can_manage_addons);
             }
             UiEvent::ProfilePickerState { open, error } => {
                 ffi::on_profile_picker_state(receiver, *open, error);

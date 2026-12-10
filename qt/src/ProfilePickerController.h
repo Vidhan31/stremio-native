@@ -29,6 +29,12 @@ class ProfilePickerController final : public QObject {
     Q_PROPERTY(quint64 lastSubmittedOperationId READ lastSubmittedOperationId NOTIFY managerOperationChanged FINAL)
     Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY profilesChanged FINAL)
     Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(bool isMasterAccount READ isMasterAccount NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(bool canManageProfiles READ canManageProfiles NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(quint32 maxProfiles READ maxProfiles NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(QString activeProfileId READ activeProfileId NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(bool addonsLocked READ addonsLocked NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(bool canManageAddons READ canManageAddons NOTIFY profilesChanged FINAL)
     Q_PROPERTY(stremio::qt::ProfileListModel* profiles READ profiles CONSTANT FINAL)
 
 public:
@@ -44,16 +50,23 @@ public:
     quint64 lastSubmittedOperationId() const;
     QString selectedProfileId() const;
     QString selectedProfileName() const;
+    bool isMasterAccount() const;
+    bool canManageProfiles() const;
+    quint32 maxProfiles() const;
+    QString activeProfileId() const;
+    bool addonsLocked() const;
+    bool canManageAddons() const;
     ProfileListModel* profiles() const;
 
     Q_INVOKABLE void openPicker();
     Q_INVOKABLE void closePicker();
     Q_INVOKABLE void selectProfile(const QString& profileId, const QString& pin);
-    Q_INVOKABLE void createProfile(const QString& name, const QString& role, const QString& profilePin,
-                                   const QString& ownerPin);
-    Q_INVOKABLE void updateProfile(const QString& profileId, const QString& name, const QString& role,
-                                   const QString& newPin, bool clearPin, const QString& ownerPin);
-    Q_INVOKABLE void deleteProfile(const QString& profileId, const QString& ownerPin);
+    Q_INVOKABLE void selectProfileForEdit(const QString& profileId);
+    Q_INVOKABLE void createProfile(const QString& name, bool cloneAddons, const QString& pin, bool canManageAddons,
+                                   int avatar, const QString& gravatarHash);
+    Q_INVOKABLE void updateProfile(const QString& profileId, const QString& name, const QString& pin,
+                                   bool canManageAddons, int avatar, const QString& gravatarHash);
+    Q_INVOKABLE void deleteProfile(const QString& profileId);
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void clearManagerMessage();
 
@@ -66,7 +79,7 @@ signals:
 private:
     quint64 beginManagerOperation();
     void clearPendingManagerOperation();
-    void handleProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId);
+    void handleProfilesUpdated(const CloudProfilesState& state);
     void handlePickerState(bool open, const QString& error);
     void handleManagerMessage(const QString& message);
 
@@ -74,6 +87,11 @@ private:
     ProfileListModel* m_profilesModel = nullptr;
     QString m_selectedProfileId;
     QString m_selectedProfileName;
+    bool m_isMasterAccount = false;
+    bool m_canManageProfiles = false;
+    quint32 m_maxProfiles = 0;
+    bool m_addonsLocked = false;
+    bool m_canManageAddons = true;
     bool m_open = false;
     QString m_errorMessage;
     QString m_managerMessage;
