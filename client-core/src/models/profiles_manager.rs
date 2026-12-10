@@ -41,10 +41,10 @@ impl ProfilesManagerController {
         Self { runtime, ui }
     }
 
-    /// Opens the cloud profile picker and asks upstream to load the
+    /// Opens the cloud profiles manager and asks upstream to load the
     /// full `ProfilesManager` state (per-profile add-ons and content
     /// settings) for the manage view.
-    pub fn open_picker(&self) {
+    pub fn open_profiles_manager(&self) {
         self.runtime.dispatch(RuntimeAction {
             field: Some(AppModelField::ProfilesManager),
             action: Action::Load(ActionLoad::ProfilesManager(None)),
@@ -55,20 +55,43 @@ impl ProfilesManagerController {
         });
     }
 
-    pub fn close_picker(&self) {
+    /// Closes the cloud profiles manager, unloading the upstream model.
+    pub fn close_profiles_manager(&self) {
+        self.runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::ProfilesManager),
+            action: Action::Unload,
+        });
         self.ui.emit(UiEvent::ProfilePickerState {
             open: false,
             error: String::new(),
         });
     }
 
-    /// Switches the active cloud profile. An empty `profile_id`
-    /// switches back to the master account; an empty `pin` means no
-    /// PIN was supplied. A wrong PIN surfaces as an `Event::Error`
-    /// for `Event::ProfileSwitched` in the event loop, which keeps
-    /// the picker open with the error message.
+    /// Switches the active cloud profile. An empty `profile_id`, or
+    /// the master account's own id, switches back to the master
+    /// account; an empty `pin` means no PIN was supplied. A wrong PIN
+    /// surfaces as an `Event::Error` for `Event::ProfileSwitched` in
+    /// the event loop, which keeps the picker open with the error.
     pub fn switch_profile(&self, profile_id: &str, pin: &str) {
         let profile_id = parse_user_id(profile_id);
+        let profile_id = match profile_id {
+            Some(candidate) => {
+                let master_id = self.runtime.model().ok().and_then(|model| {
+                    model.ctx.profile.auth.as_ref().map(|auth| {
+                        auth.user
+                            .parent_id
+                            .clone()
+                            .unwrap_or_else(|| auth.user.id.clone())
+                    })
+                });
+                if master_id.as_ref() == Some(&candidate) {
+                    None
+                } else {
+                    Some(candidate)
+                }
+            }
+            None => None,
+        };
         let pin = (!pin.is_empty()).then(|| pin.to_owned());
         self.ui.emit(UiEvent::ProfileManagerError(String::new()));
         self.runtime.dispatch(RuntimeAction {

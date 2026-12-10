@@ -1031,6 +1031,10 @@ void BridgeClient::handleRustGuestLogin() {
 
 void BridgeClient::handleRustLoggedOut() {
     m_impl->lastAuth = AuthState {};
+    // A cloud picker left open across logout must not replay as open
+    // for a later-created controller; the picker also closes itself
+    // on the loggedOut signal below.
+    m_impl->lastPickerState = std::make_pair(false, QString {});
     StremioImageProvider* provider = nullptr;
     {
         const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);

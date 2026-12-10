@@ -506,8 +506,8 @@ mod bridge_impl {
 
             /// Switches the active upstream cloud profile (empty id = master).
             fn select_profile(&self, profile_id: &str, pin: &str) -> Result<()>;
-            fn open_profile_picker(&self) -> Result<()>;
-            fn close_profile_picker(&self) -> Result<()>;
+            fn open_profiles_manager(&self) -> Result<()>;
+            fn close_profiles_manager(&self) -> Result<()>;
             fn select_profile_for_edit(&self, profile_id: &str) -> Result<()>;
             fn create_profile(
                 &self,
@@ -855,12 +855,12 @@ mod bridge_impl {
             self.with_controllers(|c| c.profiles.select_for_edit(profile_id))
         }
 
-        fn open_profile_picker(&self) -> Result<(), String> {
-            self.with_controllers(|c| c.profiles.open_picker())
+        fn open_profiles_manager(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.open_profiles_manager())
         }
 
-        fn close_profile_picker(&self) -> Result<(), String> {
-            self.with_controllers(|c| c.profiles.close_picker())
+        fn close_profiles_manager(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.close_profiles_manager())
         }
 
         fn create_profile(

@@ -5,7 +5,6 @@
 #include "qt_bridge_cxx/lib.h"
 
 #include <QByteArray>
-#include <QRegularExpression>
 
 #include <utility>
 
@@ -20,6 +19,7 @@ ProfilePickerController::ProfilePickerController(BridgeClient* bridge, QObject* 
         connect(m_bridge, &BridgeClient::profilePickerStateUpdated, this, &ProfilePickerController::handlePickerState);
         connect(m_bridge, &BridgeClient::profileManagerMessageReceived, this,
                 &ProfilePickerController::handleManagerMessage);
+        connect(m_bridge, &BridgeClient::loggedOut, this, &ProfilePickerController::handleLoggedOut);
         m_bridge->replayProfilesState();
     }
 }
@@ -64,6 +64,22 @@ QString ProfilePickerController::selectedProfileName() const {
     return m_selectedProfileName;
 }
 
+QString ProfilePickerController::activeProfileName() const {
+    return m_selectedProfileName;
+}
+
+bool ProfilePickerController::loading() const {
+    return m_loading;
+}
+
+void ProfilePickerController::setLoading(bool loading) {
+    if (m_loading == loading) {
+        return;
+    }
+    m_loading = loading;
+    emit stateChanged();
+}
+
 bool ProfilePickerController::isMasterAccount() const {
     return m_isMasterAccount;
 }
@@ -98,7 +114,7 @@ void ProfilePickerController::openPicker() {
     }
     clearError();
     clearManagerMessage();
-    m_bridge->withActiveSession([](const auto& session) { session.open_profile_picker(); });
+    m_bridge->withActiveSession([](const auto& session) { session.open_profiles_manager(); });
 }
 
 void ProfilePickerController::closePicker() {
@@ -109,7 +125,7 @@ void ProfilePickerController::closePicker() {
         }
         return;
     }
-    m_bridge->withActiveSession([](const auto& session) { session.close_profile_picker(); });
+    m_bridge->withActiveSession([](const auto& session) { session.close_profiles_manager(); });
 }
 
 void ProfilePickerController::selectProfile(const QString& profileId, const QString& pin) {
@@ -120,10 +136,14 @@ void ProfilePickerController::selectProfile(const QString& profileId, const QStr
         m_errorMessage.clear();
         emit stateChanged();
     }
+    setLoading(true);
     const QByteArray idUtf8 = profileId.toUtf8();
     const QByteArray pinUtf8 = pin.toUtf8();
-    m_bridge->withSession(
-        [&idUtf8, &pinUtf8](const auto& session) { session.select_profile(toRustStr(idUtf8), toRustStr(pinUtf8)); });
+    if (!m_bridge->withSession([&idUtf8, &pinUtf8](const auto& session) {
+            session.select_profile(toRustStr(idUtf8), toRustStr(pinUtf8));
+        })) {
+        setLoading(false);
+    }
 }
 
 void ProfilePickerController::selectProfileForEdit(const QString& profileId) {
@@ -141,6 +161,7 @@ void ProfilePickerController::createProfile(const QString& name, bool cloneAddon
         return;
     }
     clearManagerMessage();
+    setLoading(true);
     const QByteArray nameUtf8 = name.toUtf8();
     const QByteArray pinUtf8 = pin.toUtf8();
     const QByteArray gravatarUtf8 = gravatarHash.toUtf8();
@@ -149,6 +170,7 @@ void ProfilePickerController::createProfile(const QString& name, bool cloneAddon
                                    toRustStr(gravatarUtf8));
         })) {
         clearPendingManagerOperation();
+        setLoading(false);
     }
 }
 
@@ -159,15 +181,7 @@ void ProfilePickerController::updateProfile(const QString& profileId, const QStr
         return;
     }
     clearManagerMessage();
-    static const QRegularExpression validPin(QStringLiteral("\\A[0-9]{4,12}\\z"));
-    if (!pin.isEmpty() && !validPin.match(pin).hasMatch()) {
-        m_managerMessage = tr("PIN must contain between 4 and 12 digits");
-        m_managerIsSuccess = false;
-        m_managerMessageOperationId = 0;
-        clearPendingManagerOperation();
-        emit managerMessageChanged();
-        return;
-    }
+    setLoading(true);
     const QByteArray idUtf8 = profileId.toUtf8();
     const QByteArray nameUtf8 = name.toUtf8();
     const QByteArray pinUtf8 = pin.toUtf8();
@@ -177,6 +191,7 @@ void ProfilePickerController::updateProfile(const QString& profileId, const QStr
                                    toRustStr(gravatarUtf8));
         })) {
         clearPendingManagerOperation();
+        setLoading(false);
     }
 }
 
@@ -186,9 +201,11 @@ void ProfilePickerController::deleteProfile(const QString& profileId) {
         return;
     }
     clearManagerMessage();
+    setLoading(true);
     const QByteArray idUtf8 = profileId.toUtf8();
     if (!m_bridge->withActiveSession([&](const auto& session) { session.delete_profile(toRustStr(idUtf8)); })) {
         clearPendingManagerOperation();
+        setLoading(false);
     }
 }
 
@@ -247,6 +264,18 @@ void ProfilePickerController::handleProfilesUpdated(const CloudProfilesState& st
         }
     }
     emit profilesChanged();
+    setLoading(false);
+}
+
+void ProfilePickerController::handleLoggedOut() {
+    const bool wasOpen = m_open;
+    const bool hadError = !m_errorMessage.isEmpty();
+    m_open = false;
+    m_errorMessage.clear();
+    setLoading(false);
+    if (wasOpen || hadError) {
+        emit stateChanged();
+    }
 }
 
 void ProfilePickerController::handlePickerState(bool open, const QString& error) {
@@ -259,6 +288,9 @@ void ProfilePickerController::handlePickerState(bool open, const QString& error)
 }
 
 void ProfilePickerController::handleManagerMessage(const QString& message) {
+    if (!message.isEmpty()) {
+        setLoading(false);
+    }
     const bool isWarning = false;
     const bool isSuccess = false;
     const quint64 operationId = message.isEmpty() ? 0 : std::exchange(m_pendingManagerOperationId, 0);

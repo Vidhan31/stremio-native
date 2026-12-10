@@ -29,6 +29,8 @@ class ProfilePickerController final : public QObject {
     Q_PROPERTY(quint64 lastSubmittedOperationId READ lastSubmittedOperationId NOTIFY managerOperationChanged FINAL)
     Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY profilesChanged FINAL)
     Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(QString activeProfileName READ activeProfileName NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(bool loading READ loading NOTIFY stateChanged FINAL)
     Q_PROPERTY(bool isMasterAccount READ isMasterAccount NOTIFY profilesChanged FINAL)
     Q_PROPERTY(bool canManageProfiles READ canManageProfiles NOTIFY profilesChanged FINAL)
     Q_PROPERTY(quint32 maxProfiles READ maxProfiles NOTIFY profilesChanged FINAL)
@@ -50,6 +52,8 @@ public:
     quint64 lastSubmittedOperationId() const;
     QString selectedProfileId() const;
     QString selectedProfileName() const;
+    QString activeProfileName() const;
+    bool loading() const;
     bool isMasterAccount() const;
     bool canManageProfiles() const;
     quint32 maxProfiles() const;
@@ -79,7 +83,9 @@ signals:
 private:
     quint64 beginManagerOperation();
     void clearPendingManagerOperation();
+    void setLoading(bool loading);
     void handleProfilesUpdated(const CloudProfilesState& state);
+    void handleLoggedOut();
     void handlePickerState(bool open, const QString& error);
     void handleManagerMessage(const QString& message);
 
@@ -93,6 +99,7 @@ private:
     bool m_addonsLocked = false;
     bool m_canManageAddons = true;
     bool m_open = false;
+    bool m_loading = false;
     QString m_errorMessage;
     QString m_managerMessage;
     bool m_managerIsSuccess = false;

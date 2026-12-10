@@ -1053,7 +1053,19 @@ private slots:
         QCOMPARE(addons.activeSource(), QStringLiteral("Installed"));
         QCOMPARE(addons.activeType(), QStringLiteral("All"));
         QVERIFY(addons.canReorder());
+        QVERIFY(addons.canMutateAddons());
         QCOMPARE(addons.itemsModel()->count(), 0);
+
+        // A restricted sub-profile locks add-on mutations.
+        emit bridge.addonPermissionsUpdated(true, false);
+        QVERIFY(addons.addonsLocked());
+        QVERIFY(!addons.canManageAddons());
+        QVERIFY(!addons.canMutateAddons());
+        QVERIFY(!addons.canReorder());
+
+        emit bridge.addonPermissionsUpdated(false, true);
+        QVERIFY(addons.canMutateAddons());
+        QVERIFY(addons.canReorder());
 
         stremio::qt::AddonItemEntry cinemeta;
         cinemeta.id = QStringLiteral("com.stremio.cinemeta");
@@ -1151,6 +1163,7 @@ private slots:
         QCOMPARE(picker.profiles()->count(), 2);
         QCOMPARE(picker.selectedProfileId(), owner.id);
         QCOMPARE(picker.selectedProfileName(), QStringLiteral("Main"));
+        QCOMPARE(picker.activeProfileName(), QStringLiteral("Main"));
         QVERIFY(picker.isMasterAccount());
         QVERIFY(picker.canManageProfiles());
         QCOMPARE(picker.maxProfiles(), quint32 {5});
@@ -1169,6 +1182,16 @@ private slots:
 
         picker.clearManagerMessage();
         QVERIFY(picker.managerMessage().isEmpty());
+
+        // PIN policy is enforced upstream: an invalid PIN is submitted
+        // without any local validation message.
+        picker.updateProfile(kids.id, kids.name, QStringLiteral("12a"), true, 0, QString());
+        QVERIFY(picker.managerMessage().isEmpty());
+        QVERIFY(!picker.loading());
+
+        // Logout closes the picker cleanly.
+        emit bridge.loggedOut();
+        QVERIFY(!picker.open());
 
         emit bridge.dataExportSynced(false, 3, QString());
         QVERIFY(!auth.dataExportLoading());
