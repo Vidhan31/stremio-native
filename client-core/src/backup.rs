@@ -173,7 +173,22 @@ pub async fn preview_restore(path: &Path) -> Result<RestorePreview, BackupError>
     .map_err(|_| BackupError::WorkerStopped)?
 }
 
-pub async fn restore(path: &Path, expected_checksum: &str) -> Result<RestorePreview, BackupError> {
+/// Restores a backup archive into the application database.
+///
+/// `restore_session_profile` must only be true when the matching
+/// vault credentials (auth + master key) are being restored from the
+/// same archive; otherwise the archived signed-in profile row is
+/// excluded so the destination's current session stays bound to its
+/// own credentials. Non-session rows restore either way.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "restore_session_profile selects whether the archived signed-in row may replace the current one"
+)]
+pub async fn restore(
+    path: &Path,
+    expected_checksum: &str,
+    restore_session_profile: bool,
+) -> Result<RestorePreview, BackupError> {
     let path = path.to_path_buf();
     let expected_checksum = expected_checksum.to_owned();
     let (manifest, mut payload) = tokio::task::spawn_blocking(move || {
@@ -187,18 +202,39 @@ pub async fn restore(path: &Path, expected_checksum: &str) -> Result<RestorePrev
     let mut conn = crate::db::get_conn()
         .await
         .map_err(|_| BackupError::Database)?;
-    restore_payload_into_conn(&mut conn, &mut payload).await?;
+    restore_payload_into_conn(&mut conn, &mut payload, restore_session_profile).await?;
     Ok(result_preview)
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "restore_session_profile selects whether the archived signed-in row may replace the current one"
+)]
 async fn restore_payload_into_conn(
     conn: &mut turso::Connection,
     payload: &mut DatabasePayload,
+    restore_session_profile: bool,
 ) -> Result<(), BackupError> {
     let transaction = conn
         .transaction()
         .await
         .map_err(|_| BackupError::Database)?;
+    // Without the archive's matching vault credentials, the current
+    // signed-in profile row must survive the restore untouched.
+    let preserved_profile_row = if restore_session_profile {
+        None
+    } else {
+        let mut rows = transaction
+            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
+            .await
+            .map_err(|_| BackupError::Database)?;
+        let preserved = match rows.next().await.map_err(|_| BackupError::Database)? {
+            Some(row) => Some(row.get::<String>(0).map_err(|_| BackupError::Database)?),
+            None => None,
+        };
+        drop(rows);
+        preserved
+    };
     for table in RESTORE_TABLES.iter().rev() {
         // Archives that predate a table (no `core_storage` rows before
         // the single account scope, no legacy tables in current backups)
@@ -229,7 +265,20 @@ async fn restore_payload_into_conn(
                 }
             }
         }
+        if table == "core_storage" && !restore_session_profile {
+            rows.retain(|row| row.first().and_then(serde_json::Value::as_str) != Some("profile"));
+        }
         restore_table(&transaction, table, rows).await?;
+    }
+    if let Some(preserved) = preserved_profile_row {
+        transaction
+            .execute(
+                "INSERT INTO core_storage (key, value) VALUES ('profile', ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [preserved],
+            )
+            .await
+            .map_err(|_| BackupError::Database)?;
     }
     transaction
         .commit()
@@ -691,7 +740,7 @@ mod tests {
             )]),
         };
 
-        restore_payload_into_conn(&mut conn, &mut payload)
+        restore_payload_into_conn(&mut conn, &mut payload, false)
             .await
             .expect("restore payload");
 
@@ -731,7 +780,7 @@ mod tests {
             )]),
         };
 
-        restore_payload_into_conn(&mut conn, &mut payload)
+        restore_payload_into_conn(&mut conn, &mut payload, true)
             .await
             .expect("restore payload");
 
@@ -790,7 +839,7 @@ mod tests {
                 ),
             ]),
         };
-        restore_payload_into_conn(&mut conn, &mut payload)
+        restore_payload_into_conn(&mut conn, &mut payload, false)
             .await
             .expect("restore legacy payload");
 
@@ -853,7 +902,7 @@ mod tests {
                 ]],
             )]),
         };
-        restore_payload_into_conn(&mut conn, &mut payload)
+        restore_payload_into_conn(&mut conn, &mut payload, false)
             .await
             .expect("restore legacy download payload");
 
@@ -886,6 +935,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_without_session_credentials_preserves_current_profile_row() {
+        let mut conn = open_test_restore_db().await;
+        conn.execute_batch(
+            "INSERT INTO core_storage (key, value) VALUES ('profile', 'current-profile');
+             INSERT INTO core_storage (key, value) VALUES ('other', 'current-other');",
+        )
+        .await
+        .expect("seed current buckets");
+
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![
+                    vec![
+                        serde_json::json!("profile"),
+                        serde_json::json!("archived-profile"),
+                    ],
+                    vec![
+                        serde_json::json!("other"),
+                        serde_json::json!("archived-other"),
+                    ],
+                ],
+            )]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore credential-free payload");
+
+        let mut rows = conn
+            .query("SELECT key, value FROM core_storage ORDER BY key", ())
+            .await
+            .expect("query restored buckets");
+        let mut restored = Vec::new();
+        while let Some(row) = rows.next().await.expect("next row") {
+            restored.push((
+                row.get::<String>(0).expect("bucket key"),
+                row.get::<String>(1).expect("bucket value"),
+            ));
+        }
+        assert_eq!(
+            restored,
+            vec![
+                ("other".to_owned(), "archived-other".to_owned()),
+                ("profile".to_owned(), "current-profile".to_owned()),
+            ],
+            "non-session buckets restore while the signed-in profile row is preserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_without_session_credentials_drops_archived_profile_without_current() {
+        let mut conn = open_test_restore_db().await;
+
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![vec![
+                    serde_json::json!("profile"),
+                    serde_json::json!("archived-profile"),
+                ]],
+            )]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore credential-free payload");
+
+        let mut rows = conn
+            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
+            .await
+            .expect("query profile bucket");
+        assert!(
+            rows.next().await.expect("next row").is_none(),
+            "an archived signed-in row without matching credentials is not installed"
+        );
+    }
+
+    #[tokio::test]
     async fn restore_current_archive_preserves_legacy_tables() {
         let mut conn = open_test_restore_db().await;
         conn.execute(
@@ -904,7 +1030,7 @@ mod tests {
                 vec![vec![serde_json::json!("key"), serde_json::json!("value")]],
             )]),
         };
-        restore_payload_into_conn(&mut conn, &mut payload)
+        restore_payload_into_conn(&mut conn, &mut payload, false)
             .await
             .expect("restore current payload");
 

@@ -279,6 +279,20 @@ pub async fn exportable_secrets() -> Result<Vec<(String, SecretKind, Vec<u8>)>, 
     Ok(secrets)
 }
 
+/// Whether the entries carry both vault credentials that belong to
+/// the archived signed-in profile row (auth token and master key).
+/// A backup restore may only replace that row when they are present.
+pub fn secret_entries_include_profile_credentials(
+    entries: &[crate::backup::SecretExportEntry],
+) -> bool {
+    let auth_ref = CredentialRef::stremio_auth_account().expose_id().to_owned();
+    let master_ref = CredentialRef::stremio_master_key().expose_id().to_owned();
+    entries.iter().any(|entry| entry.credential_ref == auth_ref)
+        && entries
+            .iter()
+            .any(|entry| entry.credential_ref == master_ref)
+}
+
 pub async fn restore_secrets(
     entries: Vec<crate::backup::SecretExportEntry>,
 ) -> Result<(), IntegrationError> {

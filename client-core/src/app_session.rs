@@ -430,17 +430,51 @@ impl OperationsController {
                 } else {
                     None
                 };
+                // The archived signed-in profile row may only replace
+                // the current one together with its matching vault
+                // credentials from the same archive.
+                let restore_session_profile = secrets.as_ref().is_some_and(|entries| {
+                    integrations::secret_entries_include_profile_credentials(entries)
+                });
                 let safety = paths::get().root().join("backups").join(format!(
                     "pre-restore-{}.zip",
                     chrono::Utc::now().format("%Y%m%d-%H%M%S")
                 ));
-                backup::create_backup(&safety, None).await?;
-                let restored = backup::restore(&path, &expected_checksum).await?;
+                let safety_manifest = backup::create_backup(&safety, None).await?;
+                // Snapshot the current vault entries before touching
+                // anything, so a credential restore failure can roll
+                // both the database and the vault back to the
+                // pre-restore binding (the safety archive carries no
+                // secrets, so it cannot undo vault writes alone).
+                let rollback_secrets: Vec<backup::SecretExportEntry> =
+                    integrations::exportable_secrets()
+                        .await?
+                        .into_iter()
+                        .map(|(credential_ref, kind, value)| backup::SecretExportEntry {
+                            credential_ref,
+                            kind,
+                            value,
+                        })
+                        .collect();
+                let restored = backup::restore(
+                    &path,
+                    &expected_checksum,
+                    restore_session_profile,
+                )
+                .await?;
                 if let Some(secrets) = secrets
                     && let Err(error) = integrations::restore_secrets(secrets).await
                 {
+                    let db_rollback = backup::restore(
+                        &safety,
+                        &safety_manifest.payload_checksum,
+                        true,
+                    )
+                    .await;
+                    let vault_rollback =
+                        integrations::restore_secrets(rollback_secrets).await;
                     return Err(anyhow::anyhow!(
-                        "Database restore applied, but restoring encrypted credentials failed: {error}. Restart the app to rebuild runtime state."
+                        "Restoring encrypted credentials failed after the database restore ({error}); rollback: database {db_rollback:?}, credentials {vault_rollback:?}. Restart the app to rebuild runtime state."
                     ));
                 }
                 Ok::<_, anyhow::Error>(restored)
