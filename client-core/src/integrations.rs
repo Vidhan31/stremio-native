@@ -533,7 +533,13 @@ pub async fn resolve_explicit_selection(mut selected: Selected) -> Selected {
     };
     let hash = hex::encode(info_hash);
     let magnet = format!("magnet:?xt=urn:btih:{hash}");
-    let scope_id = crate::profile_scope::active_scope().await;
+    let scope_id = match crate::profile_scope::active_scope().await {
+        Ok(scope_id) => scope_id,
+        Err(error) => {
+            tracing::warn!(%error, "could not read the active profile identity for debrid resolution");
+            return selected;
+        }
+    };
     let Ok(providers) = enabled_debrid_providers(&scope_id).await else {
         return selected;
     };

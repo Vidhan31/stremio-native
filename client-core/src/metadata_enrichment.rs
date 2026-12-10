@@ -43,7 +43,13 @@ pub fn request(ui: UiHandle, external_id: String) {
         if !is_token_current(token) {
             return;
         }
-        let scope_id = crate::profile_scope::active_scope().await;
+        let scope_id = match crate::profile_scope::active_scope().await {
+            Ok(scope_id) => scope_id,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the active profile identity for metadata enrichment");
+                return;
+            }
+        };
         if !is_token_current(token) {
             return;
         }

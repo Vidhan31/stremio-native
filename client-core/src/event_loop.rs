@@ -93,7 +93,24 @@ fn schedule_debrid_annotations(
         return;
     }
     tokio::spawn(async move {
-        let scope_id = crate::profile_scope::active_scope().await;
+        // Prefer the live session identity over a stored-profile read:
+        // the vault read can lag a profile switch, and account-scoped
+        // debrid annotations must not fall back to the guest scope.
+        let live_scope = runtime
+            .model()
+            .ok()
+            .and_then(|model| model.ctx.profile.uid())
+            .map(|uid| crate::profile_scope::scope_for_uid(Some(&uid)));
+        let scope_id = match live_scope {
+            Some(scope_id) => scope_id,
+            None => match crate::profile_scope::active_scope().await {
+                Ok(scope_id) => scope_id,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the active profile identity for debrid annotations");
+                    return;
+                }
+            },
+        };
         let Ok(providers) = crate::integrations::enabled_debrid_providers(&scope_id).await else {
             return;
         };

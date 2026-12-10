@@ -133,7 +133,7 @@ impl IntegrationController {
         let chat_id = chat_id.to_owned();
         tokio::spawn(async move {
             let result = async {
-                let profile = profile_scope::active_scope().await;
+                let profile = profile_scope::active_scope().await?;
                 let status = match provider.as_str() {
                     "Real-Debrid" => format_debrid_status(
                         integrations::configure_debrid(
@@ -232,7 +232,7 @@ impl IntegrationController {
         let provider = provider.to_owned();
         tokio::spawn(async move {
             let result = async {
-                let profile = profile_scope::active_scope().await;
+                let profile = profile_scope::active_scope().await?;
                 match provider.as_str() {
                     "Real-Debrid" => {
                         integrations::disconnect_debrid(
@@ -534,7 +534,7 @@ impl OperationsController {
         let preset = preset.to_owned();
         tokio::spawn(async move {
             let result = async {
-                let scope_id = profile_scope::active_scope().await;
+                let scope_id = profile_scope::active_scope().await?;
                 db::set_profile_setting(&scope_id, "home-layout-preset", &preset).await
             }
             .await;
@@ -553,7 +553,7 @@ impl OperationsController {
         let path = PathBuf::from(path);
         tokio::spawn(async move {
             let result = async {
-                let scope_id = profile_scope::active_scope().await;
+                let scope_id = profile_scope::active_scope().await?;
                 let managed = paths::get().root().join("themes").join(scope_id.as_str());
                 let manifest = customization::import_theme_manifest(&path, &managed)?;
                 db::set_profile_setting(
@@ -582,7 +582,7 @@ impl OperationsController {
         let path = PathBuf::from(path);
         tokio::spawn(async move {
             let result = async {
-                let scope_id = profile_scope::active_scope().await;
+                let scope_id = profile_scope::active_scope().await?;
                 let preset = db::get_profile_setting(&scope_id, "home-layout-preset")
                     .await?
                     .unwrap_or_else(|| "Side Rail".to_owned());
@@ -606,7 +606,7 @@ impl OperationsController {
         let path = PathBuf::from(path);
         tokio::spawn(async move {
             let result = async {
-                let scope_id = profile_scope::active_scope().await;
+                let scope_id = profile_scope::active_scope().await?;
                 let layout = customization::import_player_layout(&path)?;
                 db::set_profile_setting(
                     &scope_id,
@@ -629,7 +629,7 @@ impl OperationsController {
         let path = PathBuf::from(path);
         tokio::spawn(async move {
             let result = async {
-                let scope_id = profile_scope::active_scope().await;
+                let scope_id = profile_scope::active_scope().await?;
                 let layout = db::get_profile_setting(&scope_id, "player-layout-v1")
                     .await?
                     .and_then(|value| serde_json::from_str(&value).ok())
@@ -649,7 +649,7 @@ impl OperationsController {
         let ui = self.ui.clone();
         tokio::spawn(async move {
             let result = async {
-                let scope_id = profile_scope::active_scope().await;
+                let scope_id = profile_scope::active_scope().await?;
                 db::delete_profile_setting(&scope_id, "theme-manifest-v1").await?;
                 db::delete_profile_setting(&scope_id, "player-layout-v1").await?;
                 db::delete_profile_setting(&scope_id, "home-layout-preset").await?;
@@ -1281,7 +1281,7 @@ impl AppSession {
         );
         let legacy_tidb_key =
             (!config.tidb_api_key.is_empty()).then(|| config.tidb_api_key.clone());
-        secure_settings::activate_scope(&profile_scope::active_scope().await, legacy_tidb_key)
+        secure_settings::activate_scope(&profile_scope::active_scope().await?, legacy_tidb_key)
             .await
             .context("could not load the profile credential settings")?;
         if !config.tidb_api_key.is_empty() {
@@ -1444,12 +1444,21 @@ impl AppSession {
 
         let discord_rpc = Arc::new(discord::DiscordRpc::new());
         let playback_selections = Arc::new(PlaybackSelections::default());
-        let ranking_scope = profile_scope::active_scope().await;
-        let ranking_mode_str = db::get_profile_setting(&ranking_scope, "stream-ranking-mode")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "Smart".to_owned());
+        let ranking_scope = match profile_scope::active_scope().await {
+            Ok(scope_id) => Some(scope_id),
+            Err(error) => {
+                tracing::warn!(%error, "could not read the active profile identity for ranking preferences");
+                None
+            }
+        };
+        let ranking_mode_str = match &ranking_scope {
+            Some(scope_id) => db::get_profile_setting(scope_id, "stream-ranking-mode")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "Smart".to_owned()),
+            None => "Smart".to_owned(),
+        };
         let ranking_mode = match ranking_mode_str.as_str() {
             "Quality" => stream_ranking::RankingMode::Quality,
             "Smallest" => stream_ranking::RankingMode::Smallest,
@@ -1458,10 +1467,13 @@ impl AppSession {
             _ => stream_ranking::RankingMode::Smart,
         };
         playback_selections.set_ranking_mode(ranking_mode);
-        let show_filtered = matches!(
-            db::get_profile_setting(&ranking_scope, "stream-show-filtered").await,
-            Ok(Some(value)) if value == "true"
-        );
+        let show_filtered = match &ranking_scope {
+            Some(scope_id) => matches!(
+                db::get_profile_setting(scope_id, "stream-show-filtered").await,
+                Ok(Some(value)) if value == "true"
+            ),
+            None => false,
+        };
         playback_selections.set_show_filtered(show_filtered);
         ui.emit(UiEvent::RankingSettings {
             mode: ranking_mode_str,
@@ -1548,8 +1560,14 @@ impl AppSession {
         {
             let startup_ui = ui.clone();
             tokio::spawn(async move {
-                let scope_id = profile_scope::active_scope().await;
-                refresh_integration_projection(&startup_ui, &scope_id, None).await;
+                match profile_scope::active_scope().await {
+                    Ok(scope_id) => {
+                        refresh_integration_projection(&startup_ui, &scope_id, None).await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read the active profile identity for the integration projection");
+                    }
+                }
             });
         }
         let operations_controller = OperationsController {
@@ -2057,18 +2075,30 @@ pub(crate) async fn refresh_integration_projection(
 }
 
 async fn load_profile_customization(ui: &UiHandle) {
-    let scope_id = profile_scope::active_scope().await;
-    let preset = db::get_profile_setting(&scope_id, "home-layout-preset")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "Side Rail".to_owned());
-    let manifest = db::get_profile_setting(&scope_id, "theme-manifest-v1")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_str::<customization::ThemeManifestV1>(&value).ok())
-        .filter(|manifest| manifest.validate().is_ok());
+    let scope_id = match profile_scope::active_scope().await {
+        Ok(scope_id) => Some(scope_id),
+        Err(error) => {
+            tracing::warn!(%error, "could not read the active profile identity for profile customization");
+            None
+        }
+    };
+    let preset = match &scope_id {
+        Some(scope_id) => db::get_profile_setting(scope_id, "home-layout-preset")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Side Rail".to_owned()),
+        None => "Side Rail".to_owned(),
+    };
+    let manifest = match &scope_id {
+        Some(scope_id) => db::get_profile_setting(scope_id, "theme-manifest-v1")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str::<customization::ThemeManifestV1>(&value).ok())
+            .filter(|manifest| manifest.validate().is_ok()),
+        None => None,
+    };
 
     if let Some(manifest) = manifest {
         ui.emit(UiEvent::ThemeAppearance(ThemeAppearanceUpdate::Manifest(
@@ -2134,7 +2164,13 @@ fn ranking_mode_name(mode: stream_ranking::RankingMode) -> &'static str {
 
 fn persist_profile_setting(key: &'static str, value: &'static str) {
     tokio::spawn(async move {
-        let scope_id = profile_scope::active_scope().await;
+        let scope_id = match profile_scope::active_scope().await {
+            Ok(scope_id) => scope_id,
+            Err(error) => {
+                tracing::warn!(%error, key, "could not persist profile setting without the active identity");
+                return;
+            }
+        };
         if let Err(error) = db::set_profile_setting(&scope_id, key, value).await {
             tracing::warn!(%error, key, "could not persist profile setting");
         }
