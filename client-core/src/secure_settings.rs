@@ -75,6 +75,20 @@ pub async fn activate_scope(
     Ok(())
 }
 
+/// Binds later credential updates and clears to `scope_id` without a
+/// loaded key, for when activating that scope failed (e.g. its vault
+/// entry could not be read). The cached key is cleared so the
+/// outgoing profile's secret is never used — or overwritten — under
+/// the new identity.
+pub fn bind_scope_without_key(scope_id: &str) {
+    replace_cached_secret(Vec::new());
+    scope_id.clone_into(
+        &mut ACTIVE_SCOPE
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+}
+
 pub async fn set_tidb_api_key(value: &str) -> Result<(), CredentialError> {
     let scope_id = ACTIVE_SCOPE
         .read()

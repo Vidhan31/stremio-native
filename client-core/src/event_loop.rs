@@ -1137,7 +1137,14 @@ fn handle_core_event(
             let ui = ui.clone();
             core_env::spawn_on_runtime(async move {
                 if let Err(error) = crate::secure_settings::activate_scope(&scope_id, None).await {
+                    // Bind to the new profile anyway (without its key)
+                    // so credential writes/clears cannot land on the
+                    // outgoing profile, and surface the failure.
+                    crate::secure_settings::bind_scope_without_key(&scope_id);
                     tracing::warn!(%error, "could not load profile credential settings after profile switch");
+                    ui.emit(UiEvent::IntegrationsStatus(format!(
+                        "Could not load this profile's credential settings: {error}"
+                    )));
                 }
                 let ranking_mode_str =
                     crate::db::get_profile_setting(&scope_id, "stream-ranking-mode")
