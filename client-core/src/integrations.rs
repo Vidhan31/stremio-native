@@ -298,6 +298,16 @@ pub async fn restore_secrets(
 ) -> Result<(), IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     for mut entry in entries {
+        // A debrid credential entry may only land on a debrid
+        // provider reference (computed scope reference or the legacy
+        // single-segment scope form the scope migration preserved);
+        // anything else could overwrite another provider's — or the
+        // account's — vault entry.
+        if entry.kind == SecretKind::DebridCredential
+            && !is_debrid_provider_reference(&entry.credential_ref)
+        {
+            return Err(CredentialError::InvalidReference.into());
+        }
         let reference = CredentialRef::new(entry.credential_ref)?;
         let value = std::mem::take(&mut entry.value);
         store
@@ -307,13 +317,55 @@ pub async fn restore_secrets(
     Ok(())
 }
 
+/// Whether `reference` is the computed scope reference for
+/// `provider`, or a legacy reference proven to belong to that
+/// provider. The legacy form is `debrid/<scope>/<provider-short>`
+/// with exactly one scope segment: migration 5 re-keyed legacy
+/// integration rows to the upstream scope while preserving their
+/// vault references, which the pre-migration code had built as
+/// `debrid/<legacy-local-profile-id>/<provider-short>`.
+fn debrid_reference_belongs_to_provider(
+    reference: &str,
+    computed: &CredentialRef,
+    provider: ProviderKind,
+) -> bool {
+    if reference == computed.expose_id() {
+        return true;
+    }
+    let short = provider_db_name(provider).trim_start_matches("debrid:");
+    let mut parts = reference.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some("debrid"), Some(scope), Some(name), None)
+            if !scope.is_empty() && name == short
+    )
+}
+
+/// Whether `reference` has the debrid provider-reference shape for
+/// any known provider (computed or legacy scope form; see
+/// [`debrid_reference_belongs_to_provider`]).
+fn is_debrid_provider_reference(reference: &str) -> bool {
+    ProviderKind::ALL.iter().any(|provider| {
+        let short = provider_db_name(*provider).trim_start_matches("debrid:");
+        let mut parts = reference.split('/');
+        matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some("debrid"), Some(scope), Some(name), None)
+                if !scope.is_empty() && name == short
+        )
+    })
+}
+
 /// The vault reference currently stored on a provider's integration
-/// row, if any. Migrated rows can point at a legacy-scoped reference
-/// that differs from the computed scope reference.
+/// row, if any and if it belongs to that provider. Migrated rows can
+/// point at a legacy-scoped reference that differs from the computed
+/// scope reference; a stored reference belonging to another provider
+/// is never treated as this provider's to replace or delete.
 async fn stored_credential_ref(
     scope_id: &str,
-    provider: &str,
+    provider: ProviderKind,
 ) -> Result<Option<CredentialRef>, IntegrationError> {
+    let computed = debrid_reference(scope_id, provider)?;
     let conn = crate::db::get_conn()
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -321,7 +373,7 @@ async fn stored_credential_ref(
         .query(
             "SELECT credential_ref FROM profile_integrations
               WHERE profile_id = ? AND provider = ?",
-            (scope_id, provider),
+            (scope_id, provider_db_name(provider)),
         )
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -329,8 +381,10 @@ async fn stored_credential_ref(
         Some(row) => row
             .get::<Option<String>>(0)
             .map_err(|_| IntegrationError::Database)?
-            .map(CredentialRef::new)
-            .transpose()?,
+            .and_then(|value| CredentialRef::new(value).ok())
+            .filter(|reference| {
+                debrid_reference_belongs_to_provider(reference.expose_id(), &computed, provider)
+            }),
         None => None,
     };
     drop(rows);
@@ -344,7 +398,7 @@ pub async fn configure_debrid(
 ) -> Result<AccountStatus, IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     let reference = debrid_reference(scope_id, provider)?;
-    let replaced_reference = stored_credential_ref(scope_id, provider_db_name(provider)).await?;
+    let replaced_reference = stored_credential_ref(scope_id, provider).await?;
     store
         .put(
             &reference,
@@ -546,7 +600,7 @@ pub async fn disconnect_debrid(
     // Delete the vault entry the row actually references (a migrated
     // row can point at a legacy-scoped entry) as well as the computed
     // scope entry, so disconnect cannot orphan the migrated secret.
-    let stored = stored_credential_ref(scope_id, provider_db_name(provider)).await?;
+    let stored = stored_credential_ref(scope_id, provider).await?;
     if let Some(stored) = stored.as_ref()
         && stored != &reference
     {
@@ -745,5 +799,80 @@ mod tests {
             let reference = debrid_reference("owner", provider).expect("reference");
             assert!(reference.expose_id().starts_with("debrid/owner/"));
         }
+    }
+
+    #[test]
+    fn only_computed_or_legacy_references_belong_to_a_debrid_provider() {
+        let computed = debrid_reference("upstream-1", ProviderKind::RealDebrid).expect("reference");
+        let legacy = "debrid/11111111-1111-4111-8111-111111111111/real-debrid";
+
+        assert!(debrid_reference_belongs_to_provider(
+            computed.expose_id(),
+            &computed,
+            ProviderKind::RealDebrid
+        ));
+        assert!(debrid_reference_belongs_to_provider(
+            legacy,
+            &computed,
+            ProviderKind::RealDebrid
+        ));
+        assert!(!debrid_reference_belongs_to_provider(
+            "debrid/11111111-1111-4111-8111-111111111111/all-debrid",
+            &computed,
+            ProviderKind::RealDebrid
+        ));
+        assert!(!debrid_reference_belongs_to_provider(
+            "metadata/upstream-1/tmdb",
+            &computed,
+            ProviderKind::RealDebrid
+        ));
+        assert!(!debrid_reference_belongs_to_provider(
+            "debrid/upstream-1/extra/real-debrid",
+            &computed,
+            ProviderKind::RealDebrid
+        ));
+        assert!(is_debrid_provider_reference(legacy));
+        assert!(!is_debrid_provider_reference("stremio-auth/default"));
+    }
+
+    #[tokio::test]
+    async fn restore_secrets_rejects_debrid_entries_on_non_debrid_references() {
+        use credential_store::MemoryCredentialStore;
+
+        let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::default());
+        install(Arc::clone(&store));
+
+        let rejected = restore_secrets(vec![crate::backup::SecretExportEntry {
+            credential_ref: "stremio-auth/default".to_owned(),
+            kind: SecretKind::DebridCredential,
+            value: b"not-a-debrid-secret".to_vec(),
+        }])
+        .await;
+        assert_eq!(
+            rejected,
+            Err(IntegrationError::Credential(
+                CredentialError::InvalidReference
+            )),
+            "a debrid entry must not overwrite the account auth vault slot"
+        );
+
+        let accepted_ref =
+            CredentialRef::new("debrid/11111111-1111-4111-8111-111111111111/all-debrid")
+                .expect("valid legacy reference");
+        restore_secrets(vec![crate::backup::SecretExportEntry {
+            credential_ref: accepted_ref.expose_id().to_owned(),
+            kind: SecretKind::DebridCredential,
+            value: b"all-debrid-secret".to_vec(),
+        }])
+        .await
+        .expect("legacy debrid reference restores");
+        assert_eq!(
+            store
+                .get(&accepted_ref)
+                .await
+                .expect("restored secret")
+                .expose(),
+            b"all-debrid-secret"
+        );
     }
 }
