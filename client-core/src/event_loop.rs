@@ -83,6 +83,40 @@ pub fn project_stream_selection_views(
     ui.emit(build_stream_selections_event(stream_selection_views));
 }
 
+/// The scope of the identity currently live in the runtime model:
+/// the signed-in user's id, or the guest scope when signed out.
+fn live_profile_scope(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) -> String {
+    runtime
+        .model()
+        .ok()
+        .and_then(|model| model.ctx.profile.uid())
+        .map_or_else(
+            || crate::profile_scope::DEFAULT_SCOPE.to_owned(),
+            |uid| crate::profile_scope::scope_for_uid(Some(&uid)),
+        )
+}
+
+/// Loads one scope's desktop credential settings. On failure the
+/// scope is bound without its key (so writes cannot land on the
+/// previous identity) and the failure is reported to the UI.
+async fn activate_secure_settings(ui: &UiHandle, scope_id: &str) {
+    if let Err(error) = crate::secure_settings::activate_scope(scope_id, None).await {
+        crate::secure_settings::bind_scope_without_key(scope_id);
+        tracing::warn!(%error, scope_id, "could not load profile credential settings");
+        ui.emit(UiEvent::IntegrationsStatus(format!(
+            "Could not load this profile's credential settings: {error}"
+        )));
+    }
+}
+
+/// Rebinds desktop secure settings to `scope_id` off the event path.
+fn spawn_secure_settings_rebind(ui: &UiHandle, scope_id: String) {
+    let ui = ui.clone();
+    core_env::spawn_on_runtime(async move {
+        activate_secure_settings(&ui, &scope_id).await;
+    });
+}
+
 fn schedule_debrid_annotations(
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     playback_selections: Arc<PlaybackSelections>,
@@ -1136,16 +1170,7 @@ fn handle_core_event(
             let playback_selections = Arc::clone(playback_selections);
             let ui = ui.clone();
             core_env::spawn_on_runtime(async move {
-                if let Err(error) = crate::secure_settings::activate_scope(&scope_id, None).await {
-                    // Bind to the new profile anyway (without its key)
-                    // so credential writes/clears cannot land on the
-                    // outgoing profile, and surface the failure.
-                    crate::secure_settings::bind_scope_without_key(&scope_id);
-                    tracing::warn!(%error, "could not load profile credential settings after profile switch");
-                    ui.emit(UiEvent::IntegrationsStatus(format!(
-                        "Could not load this profile's credential settings: {error}"
-                    )));
-                }
+                activate_secure_settings(&ui, &scope_id).await;
                 let ranking_mode_str =
                     crate::db::get_profile_setting(&scope_id, "stream-ranking-mode")
                         .await
@@ -1206,6 +1231,9 @@ fn handle_core_event(
             // A refresh pull under the outgoing account will be discarded
             // by core without a completion; release its claim.
             ui_state.invalidate_inflight_refresh_user_pull();
+            // Desktop credential settings follow the now-signed-out
+            // (guest) scope from the live identity on every transition.
+            spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
             ui_state.set_profile_picker_open(false);
             let _ = ui_state.consume_profile_manager_operation();
             if ui_state.take_pending_sync() {
@@ -1246,10 +1274,14 @@ fn handle_core_event(
                     // in flight for the previous one, whose completion core
                     // will discard silently; release its claim.
                     ui_state.invalidate_inflight_refresh_user_pull();
+                    // Bind desktop credential settings to the newly
+                    // signed-in identity from the live model.
+                    spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
                 }
             }
         }
         Event::UserAccountDeleted { .. } => {
+            spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
             ui.emit(UiEvent::Loading(false));
             ui.emit(UiEvent::LoggedOut);
         }
