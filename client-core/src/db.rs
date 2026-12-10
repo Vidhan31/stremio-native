@@ -226,7 +226,7 @@ async fn run_migrations(conn: &mut Connection) -> anyhow::Result<()> {
             2 => migrate_downloads_and_local_media(&transaction).await?,
             3 => migrate_to_single_account_scope(&transaction).await?,
             4 => migrate_profile_settings_scope(&transaction).await?,
-            5 => migrate_legacy_real_debrid_scope(&transaction).await?,
+            5 => migrate_legacy_integration_scope(&transaction).await?,
             unsupported => {
                 return Err(anyhow::anyhow!(
                     "no database migration is registered for version {unsupported}"
@@ -397,8 +397,9 @@ async fn migrate_profiles(transaction: &turso::transaction::Transaction<'_>) -> 
 ///   never satisfy;
 /// - download jobs are device-wide, so their rows are re-keyed to
 ///   `"default"` to stay visible after the move;
-/// - enabled Real-Debrid rows are re-keyed to the upstream-user scope
-///   by the v5 migration (their vault references are preserved).
+/// - enabled Real-Debrid, `AllDebrid`, TMDB, and notification rows are
+///   re-keyed to the upstream-user scope by the v5 migration (their
+///   vault references are preserved).
 async fn migrate_to_single_account_scope(
     transaction: &turso::transaction::Transaction<'_>,
 ) -> anyhow::Result<()> {
@@ -496,15 +497,16 @@ async fn migrate_profile_settings_scope(
     Ok(())
 }
 
-/// Re-keys enabled legacy Real-Debrid integration rows from the
-/// selected local profile to that profile's upstream-user scope (the
-/// `auth.user.id` in the copied `profile` bucket, or `"default"` for
-/// a guest profile), preserving each row's vault `credential_ref`.
-/// The v3 rebuild above copied `profile_id` verbatim, which the
-/// account-scoped integration lookups can never match. Rows already
-/// keyed by an upstream scope are untouched, so this also repairs
-/// databases that already applied v3.
-async fn migrate_legacy_real_debrid_scope(
+/// Re-keys the selected legacy profile's enabled Real-Debrid,
+/// `AllDebrid`, TMDB, and notification integration rows to that
+/// profile's upstream-user scope (the `auth.user.id` in the copied
+/// `profile` bucket, or `"default"` for a guest profile — including
+/// when no profile row was stored at all), preserving each row's
+/// vault `credential_ref`. The v3 rebuild above copied `profile_id`
+/// verbatim, which the account-scoped integration lookups can never
+/// match. Rows already keyed by an upstream scope are untouched, so
+/// this also repairs databases that already applied v3.
+async fn migrate_legacy_integration_scope(
     transaction: &turso::transaction::Transaction<'_>,
 ) -> anyhow::Result<()> {
     let mut rows = transaction
@@ -546,34 +548,43 @@ async fn migrate_legacy_real_debrid_scope(
         None => None,
     };
     drop(rows);
-    let Some(profile_json) = profile_json else {
-        return Ok(());
-    };
-    let destination = serde_json::from_str::<serde_json::Value>(&profile_json)
-        .ok()
+    // An absent stored profile is the guest case (read errors above
+    // still propagate): migrate to the guest scope instead of
+    // leaving the legacy rows keyed by the local profile id.
+    let destination = profile_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
         .and_then(|value| value["auth"]["user"]["id"].as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| crate::profile_scope::DEFAULT_SCOPE.to_owned());
     if destination == legacy_id {
         return Ok(());
     }
 
-    transaction
-        .execute(
-            "INSERT OR IGNORE INTO profile_integrations (
-                 profile_id, provider, enabled, credential_ref, metadata_json
-             ) SELECT ?, provider, enabled, credential_ref, metadata_json
-                 FROM profile_integrations
-                WHERE profile_id = ? AND provider = 'debrid:real-debrid' AND enabled = 1",
-            (destination, legacy_id.clone()),
-        )
-        .await?;
-    transaction
-        .execute(
-            "DELETE FROM profile_integrations
-              WHERE profile_id = ? AND provider = 'debrid:real-debrid' AND enabled = 1",
-            [legacy_id],
-        )
-        .await?;
+    for provider in [
+        "debrid:real-debrid",
+        "debrid:all-debrid",
+        "metadata:tmdb",
+        "webhook",
+        "telegram",
+    ] {
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO profile_integrations (
+                     profile_id, provider, enabled, credential_ref, metadata_json
+                 ) SELECT ?, provider, enabled, credential_ref, metadata_json
+                     FROM profile_integrations
+                    WHERE profile_id = ? AND provider = ? AND enabled = 1",
+                (destination.clone(), legacy_id.clone(), provider),
+            )
+            .await?;
+        transaction
+            .execute(
+                "DELETE FROM profile_integrations
+                  WHERE profile_id = ? AND provider = ? AND enabled = 1",
+                (legacy_id.clone(), provider),
+            )
+            .await?;
+    }
     Ok(())
 }
 
@@ -1146,6 +1157,20 @@ mod tests {
         )
         .await
         .expect("insert legacy Real-Debrid row");
+        for (provider, credential_ref) in [
+            ("debrid:all-debrid", format!("debrid/{active}/all-debrid")),
+            ("metadata:tmdb", format!("metadata/{active}/tmdb")),
+            ("webhook", format!("notification/{active}/webhook")),
+            ("telegram", format!("notification/{active}/telegram")),
+        ] {
+            conn.execute(
+                "INSERT INTO profile_integrations (profile_id, provider, enabled, credential_ref, metadata_json)
+                 VALUES (?, ?, 1, ?, '{}')",
+                (active, provider, credential_ref),
+            )
+            .await
+            .expect("insert legacy integration row");
+        }
 
         run_migrations(&mut conn)
             .await
@@ -1207,34 +1232,50 @@ mod tests {
 
         let mut rows = conn
             .query(
-                "SELECT profile_id, credential_ref FROM profile_integrations \
-                 WHERE provider = 'debrid:real-debrid'",
+                "SELECT provider, profile_id, credential_ref FROM profile_integrations \
+                 ORDER BY provider",
                 (),
             )
             .await
-            .expect("query Real-Debrid row");
-        let migrated = rows
-            .next()
-            .await
-            .expect("next row")
-            .map(|row| {
-                (
-                    row.get::<String>(0).expect("migrated scope"),
-                    row.get::<String>(1).expect("preserved credential ref"),
-                )
-            })
-            .expect("Real-Debrid row survives the migration");
+            .expect("query migrated integration rows");
+        let mut migrated = Vec::new();
+        while let Some(row) = rows.next().await.expect("next row") {
+            migrated.push((
+                row.get::<String>(0).expect("provider"),
+                row.get::<String>(1).expect("migrated scope"),
+                row.get::<String>(2).expect("preserved credential ref"),
+            ));
+        }
         assert_eq!(
             migrated,
-            (
-                "upstream-user-1".to_owned(),
-                format!("debrid/{active}/real-debrid")
-            ),
-            "enabled Real-Debrid rows move to the upstream-user scope keeping their vault reference"
-        );
-        assert!(
-            rows.next().await.expect("next row").is_none(),
-            "the legacy-scoped Real-Debrid row is gone"
+            vec![
+                (
+                    "debrid:all-debrid".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("debrid/{active}/all-debrid"),
+                ),
+                (
+                    "debrid:real-debrid".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("debrid/{active}/real-debrid"),
+                ),
+                (
+                    "metadata:tmdb".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("metadata/{active}/tmdb"),
+                ),
+                (
+                    "telegram".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("notification/{active}/telegram"),
+                ),
+                (
+                    "webhook".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("notification/{active}/webhook"),
+                ),
+            ],
+            "enabled legacy integration rows move to the upstream-user scope keeping their vault references"
         );
         drop(rows);
 
@@ -1242,7 +1283,7 @@ mod tests {
         // `local_profiles` row: inserts must not fail the legacy FK.
         conn.execute(
             "INSERT INTO profile_integrations (profile_id, provider, enabled)
-             VALUES ('upstream-user-1', 'webhook', 1)",
+             VALUES ('upstream-user-1', 'metadata:omdb', 1)",
             (),
         )
         .await
@@ -1256,6 +1297,62 @@ mod tests {
         )
         .await
         .expect("download row accepts the device scope");
+    }
+
+    #[tokio::test]
+    async fn legacy_integration_migration_without_profile_row_uses_guest_scope() {
+        let mut conn = memory_connection().await;
+        conn.execute_batch(
+            "CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE local_profiles (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+             CREATE TABLE core_storage (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE profile_integrations (
+                 profile_id TEXT NOT NULL, provider TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 0, credential_ref TEXT,
+                 metadata_json TEXT NOT NULL DEFAULT '{}',
+                 PRIMARY KEY(profile_id, provider)
+             );
+             INSERT INTO app_state VALUES ('active_profile_id', 'legacy-guest');
+             INSERT INTO profile_integrations VALUES (
+                 'legacy-guest', 'debrid:real-debrid', 1,
+                 'debrid/legacy-guest/real-debrid', '{}'
+             );",
+        )
+        .await
+        .expect("seed guest legacy integration schema");
+
+        let transaction = conn.transaction().await.expect("begin migration");
+        migrate_legacy_integration_scope(&transaction)
+            .await
+            .expect("migrate legacy integrations");
+        transaction.commit().await.expect("commit migration");
+
+        let mut rows = conn
+            .query(
+                "SELECT profile_id, credential_ref FROM profile_integrations",
+                (),
+            )
+            .await
+            .expect("query migrated guest row");
+        let migrated = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| {
+                (
+                    row.get::<String>(0).expect("migrated scope"),
+                    row.get::<String>(1).expect("preserved credential ref"),
+                )
+            })
+            .expect("guest Real-Debrid row survives the migration");
+        assert_eq!(
+            migrated,
+            (
+                crate::profile_scope::DEFAULT_SCOPE.to_owned(),
+                "debrid/legacy-guest/real-debrid".to_owned()
+            ),
+            "with no stored upstream profile the guest scope receives the legacy row"
+        );
     }
 
     #[tokio::test]
