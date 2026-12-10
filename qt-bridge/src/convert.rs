@@ -696,6 +696,9 @@ pub(crate) fn dispatch_ui_event(
             UiEvent::ProfileManagerError(message) => {
                 ffi::on_profile_manager_message(receiver, message);
             }
+            UiEvent::ProfileManagerCompleted => {
+                ffi::on_profile_manager_completed(receiver);
+            }
             UiEvent::DataExportSynced(view) => {
                 ffi::on_data_export_synced(
                     receiver,

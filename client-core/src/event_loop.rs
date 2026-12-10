@@ -1118,8 +1118,11 @@ fn handle_core_event(
     match &event {
         Event::UserPulledFromAPI { .. } => {
             // A profile modification refreshes the user through this same
-            // success event; settle any in-flight manager operation with it.
-            let _ = ui_state.consume_profile_manager_operation();
+            // success event; settle any in-flight manager operation with it
+            // and acknowledge the completion to its submitter.
+            if ui_state.consume_profile_manager_operation() {
+                ui.emit(UiEvent::ProfileManagerCompleted);
+            }
             let outcome = ui_state.consume_user_pull_success();
             if outcome.completed_refresh && ui_state.take_pending_sync() {
                 // A refresh retained behind this one runs now.

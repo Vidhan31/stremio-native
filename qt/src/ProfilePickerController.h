@@ -90,6 +90,7 @@ private:
     void handleLoggedOut();
     void handlePickerState(bool open, const QString& error);
     void handleManagerMessage(const QString& message);
+    void handleManagerCompleted();
 
     QPointer<BridgeClient> m_bridge;
     ProfileListModel* m_profilesModel = nullptr;

@@ -106,6 +106,7 @@ signals:
     void addonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
     void profilePickerStateUpdated(bool open, const QString& error);
     void profileManagerMessageReceived(const QString& message);
+    void profileManagerOperationCompleted();
     void profileSwitchedCleanup();
 
     void authUpdated(const stremio::qt::AuthState& state);
@@ -171,6 +172,7 @@ private:
     void handleRustAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
     void handleRustProfilePickerState(bool open, const QString& error);
     void handleRustProfileManagerMessage(const QString& message);
+    void handleRustProfileManagerCompleted();
     void handleRustAuthUpdated(const AuthState& state);
     void handleRustAuthLoading(bool loading);
     void handleRustAuthError(const QString& error);

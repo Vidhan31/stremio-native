@@ -249,6 +249,10 @@ struct CallbackAccess {
         postToReceiver(receiver, [message](BridgeClient* client) { client->handleRustProfileManagerMessage(message); });
     }
 
+    static void onProfileManagerCompleted(std::size_t receiver) {
+        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustProfileManagerCompleted(); });
+    }
+
     static void onAuthUpdated(std::size_t receiver, const AuthState& state) {
         postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustAuthUpdated(state); });
     }
@@ -1000,6 +1004,10 @@ void BridgeClient::handleRustProfileManagerMessage(const QString& message) {
     emit profileManagerMessageReceived(message);
 }
 
+void BridgeClient::handleRustProfileManagerCompleted() {
+    emit profileManagerOperationCompleted();
+}
+
 void BridgeClient::handleRustAuthUpdated(const AuthState& state) {
     m_impl->lastAuth = state;
     StremioImageProvider* provider = nullptr;
@@ -1313,6 +1321,10 @@ void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error) {
 
 void on_profile_manager_message(std::size_t receiver, rust::Str message) {
     stremio::qt::CallbackAccess::onProfileManagerMessage(receiver, stremio::qt::toQString(message));
+}
+
+void on_profile_manager_completed(std::size_t receiver) {
+    stremio::qt::CallbackAccess::onProfileManagerCompleted(receiver);
 }
 
 void on_auth_updated(std::size_t receiver, const AuthStateData& state) {

@@ -19,6 +19,8 @@ ProfilePickerController::ProfilePickerController(BridgeClient* bridge, QObject* 
         connect(m_bridge, &BridgeClient::profilePickerStateUpdated, this, &ProfilePickerController::handlePickerState);
         connect(m_bridge, &BridgeClient::profileManagerMessageReceived, this,
                 &ProfilePickerController::handleManagerMessage);
+        connect(m_bridge, &BridgeClient::profileManagerOperationCompleted, this,
+                &ProfilePickerController::handleManagerCompleted);
         connect(m_bridge, &BridgeClient::loggedOut, this, &ProfilePickerController::handleLoggedOut);
         m_bridge->replayProfilesState();
     }
@@ -271,6 +273,9 @@ void ProfilePickerController::handleProfilesUpdated(const CloudProfilesState& st
         }
     }
     emit profilesChanged();
+    // A snapshot can arrive for many reasons; it settles the spinner
+    // but must not retire a pending manager operation. Only the
+    // operation's own completion (or error) clears that below.
     setLoading(false);
 }
 
@@ -279,6 +284,7 @@ void ProfilePickerController::handleLoggedOut() {
     const bool hadError = !m_errorMessage.isEmpty();
     m_open = false;
     m_errorMessage.clear();
+    clearPendingManagerOperation();
     setLoading(false);
     if (wasOpen || hadError) {
         emit stateChanged();
@@ -292,6 +298,13 @@ void ProfilePickerController::handlePickerState(bool open, const QString& error)
     m_open = open;
     m_errorMessage = error;
     emit stateChanged();
+}
+
+void ProfilePickerController::handleManagerCompleted() {
+    // Terminal success acknowledgment for the submitted operation:
+    // only now is its pending ID retired.
+    clearPendingManagerOperation();
+    setLoading(false);
 }
 
 void ProfilePickerController::handleManagerMessage(const QString& message) {

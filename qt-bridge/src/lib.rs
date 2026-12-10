@@ -427,6 +427,7 @@ mod bridge_impl {
             );
             fn on_profile_picker_state(receiver: usize, open: bool, error: &str);
             fn on_profile_manager_message(receiver: usize, message: &str);
+            fn on_profile_manager_completed(receiver: usize);
 
             fn on_auth_updated(receiver: usize, state: &AuthStateData);
             fn on_auth_loading(receiver: usize, loading: bool);

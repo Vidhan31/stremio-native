@@ -1075,6 +1075,9 @@ pub enum UiEvent {
     },
     /// Cloud profile manager error or status text changed.
     ProfileManagerError(String),
+    /// A submitted profile create/update/delete operation completed
+    /// successfully (terminal acknowledgment for its submitter).
+    ProfileManagerCompleted,
     /// Clears transient UI dialogs and caches immediately on profile switch.
     ProfileSwitchedCleanup,
 
