@@ -1185,7 +1185,7 @@ private slots:
 
         // PIN policy is enforced upstream: an invalid PIN is submitted
         // without any local validation message.
-        picker.updateProfile(kids.id, kids.name, QStringLiteral("12a"), true, 0, QString());
+        picker.updateProfile(kids.id, kids.name, QStringLiteral("12a"), false, true, 0, QString());
         QVERIFY(picker.managerMessage().isEmpty());
         QVERIFY(!picker.loading());
 
@@ -1199,6 +1199,37 @@ private slots:
 
         auth.clearDataExportMessage();
         QVERIFY(auth.dataExportMessage().isEmpty());
+    }
+
+    void profileManagerFailureClearsLoadingAndSurfacesError() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::ProfilePickerController picker(&bridge);
+
+        emit bridge.profilePickerStateUpdated(true, QString());
+        QVERIFY(picker.open());
+
+        // A failed create/update/delete arrives as a manager message: it
+        // must clear the loading state left by the submitted operation and
+        // show the error in the picker instead of spinning forever.
+        picker.createProfile(QStringLiteral("Kids"), true, QString(), true, 0, QString());
+        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not create profile: name too short"));
+        QVERIFY(!picker.loading());
+        QCOMPARE(picker.managerMessage(), QStringLiteral("Could not create profile: name too short"));
+        QVERIFY(!picker.managerIsSuccess());
+        QCOMPARE(picker.managerMessageOperationId(), quint64 {0});
+        QCOMPARE(picker.lastSubmittedOperationId(), quint64 {0});
+
+        // The pending operation was settled, so a retry is accepted and
+        // its failure surfaces the same way.
+        picker.updateProfile(QStringLiteral("sub-2"), QStringLiteral("Kids"), QString(), true, true, 0, QString());
+        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not update profile: offline"));
+        QVERIFY(!picker.loading());
+        QCOMPARE(picker.managerMessage(), QStringLiteral("Could not update profile: offline"));
+
+        picker.deleteProfile(QStringLiteral("sub-2"));
+        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not delete profile: offline"));
+        QVERIFY(!picker.loading());
+        QCOMPARE(picker.managerMessage(), QStringLiteral("Could not delete profile: offline"));
     }
 };
 

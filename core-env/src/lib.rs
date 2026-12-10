@@ -585,8 +585,8 @@ fn master_key_vault_reference() -> credential_store::CredentialRef {
     credential_store::CredentialRef::stremio_master_key()
 }
 
-/// Legacy per-local-profile vault reference, used only to migrate or
-/// delete credentials written before the single-account storage scope.
+/// Legacy per-local-profile vault reference, used only to migrate
+/// credentials written before the single-account storage scope.
 fn legacy_vault_reference(profile_id: &str) -> Result<credential_store::CredentialRef, EnvError> {
     credential_store::CredentialRef::stremio_auth(profile_id)
         .map_err(|error| credential_error("credential reference", &error))
@@ -605,27 +605,6 @@ static PROFILE_CREDENTIAL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new
 
 fn profile_credential_lock() -> &'static tokio::sync::Mutex<()> {
     PROFILE_CREDENTIAL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-/// Deletes a legacy per-local-profile auth credential from the OS vault.
-///
-/// Transitional helper for databases created before the single-account
-/// storage scope: old local profiles were vaulted under
-/// `stremio-auth/<uuid>`. Deleting a legacy local profile (still
-/// possible until the local picker is removed) uses this to avoid
-/// orphaning its vault entry. New profile storage never writes these
-/// references.
-///
-/// # Errors
-///
-/// Returns an error if the OS credential store deletion fails for a
-/// reason other than the credential already being absent.
-pub async fn delete_legacy_auth_credential(profile_id: &str) -> Result<(), EnvError> {
-    let reference = legacy_vault_reference(profile_id)?;
-    match credential_store().delete(&reference).await {
-        Ok(()) | Err(credential_store::CredentialError::Missing) => Ok(()),
-        Err(error) => Err(credential_error("delete legacy profile credential", &error)),
-    }
 }
 
 async fn delete_profile_secrets(

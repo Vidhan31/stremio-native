@@ -179,7 +179,8 @@ void ProfilePickerController::createProfile(const QString& name, bool cloneAddon
 }
 
 void ProfilePickerController::updateProfile(const QString& profileId, const QString& name, const QString& pin,
-                                            bool canManageAddons, int avatar, const QString& gravatarHash) {
+                                            bool removePin, bool canManageAddons, int avatar,
+                                            const QString& gravatarHash) {
     const quint64 operationId = beginManagerOperation();
     if (operationId == 0) {
         return;
@@ -191,8 +192,8 @@ void ProfilePickerController::updateProfile(const QString& profileId, const QStr
     const QByteArray pinUtf8 = pin.toUtf8();
     const QByteArray gravatarUtf8 = gravatarHash.toUtf8();
     if (!m_bridge->withActiveSession([&](const auto& session) {
-            session.update_profile(toRustStr(idUtf8), toRustStr(nameUtf8), toRustStr(pinUtf8), canManageAddons, avatar,
-                                   toRustStr(gravatarUtf8));
+            session.update_profile(toRustStr(idUtf8), toRustStr(nameUtf8), toRustStr(pinUtf8), removePin,
+                                   canManageAddons, avatar, toRustStr(gravatarUtf8));
         })) {
         clearPendingManagerOperation();
         setLoading(false);

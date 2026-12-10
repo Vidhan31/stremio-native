@@ -211,26 +211,6 @@ pub async fn exportable_secrets() -> Result<Vec<(String, SecretKind, Vec<u8>)>, 
         .await
         .map_err(|_| IntegrationError::Database)?;
     let mut references = Vec::<(String, SecretKind)>::new();
-    let mut profiles = conn
-        .query("SELECT id FROM local_profiles", ())
-        .await
-        .map_err(|_| IntegrationError::Database)?;
-    while let Some(row) = profiles
-        .next()
-        .await
-        .map_err(|_| IntegrationError::Database)?
-    {
-        let profile_id = row
-            .get::<String>(0)
-            .map_err(|_| IntegrationError::Database)?;
-        references.push((
-            CredentialRef::stremio_auth(&profile_id)?
-                .expose_id()
-                .to_owned(),
-            SecretKind::StremioAuth,
-        ));
-    }
-    drop(profiles);
     references.push((
         CredentialRef::stremio_auth_account().expose_id().to_owned(),
         SecretKind::StremioAuth,

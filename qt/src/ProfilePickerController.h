@@ -70,7 +70,7 @@ public:
     Q_INVOKABLE void selectProfileForEdit(const QString& profileId);
     Q_INVOKABLE void createProfile(const QString& name, bool cloneAddons, const QString& pin, bool canManageAddons,
                                    int avatar, const QString& gravatarHash);
-    Q_INVOKABLE void updateProfile(const QString& profileId, const QString& name, const QString& pin,
+    Q_INVOKABLE void updateProfile(const QString& profileId, const QString& name, const QString& pin, bool removePin,
                                    bool canManageAddons, int avatar, const QString& gravatarHash);
     Q_INVOKABLE void deleteProfile(const QString& profileId);
     Q_INVOKABLE void clearError();

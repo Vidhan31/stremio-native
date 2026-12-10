@@ -13,12 +13,17 @@ Rectangle {
     property string pendingProfileId: ""
     property string pendingProfileName: ""
     property int pendingProfileAvatar: 0
-    property string pendingProfileGravatar: ""
+    property bool pendingProfileHasPin: false
     property bool pendingProfileCanManageAddons: true
     property bool pendingProfileIsMaster: false
+    property int createAvatarIndex: 0
+    property int editAvatarIndex: 0
     property double activeManagerOperationId: 0
     property Item previouslyFocusedItem: null
-    readonly property list<string> avatarOptions: ["0", "1", "2", "3", "4", "5", "6", "7"]
+    // Display colors for the upstream avatar presets (indices 0..7); the
+    // presets themselves are server-defined, these only label the choices.
+    readonly property list<string> avatarColors: ["#7b5bf5", "#e5484d", "#f5a623", "#22b365", "#3b82f6", "#ec5fa8",
+        "#14b8a6", "#f5c518"]
 
     visible: ProfilePickerController.open && AuthController.authenticated
     color: Theme.scrim
@@ -70,12 +75,11 @@ Rectangle {
         createPinInput.clearInput();
         createCloneAddonsCheck.checked = true;
         createCanManageCheck.checked = true;
-        createAvatarCombo.currentIndex = 0;
-        createGravatarInput.clearInput();
+        profilePickerViewRoot.createAvatarIndex = 0;
         editNameInput.clearInput();
         editNewPinInput.clearInput();
-        editAvatarCombo.currentIndex = 0;
-        editGravatarInput.clearInput();
+        editRemovePinCheck.checked = false;
+        profilePickerViewRoot.editAvatarIndex = 0;
         editCanManageCheck.checked = true;
         ProfilePickerController.clearError();
         initialFocusTimer.restart();
@@ -87,9 +91,13 @@ Rectangle {
     }
 
     function submitCreateProfile(): void {
+        // No gravatar_hash is collected: the server returns a full gravatar
+        // URL, but creation takes a hash, and the raw field encouraged
+        // pasting the URL. An empty hash leaves the new profile gravatar-free
+        // until proper avatar support is built.
         ProfilePickerController.createProfile(createNameInput.text, createCloneAddonsCheck.checked, createPinInput.text,
-                                              createCanManageCheck.checked, createAvatarCombo.currentIndex,
-                                              createGravatarInput.text);
+                                              createCanManageCheck.checked, profilePickerViewRoot.createAvatarIndex,
+                                              "");
         const operationId = ProfilePickerController.lastSubmittedOperationId;
         if (operationId !== 0) {
             profilePickerViewRoot.activeManagerOperationId = operationId;
@@ -97,9 +105,11 @@ Rectangle {
     }
 
     function submitUpdateProfile(): void {
+        // As in create, no gravatar_hash is sent (empty keeps the existing
+        // gravatar), so editing never overwrites it with its own URL.
         ProfilePickerController.updateProfile(profilePickerViewRoot.pendingProfileId, editNameInput.text,
-                                              editNewPinInput.text, editCanManageCheck.checked,
-                                              editAvatarCombo.currentIndex, editGravatarInput.text);
+                                              editNewPinInput.text, editRemovePinCheck.checked,
+                                              editCanManageCheck.checked, profilePickerViewRoot.editAvatarIndex, "");
         const operationId = ProfilePickerController.lastSubmittedOperationId;
         if (operationId !== 0) {
             profilePickerViewRoot.activeManagerOperationId = operationId;
@@ -401,14 +411,17 @@ Rectangle {
                                     profilePickerViewRoot.pendingProfileId = profileTile.profileId;
                                     profilePickerViewRoot.pendingProfileName = profileTile.name;
                                     profilePickerViewRoot.pendingProfileAvatar = profileTile.avatar;
-                                    profilePickerViewRoot.pendingProfileGravatar = profileTile.gravatar;
+                                    profilePickerViewRoot.pendingProfileHasPin = profileTile.hasPin;
                                     profilePickerViewRoot.pendingProfileCanManageAddons = profileTile.canManageAddons;
                                     profilePickerViewRoot.pendingProfileIsMaster = profileTile.isMaster;
                                     editNameInput.text = profileTile.name;
-                                    editAvatarCombo.currentIndex = Math.max(0, Math.min(7, profileTile.avatar));
-                                    editGravatarInput.text = profileTile.gravatar;
+                                    profilePickerViewRoot.editAvatarIndex = Math.max(0, Math.min(7,
+                                                                                                 profileTile.avatar));
+
+
                                     editCanManageCheck.checked = profileTile.canManageAddons;
                                     editNewPinInput.clearInput();
+                                    editRemovePinCheck.checked = false;
                                     profilePickerViewRoot.enterMode("edit");
                                     editNameInput.forceInputFocus();
                                 }
@@ -432,8 +445,7 @@ Rectangle {
                         createPinInput.clearInput();
                         createCloneAddonsCheck.checked = true;
                         createCanManageCheck.checked = true;
-                        createAvatarCombo.currentIndex = 0;
-                        createGravatarInput.clearInput();
+                        profilePickerViewRoot.createAvatarIndex = 0;
                         profilePickerViewRoot.enterMode("create");
                         createNameInput.forceInputFocus();
                     }
@@ -524,8 +536,6 @@ Rectangle {
                     spacing: Theme.spaceXs
 
                     Text {
-                        id: createAvatarLabel
-
                         text: qsTr("Avatar")
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
@@ -533,22 +543,51 @@ Rectangle {
                         font.weight: Font.Medium
                     }
 
-                    AppComboBox {
-                        id: createAvatarCombo
-
+                    RowLayout {
                         Layout.fillWidth: true
-                        model: profilePickerViewRoot.avatarOptions
-                        Accessible.labelledBy: createAvatarLabel
+                        spacing: Theme.spaceSm
+
+                        Repeater {
+                            model: profilePickerViewRoot.avatarColors.length
+
+                            delegate: T.Button {
+                                id: createAvatarSwatch
+
+                                required property int index
+
+                                implicitWidth: 36
+                                implicitHeight: 36
+                                padding: 0
+                                checkable: true
+                                checked: index === profilePickerViewRoot.createAvatarIndex
+                                focusPolicy: Qt.StrongFocus
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Avatar preset %1").arg(index + 1)
+                                onClicked: profilePickerViewRoot.createAvatarIndex = index
+
+                                background: Rectangle {
+                                    radius: createAvatarSwatch.height / 2
+                                    color: profilePickerViewRoot.avatarColors[createAvatarSwatch.index]
+                                    border.color: createAvatarSwatch.visualFocus ? Theme.focusRingColor : (
+                                                                                       createAvatarSwatch.checked
+                                                                                       ? Theme.textPrimary :
+                                                                                         "transparent")
+                                    border.width: createAvatarSwatch.visualFocus ? Theme.focusRingWidth :
+                                                                                   Theme.borderWidth
+                                }
+
+                                contentItem: Item {
+                                    AppIcon {
+                                        anchors.centerIn: parent
+                                        visible: createAvatarSwatch.checked
+                                        iconName: "checkmark"
+                                        iconSize: 16
+                                        tintColor: Theme.textOnAccent
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-
-                AppTextField {
-                    id: createGravatarInput
-
-                    Layout.fillWidth: true
-                    label: qsTr("Gravatar URL (optional)")
-                    placeholderText: qsTr("https://…")
-                    onSubmitted: profilePickerViewRoot.submitCreateProfile()
                 }
 
                 RowLayout {
@@ -595,6 +634,15 @@ Rectangle {
                     label: qsTr("New PIN (optional)")
                     placeholderText: qsTr("Leave blank to keep existing PIN")
                     isPassword: true
+                    enabled: !editRemovePinCheck.checked
+                }
+
+                AppCheckBox {
+                    id: editRemovePinCheck
+
+                    visible: profilePickerViewRoot.pendingProfileHasPin && !profilePickerViewRoot.pendingProfileIsMaster
+                    Layout.fillWidth: true
+                    text: qsTr("Remove PIN")
                 }
 
                 AppCheckBox {
@@ -609,8 +657,6 @@ Rectangle {
                     spacing: Theme.spaceXs
 
                     Text {
-                        id: editAvatarLabel
-
                         text: qsTr("Avatar")
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
@@ -618,22 +664,51 @@ Rectangle {
                         font.weight: Font.Medium
                     }
 
-                    AppComboBox {
-                        id: editAvatarCombo
-
+                    RowLayout {
                         Layout.fillWidth: true
-                        model: profilePickerViewRoot.avatarOptions
-                        Accessible.labelledBy: editAvatarLabel
+                        spacing: Theme.spaceSm
+
+                        Repeater {
+                            model: profilePickerViewRoot.avatarColors.length
+
+                            delegate: T.Button {
+                                id: editAvatarSwatch
+
+                                required property int index
+
+                                implicitWidth: 36
+                                implicitHeight: 36
+                                padding: 0
+                                checkable: true
+                                checked: index === profilePickerViewRoot.editAvatarIndex
+                                focusPolicy: Qt.StrongFocus
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Avatar preset %1").arg(index + 1)
+                                onClicked: profilePickerViewRoot.editAvatarIndex = index
+
+                                background: Rectangle {
+                                    radius: editAvatarSwatch.height / 2
+                                    color: profilePickerViewRoot.avatarColors[editAvatarSwatch.index]
+                                    border.color: editAvatarSwatch.visualFocus ? Theme.focusRingColor : (
+                                                                                     editAvatarSwatch.checked
+                                                                                     ? Theme.textPrimary :
+                                                                                       "transparent")
+                                    border.width: editAvatarSwatch.visualFocus ? Theme.focusRingWidth :
+                                                                                 Theme.borderWidth
+                                }
+
+                                contentItem: Item {
+                                    AppIcon {
+                                        anchors.centerIn: parent
+                                        visible: editAvatarSwatch.checked
+                                        iconName: "checkmark"
+                                        iconSize: 16
+                                        tintColor: Theme.textOnAccent
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-
-                AppTextField {
-                    id: editGravatarInput
-
-                    Layout.fillWidth: true
-                    label: qsTr("Gravatar URL (optional)")
-                    placeholderText: qsTr("https://…")
-                    onSubmitted: profilePickerViewRoot.submitUpdateProfile()
                 }
 
                 RowLayout {

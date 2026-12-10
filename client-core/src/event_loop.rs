@@ -261,6 +261,10 @@ fn resolve_trailer(
     clippy::too_many_lines,
     reason = "the event loop is a single ordered dispatcher for exhaustive runtime event transitions"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each controller is an independent event-loop dependency"
+)]
 pub fn start_event_loop(
     mut rx: futures::channel::mpsc::Receiver<RuntimeEvent<DesktopEnv, AppModel>>,
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
@@ -269,6 +273,7 @@ pub fn start_event_loop(
     playback_selections: Arc<PlaybackSelections>,
     navigation: NavigationController,
     discord_rpc: Arc<DiscordRpc>,
+    community_addons: crate::community_addons::CommunityAddonsController,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut first_render = true;
@@ -304,6 +309,7 @@ pub fn start_event_loop(
                                     &ui_state,
                                     &navigation,
                                     &playback_selections,
+                                    &community_addons,
                                 );
                             }
                             Err(_) => break,
@@ -665,6 +671,7 @@ pub fn start_event_loop(
                         if !profiles_picker_checked {
                             profiles_picker_checked = true;
                             if snapshot.profiles.len() > 1 {
+                                ui_state.set_profile_picker_open(true);
                                 ui.emit(UiEvent::ProfilePickerState {
                                     open: true,
                                     error: String::new(),
@@ -951,6 +958,7 @@ pub fn start_event_loop(
                         &ui_state,
                         &navigation,
                         &playback_selections,
+                        &community_addons,
                     );
                 }
             }
@@ -1042,6 +1050,7 @@ fn handle_core_event(
     ui_state: &Arc<AppUiState>,
     navigation: &NavigationController,
     playback_selections: &Arc<PlaybackSelections>,
+    community_addons: &crate::community_addons::CommunityAddonsController,
 ) {
     match event {
         Event::AddonsPulledFromAPI { .. } => {
@@ -1057,25 +1066,31 @@ fn handle_core_event(
 
     match &event {
         Event::UserPulledFromAPI { .. } => {
+            // A profile modification refreshes the user through this same
+            // success event; settle any in-flight manager operation with it.
+            let _ = ui_state.consume_profile_manager_operation();
             let outcome = ui_state.consume_user_pull_success();
             if outcome.completed_refresh && ui_state.take_pending_sync() {
                 // A refresh retained behind this one runs now.
                 crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
             }
         }
-        Event::ProfileSwitched { .. } => {
+        Event::ProfileSwitched { uid } => {
             // Upstream core has already reset and re-synced its model
             // state for the newly active profile; mirror the cleanup
             // for desktop-side caches and restart the board flow.
             playback_selections.clear();
+            community_addons.reset_for_profile_switch();
             crate::metadata_enrichment::clear();
             crate::models::addons::clear_pending_order();
             models::calendar::clear_sync_state();
             models::board::clear_sync_state();
             ui_state.set_guest_mode(false);
+            let _ = ui_state.consume_profile_manager_operation();
             ui.emit(UiEvent::ProfileSwitchedCleanup);
             let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
             ui.emit(UiEvent::NavigationChanged(transition.after));
+            ui_state.set_profile_picker_open(false);
             ui.emit(UiEvent::ProfilePickerState {
                 open: false,
                 error: String::new(),
@@ -1085,12 +1100,11 @@ fn handle_core_event(
                 .model()
                 .ok()
                 .and_then(|model| model.ctx.profile.auth_key().cloned());
-            if ui_state.arm_profile_addons_pull(auth_key) {
-                runtime.dispatch(RuntimeAction {
-                    field: Some(AppModelField::Ctx),
-                    action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
-                });
-            }
+            // Upstream already dispatched its own `pull_addons_from_api`
+            // for the new profile alongside this event (the
+            // `Internal::ProfileSwitched` effect), so only track that pull
+            // as this sync's in-flight pull instead of dispatching a second.
+            let _ = ui_state.replace_inflight_addon_pull_with_profile(auth_key);
             for action in [ActionCtx::SyncLibraryWithAPI, ActionCtx::PullNotifications] {
                 runtime.dispatch(RuntimeAction {
                     field: Some(AppModelField::Ctx),
@@ -1098,11 +1112,13 @@ fn handle_core_event(
                 });
             }
             // Per-account desktop secrets and ranking preferences follow
-            // the newly active upstream user id.
+            // the newly active upstream user id from the event itself:
+            // reading the stored profile here would race upstream's
+            // asynchronous `push_profile_to_storage` for the switch.
+            let scope_id = crate::profile_scope::scope_for_uid(uid.as_ref());
             let playback_selections = Arc::clone(playback_selections);
             let ui = ui.clone();
             core_env::spawn_on_runtime(async move {
-                let scope_id = crate::profile_scope::active_scope().await;
                 if let Err(error) = crate::secure_settings::activate_scope(&scope_id, None).await {
                     tracing::warn!(%error, "could not load profile credential settings after profile switch");
                 }
@@ -1129,6 +1145,7 @@ fn handle_core_event(
                     mode: ranking_mode_str,
                     show_filtered,
                 });
+                crate::app_session::refresh_integration_projection(&ui, &scope_id, None).await;
             });
         }
         Event::UserAddonsLocked { addons_locked } => {
@@ -1165,6 +1182,8 @@ fn handle_core_event(
             // A refresh pull under the outgoing account will be discarded
             // by core without a completion; release its claim.
             ui_state.invalidate_inflight_refresh_user_pull();
+            ui_state.set_profile_picker_open(false);
+            let _ = ui_state.consume_profile_manager_operation();
             if ui_state.take_pending_sync() {
                 crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
             }
@@ -1193,6 +1212,7 @@ fn handle_core_event(
                             .len()
                     });
                     if profile_count > 1 {
+                        ui_state.set_profile_picker_open(true);
                         ui.emit(UiEvent::ProfilePickerState {
                             open: true,
                             error: String::new(),
@@ -1238,6 +1258,17 @@ fn handle_core_event(
                     // A refresh retained behind this one runs now.
                     crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
                 }
+                // A failed profile create/update/delete surfaces here: the
+                // modification's follow-up user fetch reports its failure
+                // as a user-pull error. Attribute it to the picker (which
+                // clears its loading state on `ProfileManagerError`)
+                // instead of the global error surface.
+                if ui_state.consume_profile_manager_operation() {
+                    let message = format_ctx_error(error);
+                    tracing::warn!(%message, "profile manager operation failed");
+                    ui.emit(UiEvent::ProfileManagerError(message));
+                    return;
+                }
                 if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) {
                     tracing::debug!("ignored user pull while logged out");
                     return;
@@ -1255,16 +1286,30 @@ fn handle_core_event(
             Event::ProfileSwitched { .. } => {
                 // Wrong PIN or another upstream switch failure: keep the
                 // picker open and surface the reason there.
+                let _ = ui_state.consume_profile_manager_operation();
                 let message = format_ctx_error(error);
                 tracing::warn!(%message, "profile switch failed");
                 ui.emit(UiEvent::ProfileManagerError(format!(
                     "Could not switch profile: {message}"
                 )));
             }
-            Event::UserPushedToAPI { .. }
-                if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) =>
-            {
-                tracing::debug!("ignored user push while logged out");
+            Event::UserPushedToAPI { .. } => {
+                // Logged-out profile modifications and failed profile-data
+                // fetches report through this source; while a manager
+                // operation is in flight or the picker is open, surface
+                // the failure in the picker rather than discarding it.
+                let manager_operation = ui_state.consume_profile_manager_operation();
+                if manager_operation || ui_state.profile_picker_open() {
+                    let message = format_ctx_error(error);
+                    tracing::warn!(%message, "profile manager operation failed");
+                    ui.emit(UiEvent::ProfileManagerError(message));
+                } else if matches!(error, CtxError::Other(OtherError::UserNotLoggedIn)) {
+                    tracing::debug!("ignored user push while logged out");
+                } else {
+                    let message = format_ctx_error(error);
+                    tracing::warn!(%message, "user push failed");
+                    ui.emit(UiEvent::CoreError(message));
+                }
             }
             _ => {
                 let message = format_ctx_error(error);
@@ -1461,6 +1506,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
         assert!(ui_state.profile_addons_sync_pending());
         ui_state.arm_profile_addons_pull(None);
@@ -1473,6 +1519,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         let recorded = events
@@ -1513,6 +1560,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         assert!(!ui_state.profile_addons_sync_pending());
@@ -1551,6 +1599,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         handle_core_event(
@@ -1565,6 +1614,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         handle_core_event(
@@ -1577,6 +1627,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         let recorded = events
@@ -1612,6 +1663,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         let recorded = events
@@ -1656,6 +1708,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         // The retired completion is ignored without dispatching Authenticate
@@ -1702,6 +1755,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         assert!(!ui_state.has_cancelled_auth());
@@ -1773,6 +1827,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
         assert_eq!(ui_state.pending_auth_request(), None);
         {
@@ -1793,6 +1848,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
         assert_eq!(ui_state.pending_auth_request(), None);
     }
@@ -1824,6 +1880,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         // The cancelled failure consumed the deferred logout request and
@@ -1861,6 +1918,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
         // Same key (guest), so core still emits the outgoing pull's
         // completion: the profile pull is queued behind it, not settled.
@@ -1878,6 +1936,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
         assert!(ui_state.profile_addons_sync_pending());
         assert!(!ui_state.profile_addons_pull_completed());
@@ -1891,10 +1950,137 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
         // The replacement pull's success completes through the board
         // sync, which settles the profile sync.
         assert!(!ui_state.profile_addons_sync_pending());
+    }
+
+    #[test]
+    fn profile_manager_failures_surface_as_manager_errors() {
+        let runtime = test_runtime();
+        let navigation = crate::navigation::NavigationController::new(0);
+        let playback = Arc::new(crate::playback::PlaybackSelections::default());
+        let community = crate::community_addons::CommunityAddonsController::new();
+
+        // A failed create/update/delete reports as a user-pull error (the
+        // modification's follow-up fetch): with a manager operation in
+        // flight it must surface in the picker, clearing the frontend's
+        // loading state, instead of the global error surface.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        assert!(ui_state.begin_profile_manager_operation());
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::API(APIError {
+                    code: 2,
+                    message: "Profile name is too short".to_owned(),
+                }),
+                source: Box::new(Event::UserPulledFromAPI { uid: None }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+            &navigation,
+            &playback,
+            &community,
+        );
+        assert!(
+            !ui_state.profile_manager_operation_in_flight(),
+            "the failed operation's claim is consumed"
+        );
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(recorded.len(), 1);
+            assert!(matches!(
+                &recorded[0],
+                UiEvent::ProfileManagerError(message) if message == "Profile name is too short"
+            ));
+        }
+    }
+
+    #[test]
+    fn profile_manager_push_failure_surfaces_only_for_manager_operations() {
+        let runtime = test_runtime();
+        let navigation = crate::navigation::NavigationController::new(0);
+        let playback = Arc::new(crate::playback::PlaybackSelections::default());
+        let community = crate::community_addons::CommunityAddonsController::new();
+
+        // A logged-out modification reports as a user-push error that was
+        // previously discarded entirely; in flight it must still surface.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        assert!(ui_state.begin_profile_manager_operation());
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::Other(OtherError::UserNotLoggedIn),
+                source: Box::new(Event::UserPushedToAPI { uid: None }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+            &navigation,
+            &playback,
+            &community,
+        );
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(recorded.len(), 1);
+            assert!(matches!(
+                &recorded[0],
+                UiEvent::ProfileManagerError(message) if message == "User is not logged in"
+            ));
+        }
+
+        // Without an in-flight operation (or open picker), the same
+        // failures keep their existing global routing.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::API(APIError {
+                    code: 2,
+                    message: "Profile name is too short".to_owned(),
+                }),
+                source: Box::new(Event::UserPulledFromAPI { uid: None }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+            &navigation,
+            &playback,
+            &community,
+        );
+        handle_core_event(
+            &Event::Error {
+                error: CtxError::Other(OtherError::UserNotLoggedIn),
+                source: Box::new(Event::UserPushedToAPI { uid: None }),
+            },
+            &runtime,
+            &ui,
+            &ui_state,
+            &navigation,
+            &playback,
+            &community,
+        );
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(recorded.len(), 1);
+            assert!(matches!(
+                &recorded[0],
+                UiEvent::CoreError(message) if message == "Profile name is too short"
+            ));
+        }
     }
 
     #[test]
@@ -1911,6 +2097,7 @@ mod tests {
             &ui_state,
             &crate::navigation::NavigationController::new(0),
             &Arc::new(crate::playback::PlaybackSelections::default()),
+            &crate::community_addons::CommunityAddonsController::new(),
         );
 
         let recorded = events

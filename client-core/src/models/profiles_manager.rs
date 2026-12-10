@@ -24,6 +24,7 @@ use stremio_core::{
 use crate::{
     app_model::{AppModel, AppModelField},
     ui::{CloudProfileView, CloudProfilesSnapshot, UiEvent, UiHandle},
+    ui_state::AppUiState,
 };
 
 /// Controller for switching between, and managing, upstream cloud profiles.
@@ -31,14 +32,23 @@ use crate::{
 pub struct ProfilesManagerController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     ui: UiHandle,
+    ui_state: Arc<AppUiState>,
 }
 
 impl_opaque_debug!(ProfilesManagerController);
 
 impl ProfilesManagerController {
     #[must_use]
-    pub fn new(runtime: Arc<Runtime<DesktopEnv, AppModel>>, ui: UiHandle) -> Self {
-        Self { runtime, ui }
+    pub fn new(
+        runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+        ui: UiHandle,
+        ui_state: Arc<AppUiState>,
+    ) -> Self {
+        Self {
+            runtime,
+            ui,
+            ui_state,
+        }
     }
 
     /// Opens the cloud profiles manager and asks upstream to load the
@@ -49,6 +59,7 @@ impl ProfilesManagerController {
             field: Some(AppModelField::ProfilesManager),
             action: Action::Load(ActionLoad::ProfilesManager(None)),
         });
+        self.ui_state.set_profile_picker_open(true);
         self.ui.emit(UiEvent::ProfilePickerState {
             open: true,
             error: String::new(),
@@ -61,6 +72,8 @@ impl ProfilesManagerController {
             field: Some(AppModelField::ProfilesManager),
             action: Action::Unload,
         });
+        self.ui_state.set_profile_picker_open(false);
+        let _ = self.ui_state.consume_profile_manager_operation();
         self.ui.emit(UiEvent::ProfilePickerState {
             open: false,
             error: String::new(),
@@ -123,6 +136,7 @@ impl ProfilesManagerController {
         avatar: i32,
         gravatar_hash: &str,
     ) {
+        self.ui_state.begin_profile_manager_operation();
         self.ui.emit(UiEvent::ProfileManagerError(String::new()));
         self.runtime.dispatch(RuntimeAction {
             field: Some(AppModelField::ProfilesManager),
@@ -138,29 +152,39 @@ impl ProfilesManagerController {
     }
 
     /// Updates a cloud profile's name, PIN, add-on permission, and avatar.
+    /// `remove_pin` clears the existing PIN instead of keeping it (empty
+    /// `pin` without `remove_pin`) or replacing it (non-empty `pin`).
     #[expect(
         clippy::fn_params_excessive_bools,
-        reason = "can_manage_addons is a single independent update option"
+        reason = "can_manage_addons and remove_pin are independent update options"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the upstream UpdateProfile fields plus the explicit remove_pin option"
     )]
     pub fn update_profile(
         &self,
         profile_id: &str,
         name: &str,
         pin: &str,
+        remove_pin: bool,
         can_manage_addons: bool,
         avatar: i32,
         gravatar_hash: &str,
     ) {
         let Some(profile_id) = parse_user_id(profile_id) else {
+            self.ui
+                .emit(UiEvent::ProfileManagerError("Invalid profile".to_owned()));
             return;
         };
+        self.ui_state.begin_profile_manager_operation();
         self.ui.emit(UiEvent::ProfileManagerError(String::new()));
         self.runtime.dispatch(RuntimeAction {
             field: Some(AppModelField::ProfilesManager),
             action: Action::ProfilesManager(ActionProfilesManager::UpdateProfile {
                 profile_id,
                 name: optional_text(name),
-                pin: optional_text(pin),
+                pin: update_pin_value(pin, remove_pin),
                 can_manage_addons: Some(can_manage_addons),
                 avatar: Some(avatar),
                 gravatar_hash: optional_text(gravatar_hash),
@@ -171,8 +195,11 @@ impl ProfilesManagerController {
     /// Deletes a cloud profile from the signed-in master account.
     pub fn delete_profile(&self, profile_id: &str) {
         let Some(profile_id) = parse_user_id(profile_id) else {
+            self.ui
+                .emit(UiEvent::ProfileManagerError("Invalid profile".to_owned()));
             return;
         };
+        self.ui_state.begin_profile_manager_operation();
         self.ui.emit(UiEvent::ProfileManagerError(String::new()));
         self.runtime.dispatch(RuntimeAction {
             field: Some(AppModelField::ProfilesManager),
@@ -196,6 +223,23 @@ fn optional_text(value: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_owned())
+    }
+}
+
+/// Maps the edit form's PIN fields to the upstream `UpdateProfile` value:
+/// `None` keeps the existing PIN (including a blank new-PIN field),
+/// `Some(pin)` replaces it, and an explicit removal sends `Some("")`, the
+/// empty-string clear value upstream uses for `UpdateProfile` string fields
+/// (see its `gravatar_hash` serialization test).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "remove_pin selects between keeping/replacing and clearing the PIN"
+)]
+fn update_pin_value(pin: &str, remove_pin: bool) -> Option<String> {
+    if remove_pin {
+        Some(String::new())
+    } else {
+        optional_text(pin)
     }
 }
 
@@ -424,6 +468,26 @@ mod tests {
         assert!(!can_manage);
         assert_eq!(max, 5);
         assert_eq!(active.as_deref(), Some("master-1"));
+    }
+
+    #[test]
+    fn update_pin_value_distinguishes_keep_replace_and_remove() {
+        assert_eq!(update_pin_value("", false), None, "blank keeps the PIN");
+        assert_eq!(
+            update_pin_value(" 4821 ", false),
+            Some("4821".to_owned()),
+            "a new PIN replaces the existing one"
+        );
+        assert_eq!(
+            update_pin_value("", true),
+            Some(String::new()),
+            "removal sends the explicit empty-string clear value"
+        );
+        assert_eq!(
+            update_pin_value("4821", true),
+            Some(String::new()),
+            "removal wins over a typed PIN"
+        );
     }
 
     #[test]

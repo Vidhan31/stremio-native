@@ -15,7 +15,23 @@ use serde::{Deserialize, Serialize};
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const BACKUP_VERSION: u32 = 1;
-const EXPORT_TABLES: [&str; 9] = [
+/// Tables written into new backups. The legacy `local_profiles` and
+/// `profile_core_storage` tables are not exported any more (cloud
+/// profiles are owned by the signed-in account); see [`RESTORE_TABLES`].
+const EXPORT_TABLES: [&str; 7] = [
+    "app_state",
+    "profile_settings",
+    "core_storage",
+    "profile_integrations",
+    "download_jobs",
+    "local_roots",
+    "local_media_items",
+];
+/// Every table a restore may read, including the legacy tables present
+/// in pre-migration backup archives. Order matters: deletes run in
+/// reverse so dependent rows (`profile_core_storage`) are cleared
+/// before the rows they reference (`local_profiles`).
+const RESTORE_TABLES: [&str; 9] = [
     "local_profiles",
     "app_state",
     "profile_settings",
@@ -45,7 +61,6 @@ struct DatabasePayload {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RestorePreview {
     pub manifest: BackupManifestV1,
-    pub profile_count: usize,
     pub download_count: usize,
     pub local_media_count: usize,
 }
@@ -184,11 +199,15 @@ async fn restore_payload_into_conn(
         .transaction()
         .await
         .map_err(|_| BackupError::Database)?;
-    for table in EXPORT_TABLES.iter().rev() {
-        // Backups created before the single account scope have no
-        // `core_storage` rows; restoring one must not wipe the
-        // currently stored profile buckets.
-        if *table == "core_storage" && !payload.tables.contains_key("core_storage") {
+    for table in RESTORE_TABLES.iter().rev() {
+        // Archives that predate a table (no `core_storage` rows before
+        // the single account scope, no legacy tables in current backups)
+        // must not wipe the currently stored rows for it.
+        let absent_legacy_table = matches!(
+            *table,
+            "core_storage" | "local_profiles" | "profile_core_storage"
+        ) && !payload.tables.contains_key(*table);
+        if absent_legacy_table {
             continue;
         }
         transaction
@@ -196,7 +215,7 @@ async fn restore_payload_into_conn(
             .await
             .map_err(|_| BackupError::Database)?;
     }
-    for table in EXPORT_TABLES {
+    for table in RESTORE_TABLES {
         let rows = payload.tables.remove(table).unwrap_or_default();
         restore_table(&transaction, table, rows).await?;
     }
@@ -397,7 +416,7 @@ fn validate_payload(payload: &DatabasePayload) -> Result<(), BackupError> {
     if payload
         .tables
         .keys()
-        .any(|table| !EXPORT_TABLES.contains(&table.as_str()))
+        .any(|table| !RESTORE_TABLES.contains(&table.as_str()))
     {
         return Err(BackupError::InvalidArchive);
     }
@@ -412,7 +431,6 @@ fn validate_payload(payload: &DatabasePayload) -> Result<(), BackupError> {
 
 fn preview(manifest: BackupManifestV1, payload: &DatabasePayload) -> RestorePreview {
     RestorePreview {
-        profile_count: payload.tables.get("local_profiles").map_or(0, Vec::len),
         download_count: payload.tables.get("download_jobs").map_or(0, Vec::len),
         local_media_count: payload.tables.get("local_media_items").map_or(0, Vec::len),
         manifest,
@@ -620,12 +638,11 @@ mod tests {
             "CREATE TABLE local_profiles (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
+                avatar TEXT,
                 role TEXT NOT NULL,
-                avatar TEXT NOT NULL,
                 pin_hash TEXT,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                last_used_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL
             );
             CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE core_storage (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -716,5 +733,125 @@ mod tests {
             .expect("next row")
             .map(|row| row.get::<String>(0).expect("bucket value"));
         assert_eq!(value.as_deref(), Some("restored"));
+    }
+
+    #[tokio::test]
+    async fn restore_legacy_archive_restores_legacy_tables() {
+        let mut conn = open_test_restore_db().await;
+        conn.execute(
+            "INSERT INTO local_profiles (id, name, avatar, role, created_at, updated_at) \
+             VALUES ('current', 'Current', 'default', 'owner', 1, 1)",
+            (),
+        )
+        .await
+        .expect("seed current legacy profile");
+        conn.execute(
+            "INSERT INTO profile_core_storage (profile_id, key, value) VALUES ('current', 'profile', 'current')",
+            (),
+        )
+        .await
+        .expect("seed current legacy bucket");
+
+        // A pre-migration archive still carries the legacy tables (row
+        // values follow `table_columns` order for each table).
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([
+                (
+                    "local_profiles".to_owned(),
+                    vec![vec![
+                        serde_json::json!("legacy-1"),
+                        serde_json::json!("Legacy"),
+                        serde_json::json!("default"),
+                        serde_json::json!("owner"),
+                        serde_json::json!(null),
+                        serde_json::json!(2),
+                        serde_json::json!(2),
+                    ]],
+                ),
+                (
+                    "profile_core_storage".to_owned(),
+                    vec![vec![
+                        serde_json::json!("legacy-1"),
+                        serde_json::json!("profile"),
+                        serde_json::json!("legacy-bucket"),
+                    ]],
+                ),
+            ]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload)
+            .await
+            .expect("restore legacy payload");
+
+        let mut rows = conn
+            .query("SELECT name FROM local_profiles WHERE id = 'legacy-1'", ())
+            .await
+            .expect("query legacy profiles");
+        let name = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("profile name"));
+        assert_eq!(
+            name.as_deref(),
+            Some("Legacy"),
+            "legacy archives restore their local profile rows"
+        );
+        drop(rows);
+        let mut rows = conn
+            .query(
+                "SELECT value FROM profile_core_storage WHERE key = 'profile'",
+                (),
+            )
+            .await
+            .expect("query legacy buckets");
+        let value = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("bucket value"));
+        assert_eq!(
+            value.as_deref(),
+            Some("legacy-bucket"),
+            "legacy archives restore their profile core storage rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_current_archive_preserves_legacy_tables() {
+        let mut conn = open_test_restore_db().await;
+        conn.execute(
+            "INSERT INTO local_profiles (id, name, avatar, role, created_at, updated_at) \
+             VALUES ('current', 'Current', 'default', 'owner', 1, 1)",
+            (),
+        )
+        .await
+        .expect("seed current legacy profile");
+
+        // Current backups no longer export the legacy tables; restoring
+        // one must leave the stored legacy rows untouched.
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "app_state".to_owned(),
+                vec![vec![serde_json::json!("key"), serde_json::json!("value")]],
+            )]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload)
+            .await
+            .expect("restore current payload");
+
+        let mut rows = conn
+            .query("SELECT name FROM local_profiles WHERE id = 'current'", ())
+            .await
+            .expect("query legacy profiles");
+        let name = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("profile name"));
+        assert_eq!(
+            name.as_deref(),
+            Some("Current"),
+            "current archives must not wipe the legacy tables they no longer export"
+        );
     }
 }

@@ -387,10 +387,8 @@ impl OperationsController {
                     emit_operations_status(
                         &ui,
                         format!(
-                            "Validated restore preview · {} profiles · {} downloads · {} local items",
-                            preview.profile_count,
-                            preview.download_count,
-                            preview.local_media_count
+                            "Validated restore preview · {} downloads · {} local items",
+                            preview.download_count, preview.local_media_count
                         ),
                         true,
                     );
@@ -442,21 +440,17 @@ impl OperationsController {
                     && let Err(error) = integrations::restore_secrets(secrets).await
                 {
                     return Err(anyhow::anyhow!(
-                        "Database restore applied for {} profiles, but restoring encrypted credentials failed: {error}. Restart the app to rebuild runtime state.",
-                        restored.profile_count
+                        "Database restore applied, but restoring encrypted credentials failed: {error}. Restart the app to rebuild runtime state."
                     ));
                 }
                 Ok::<_, anyhow::Error>(restored)
             }
             .await;
             match result {
-                Ok(preview) => {
+                Ok(_) => {
                     emit_operations_status(
                         &ui,
-                        format!(
-                            "Restore applied for {} profiles. Restart the app to rebuild every runtime.",
-                            preview.profile_count
-                        ),
+                        "Restore applied. Restart the app to rebuild every runtime.".to_owned(),
                         false,
                     );
                 }
@@ -1488,6 +1482,7 @@ impl AppSession {
             ui.clone(),
         );
 
+        let community_addons = CommunityAddonsController::new();
         let event_loop_task = event_loop::start_event_loop(
             rx,
             Arc::clone(&runtime),
@@ -1496,6 +1491,7 @@ impl AppSession {
             Arc::clone(&playback_selections),
             navigation.clone(),
             Arc::clone(&discord_rpc),
+            community_addons.clone(),
         );
 
         let auth = AuthController::new(Arc::clone(&runtime), ui.clone(), Arc::clone(&ui_state));
@@ -1531,7 +1527,6 @@ impl AppSession {
             ui.clone(),
             Arc::clone(&ui_state),
         );
-        let community_addons = CommunityAddonsController::new();
         let details = DetailsController::new(Arc::clone(&runtime), navigation.clone(), ui.clone());
         let playback_port: Option<Arc<dyn crate::models::settings::PlaybackSettingsPort>> = None;
         let (settings, settings_bootstrap) = SettingsController::new(
@@ -1547,6 +1542,7 @@ impl AppSession {
         let profiles_controller = crate::models::profiles_manager::ProfilesManagerController::new(
             Arc::clone(&runtime),
             ui.clone(),
+            Arc::clone(&ui_state),
         );
         let integrations_controller = IntegrationController { ui: ui.clone() };
         {
@@ -2046,7 +2042,11 @@ fn storage_value<T>(
     }
 }
 
-async fn refresh_integration_projection(ui: &UiHandle, scope_id: &str, status: Option<String>) {
+pub(crate) async fn refresh_integration_projection(
+    ui: &UiHandle,
+    scope_id: &str,
+    status: Option<String>,
+) {
     match integrations::configured_integration_names(scope_id).await {
         Ok(names) => ui.emit(UiEvent::ConfiguredIntegrationsUpdated {
             names,

@@ -14,6 +14,10 @@ mod convert;
     clippy::fn_params_excessive_bools,
     reason = "CXX FFI callbacks mirror C++ bool parameters"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CXX FFI callbacks mirror the multi-field C++ and upstream API signatures"
+)]
 #[cfg_attr(
     test,
     expect(
@@ -523,6 +527,7 @@ mod bridge_impl {
                 profile_id: &str,
                 name: &str,
                 pin: &str,
+                remove_pin: bool,
                 can_manage_addons: bool,
                 avatar: i32,
                 gravatar_hash: &str,
@@ -889,6 +894,7 @@ mod bridge_impl {
             profile_id: &str,
             name: &str,
             pin: &str,
+            remove_pin: bool,
             can_manage_addons: bool,
             avatar: i32,
             gravatar_hash: &str,
@@ -898,6 +904,7 @@ mod bridge_impl {
                     profile_id,
                     name,
                     pin,
+                    remove_pin,
                     can_manage_addons,
                     avatar,
                     gravatar_hash,

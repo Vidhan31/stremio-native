@@ -24,6 +24,8 @@ pub struct AppUiState {
     addon_details_open: AtomicBool,
     guest_mode: AtomicBool,
     profile_addons_sync: Mutex<ProfileAddonsSyncState>,
+    profile_manager_operation: Mutex<bool>,
+    profile_picker_open: AtomicBool,
     auth: Mutex<AuthState>,
     user_pull: Mutex<UserPullState>,
     last_sync_started: Mutex<Option<Instant>>,
@@ -294,6 +296,8 @@ impl AppUiState {
             addon_details_open: AtomicBool::new(false),
             guest_mode: AtomicBool::new(false),
             profile_addons_sync: Mutex::new(ProfileAddonsSyncState::default()),
+            profile_manager_operation: Mutex::new(false),
+            profile_picker_open: AtomicBool::new(false),
             auth: Mutex::new(AuthState::default()),
             user_pull: Mutex::new(UserPullState::default()),
             last_sync_started: Mutex::new(None),
@@ -364,6 +368,56 @@ impl AppUiState {
     #[must_use]
     pub fn guest_mode(&self) -> bool {
         self.guest_mode.load(Ordering::Acquire)
+    }
+
+    /// Records whether the cloud profile picker is currently open, so a
+    /// profile-manager failure arriving as a generic user pull/push error
+    /// can be attributed to the picker instead of the global error surface.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "this stores the binary picker-open state exposed by the UI"
+    )]
+    pub fn set_profile_picker_open(&self, open: bool) {
+        self.profile_picker_open.store(open, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn profile_picker_open(&self) -> bool {
+        self.profile_picker_open.load(Ordering::Acquire)
+    }
+
+    /// Claims the single in-flight cloud-profile manager operation
+    /// (create/update/delete). Returns `false` when one is already in
+    /// flight, mirroring the frontend's pending-operation guard.
+    pub fn begin_profile_manager_operation(&self) -> bool {
+        let mut in_flight = self
+            .profile_manager_operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *in_flight {
+            return false;
+        }
+        *in_flight = true;
+        true
+    }
+
+    /// Consumes the in-flight manager operation claim. Returns whether an
+    /// operation was in flight, so the caller can attribute a completion
+    /// or failure to that operation exactly once.
+    pub fn consume_profile_manager_operation(&self) -> bool {
+        let mut in_flight = self
+            .profile_manager_operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *in_flight)
+    }
+
+    #[must_use]
+    pub fn profile_manager_operation_in_flight(&self) -> bool {
+        *self
+            .profile_manager_operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn begin_profile_addons_sync(&self) {
@@ -1278,6 +1332,21 @@ mod tests {
                 AuthCompletion::Active
             );
         }
+    }
+
+    #[test]
+    fn profile_manager_operation_is_claimed_and_consumed_once() {
+        let ui_state = AppUiState::new();
+        assert!(!ui_state.profile_manager_operation_in_flight());
+        assert!(!ui_state.consume_profile_manager_operation());
+
+        assert!(ui_state.begin_profile_manager_operation());
+        assert!(ui_state.profile_manager_operation_in_flight());
+        assert!(!ui_state.begin_profile_manager_operation());
+
+        assert!(ui_state.consume_profile_manager_operation());
+        assert!(!ui_state.profile_manager_operation_in_flight());
+        assert!(!ui_state.consume_profile_manager_operation());
     }
 
     #[test]
