@@ -431,10 +431,18 @@ impl OperationsController {
                     None
                 };
                 // The archived signed-in profile row may only replace
-                // the current one together with its matching vault
-                // credentials from the same archive.
+                // the current one together with the vault credentials
+                // for the slots it actually uses (a master-account
+                // row needs no master-key credential); session
+                // credentials are restored only together with it.
+                let legacy_profile_id = preview.legacy_profile_id.clone();
                 let restore_session_profile = secrets.as_ref().is_some_and(|entries| {
-                    integrations::secret_entries_include_profile_credentials(entries)
+                    integrations::secret_entries_satisfy_archived_profile(
+                        entries,
+                        preview.session_auth_vaulted,
+                        preview.session_master_vaulted,
+                        legacy_profile_id.as_deref(),
+                    )
                 });
                 let safety = paths::get().root().join("backups").join(format!(
                     "pre-restore-{}.zip",
@@ -462,9 +470,13 @@ impl OperationsController {
                     restore_session_profile,
                 )
                 .await?;
-                if let Some(secrets) = secrets
-                    && let Err(error) = integrations::restore_secrets(secrets).await
-                {
+                if let Some(mut secrets) = secrets {
+                    integrations::prepare_restored_session_credentials(
+                        &mut secrets,
+                        restore_session_profile,
+                        legacy_profile_id.as_deref(),
+                    );
+                    if let Err(error) = integrations::restore_secrets(secrets).await {
                     let db_rollback = backup::restore(
                         &safety,
                         &safety_manifest.payload_checksum,
@@ -476,6 +488,7 @@ impl OperationsController {
                     return Err(anyhow::anyhow!(
                         "Restoring encrypted credentials failed after the database restore ({error}); rollback: database {db_rollback:?}, credentials {vault_rollback:?}. Restart the app to rebuild runtime state."
                     ));
+                    }
                 }
                 Ok::<_, anyhow::Error>(restored)
             }

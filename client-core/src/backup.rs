@@ -63,6 +63,16 @@ pub struct RestorePreview {
     pub manifest: BackupManifestV1,
     pub download_count: usize,
     pub local_media_count: usize,
+    /// Whether the archived signed-in profile row vaults its auth
+    /// key (sentinel placeholder instead of the secret itself).
+    pub session_auth_vaulted: bool,
+    /// Whether the archived signed-in profile row vaults a master
+    /// key. Master-account rows carry no master key, so this is
+    /// false for them and no master-key credential is required.
+    pub session_master_vaulted: bool,
+    /// The selected legacy profile id for legacy archives (whose
+    /// auth credential was exported under `stremio-auth/<id>`).
+    pub legacy_profile_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -175,11 +185,13 @@ pub async fn preview_restore(path: &Path) -> Result<RestorePreview, BackupError>
 
 /// Restores a backup archive into the application database.
 ///
-/// `restore_session_profile` must only be true when the matching
-/// vault credentials (auth + master key) are being restored from the
-/// same archive; otherwise the archived signed-in profile row is
-/// excluded so the destination's current session stays bound to its
-/// own credentials. Non-session rows restore either way.
+/// `restore_session_profile` must only be true when the vault
+/// credentials for the slots the archived profile actually uses
+/// (see [`RestorePreview::session_auth_vaulted`] /
+/// [`RestorePreview::session_master_vaulted`]) are being restored
+/// from the same archive; otherwise the archived signed-in profile
+/// row is excluded so the destination's current session stays bound
+/// to its own credentials. Non-session rows restore either way.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "restore_session_profile selects whether the archived signed-in row may replace the current one"
@@ -622,10 +634,63 @@ fn validate_payload(payload: &DatabasePayload) -> Result<(), BackupError> {
     Ok(())
 }
 
+/// The selected legacy profile id, but only for legacy archives
+/// (those carrying the legacy tables); current-format archives
+/// export no legacy-scoped auth credential to translate.
+fn archived_legacy_profile_id(payload: &DatabasePayload) -> Option<String> {
+    let is_legacy_archive = payload.tables.contains_key("profile_core_storage")
+        || payload.tables.contains_key("local_profiles");
+    if is_legacy_archive {
+        legacy_active_profile_id(payload)
+    } else {
+        None
+    }
+}
+
+/// The archived signed-in profile row JSON: the unscoped
+/// `core_storage` row when present, otherwise the selected legacy
+/// profile's bucket.
+fn archived_profile_json(payload: &DatabasePayload) -> Option<String> {
+    if let Some(rows) = payload.tables.get("core_storage") {
+        let current = rows
+            .iter()
+            .find(|row| row.first().and_then(serde_json::Value::as_str) == Some("profile"))
+            .and_then(|row| row.get(1))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        if current.is_some() {
+            return current;
+        }
+    }
+    let legacy_profile_id = archived_legacy_profile_id(payload)?;
+    legacy_profile_bucket_json(payload, &legacy_profile_id)
+}
+
+/// Which credential slots the archived profile row actually uses:
+/// a slot is vaulted when it holds the vault sentinel placeholder
+/// rather than the secret itself (master-account rows have no
+/// master key slot at all).
+fn archived_profile_slots(payload: &DatabasePayload) -> (bool, bool) {
+    let Some(json) = archived_profile_json(payload) else {
+        return (false, false);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return (false, false);
+    };
+    (
+        value["auth"]["key"].as_str() == Some(core_env::AUTH_VAULT_SENTINEL),
+        value["masterKey"].as_str() == Some(core_env::MASTER_KEY_VAULT_SENTINEL),
+    )
+}
+
 fn preview(manifest: BackupManifestV1, payload: &DatabasePayload) -> RestorePreview {
+    let (session_auth_vaulted, session_master_vaulted) = archived_profile_slots(payload);
     RestorePreview {
         download_count: payload.tables.get("download_jobs").map_or(0, Vec::len),
         local_media_count: payload.tables.get("local_media_items").map_or(0, Vec::len),
+        session_auth_vaulted,
+        session_master_vaulted,
+        legacy_profile_id: archived_legacy_profile_id(payload),
         manifest,
     }
 }
@@ -1400,6 +1465,60 @@ mod tests {
                 "debrid/upstream-1/real-debrid".to_owned()
             )],
             "current-format integration rows restore unchanged"
+        );
+    }
+
+    #[test]
+    fn archived_profile_slots_reflect_vaulted_credentials() {
+        let current = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![vec![
+                    serde_json::json!("profile"),
+                    serde_json::json!(r#"{"auth":{"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#),
+                ]],
+            )]),
+        };
+        assert_eq!(
+            archived_profile_slots(&current),
+            (true, false),
+            "a master-account row vaults only its auth key"
+        );
+        assert_eq!(archived_legacy_profile_id(&current), None);
+
+        let sub_profile = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![vec![
+                    serde_json::json!("profile"),
+                    serde_json::json!(
+                        r#"{"auth":{"key":"__STREMIO_NATIVE_OS_VAULT__"},"masterKey":"__STREMIO_NATIVE_OS_VAULT_MASTER__"}"#
+                    ),
+                ]],
+            )]),
+        };
+        assert_eq!(
+            archived_profile_slots(&sub_profile),
+            (true, true),
+            "a sub-profile row vaults auth and master keys"
+        );
+
+        let mut legacy = legacy_archive_payload();
+        if let Some(rows) = legacy.tables.get_mut("profile_core_storage") {
+            for row in rows {
+                if row.first().and_then(serde_json::Value::as_str) == Some("legacy-1")
+                    && row.get(1).and_then(serde_json::Value::as_str) == Some("profile")
+                {
+                    row[2] = serde_json::json!(
+                        r#"{"auth":{"key":"__STREMIO_NATIVE_OS_VAULT__"},"masterKey":"plaintext"}"#
+                    );
+                }
+            }
+        }
+        assert_eq!(archived_profile_slots(&legacy), (true, false));
+        assert_eq!(
+            archived_legacy_profile_id(&legacy).as_deref(),
+            Some("legacy-1")
         );
     }
 }

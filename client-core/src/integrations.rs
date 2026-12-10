@@ -279,18 +279,89 @@ pub async fn exportable_secrets() -> Result<Vec<(String, SecretKind, Vec<u8>)>, 
     Ok(secrets)
 }
 
-/// Whether the entries carry both vault credentials that belong to
-/// the archived signed-in profile row (auth token and master key).
-/// A backup restore may only replace that row when they are present.
-pub fn secret_entries_include_profile_credentials(
+/// Whether the entries carry the vault credentials for the slots
+/// the archived signed-in profile row actually uses. A master-
+/// account row vaults only its auth key (no master key exists to
+/// require); a sub-profile row vaults both. Legacy archives exported
+/// the auth credential under `stremio-auth/<legacy-profile-id>`
+/// instead of the fixed account reference, which counts here for
+/// the selected legacy profile. A row using no vault slot (guest)
+/// never replaces the current session.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "auth_vaulted and master_vaulted are independent slots of the archived profile row"
+)]
+pub fn secret_entries_satisfy_archived_profile(
     entries: &[crate::backup::SecretExportEntry],
+    auth_vaulted: bool,
+    master_vaulted: bool,
+    legacy_profile_id: Option<&str>,
 ) -> bool {
-    let auth_ref = CredentialRef::stremio_auth_account().expose_id().to_owned();
-    let master_ref = CredentialRef::stremio_master_key().expose_id().to_owned();
-    entries.iter().any(|entry| entry.credential_ref == auth_ref)
-        && entries
-            .iter()
-            .any(|entry| entry.credential_ref == master_ref)
+    if !auth_vaulted && !master_vaulted {
+        return false;
+    }
+    let auth_credential = CredentialRef::stremio_auth_account();
+    let auth_ref = auth_credential.expose_id();
+    let legacy_auth_ref = legacy_profile_id.map(|id| format!("stremio-auth/{id}"));
+    let has_auth = entries.iter().any(|entry| {
+        entry.credential_ref == auth_ref
+            || legacy_auth_ref.as_deref() == Some(entry.credential_ref.as_str())
+    });
+    let master_credential = CredentialRef::stremio_master_key();
+    let master_ref = master_credential.expose_id();
+    let has_master = entries
+        .iter()
+        .any(|entry| entry.credential_ref == master_ref);
+    (!auth_vaulted || has_auth) && (!master_vaulted || has_master)
+}
+
+/// Whether a vault entry belongs to the signed-in session itself
+/// (account auth or master key, live or staged, current or legacy
+/// per-profile form) rather than to a provider integration.
+fn is_session_credential_ref(reference: &str) -> bool {
+    reference.starts_with("stremio-auth/") || reference.starts_with("stremio-master-key/")
+}
+
+/// Aligns session credentials with the archived profile row's
+/// restore decision before they are written to the vault:
+///
+/// - when the profile row is excluded, its session credentials are
+///   excluded too, so the preserved current row stays bound to the
+///   destination's own credentials;
+/// - when it is restored from a legacy archive, the matching
+///   legacy auth credential (`stremio-auth/<legacy-profile-id>`) is
+///   translated into the fixed account binding the current profile
+///   row reads (an account entry already present wins).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "restore_session_profile selects whether session credentials follow the archived row"
+)]
+pub fn prepare_restored_session_credentials(
+    entries: &mut Vec<crate::backup::SecretExportEntry>,
+    restore_session_profile: bool,
+    legacy_profile_id: Option<&str>,
+) {
+    if !restore_session_profile {
+        entries.retain(|entry| !is_session_credential_ref(&entry.credential_ref));
+        return;
+    }
+    let Some(legacy_profile_id) = legacy_profile_id else {
+        return;
+    };
+    let legacy_ref = format!("stremio-auth/{legacy_profile_id}");
+    let account_ref = CredentialRef::stremio_auth_account().expose_id().to_owned();
+    if entries
+        .iter()
+        .any(|entry| entry.credential_ref == account_ref)
+    {
+        entries.retain(|entry| entry.credential_ref != legacy_ref);
+        return;
+    }
+    for entry in entries.iter_mut() {
+        if entry.credential_ref == legacy_ref {
+            entry.credential_ref.clone_from(&account_ref);
+        }
+    }
 }
 
 pub async fn restore_secrets(
@@ -889,6 +960,78 @@ mod tests {
                 .expect("restored secret")
                 .expose(),
             b"all-debrid-secret"
+        );
+    }
+
+    fn secret_entry(credential_ref: &str) -> crate::backup::SecretExportEntry {
+        crate::backup::SecretExportEntry {
+            credential_ref: credential_ref.to_owned(),
+            kind: SecretKind::StremioAuth,
+            value: b"secret".to_vec(),
+        }
+    }
+
+    #[test]
+    fn archived_profile_needs_only_the_credential_slots_it_uses() {
+        let auth_only = vec![secret_entry("stremio-auth/default")];
+        assert!(secret_entries_satisfy_archived_profile(
+            &auth_only, true, false, None
+        ));
+        assert!(
+            !secret_entries_satisfy_archived_profile(&auth_only, true, true, None),
+            "a vaulted master key slot still requires its credential"
+        );
+        assert!(
+            !secret_entries_satisfy_archived_profile(&auth_only, false, false, None),
+            "a row using no vault slot never replaces the current session"
+        );
+
+        let legacy_only = vec![secret_entry("stremio-auth/legacy-1")];
+        assert!(secret_entries_satisfy_archived_profile(
+            &legacy_only,
+            true,
+            false,
+            Some("legacy-1")
+        ));
+        assert!(
+            !secret_entries_satisfy_archived_profile(&legacy_only, true, false, Some("legacy-2")),
+            "another legacy profile's auth credential does not count"
+        );
+    }
+
+    #[test]
+    fn session_credentials_follow_the_profile_row_restore_decision() {
+        let mut excluded = vec![
+            secret_entry("stremio-auth/default"),
+            secret_entry("stremio-master-key/default"),
+            secret_entry("stremio-auth/legacy-1"),
+            secret_entry("debrid/upstream-1/real-debrid"),
+        ];
+        prepare_restored_session_credentials(&mut excluded, false, Some("legacy-1"));
+        assert_eq!(
+            excluded
+                .iter()
+                .map(|entry| entry.credential_ref.as_str())
+                .collect::<Vec<_>>(),
+            vec!["debrid/upstream-1/real-debrid"],
+            "an excluded profile row excludes its session credentials"
+        );
+
+        let mut translated = vec![secret_entry("stremio-auth/legacy-1")];
+        prepare_restored_session_credentials(&mut translated, true, Some("legacy-1"));
+        assert_eq!(translated[0].credential_ref, "stremio-auth/default");
+
+        let mut both = vec![
+            secret_entry("stremio-auth/default"),
+            secret_entry("stremio-auth/legacy-1"),
+        ];
+        prepare_restored_session_credentials(&mut both, true, Some("legacy-1"));
+        assert_eq!(
+            both.iter()
+                .map(|entry| entry.credential_ref.as_str())
+                .collect::<Vec<_>>(),
+            vec!["stremio-auth/default"],
+            "an existing account credential wins over the legacy translation"
         );
     }
 }

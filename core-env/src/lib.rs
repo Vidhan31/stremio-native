@@ -363,8 +363,13 @@ static DB: LazyLock<RwLock<Option<turso::Database>>> = LazyLock::new(|| RwLock::
 static DB_CONNECTION: RwLock<Option<turso::Connection>> = RwLock::new(None);
 static DB_CONNECTION_OP: AsyncMutex<()> = AsyncMutex::const_new(());
 static CREDENTIAL_STORE: OnceLock<Arc<dyn credential_store::CredentialStore>> = OnceLock::new();
-const AUTH_VAULT_SENTINEL: &str = "__STREMIO_NATIVE_OS_VAULT__";
-const MASTER_KEY_VAULT_SENTINEL: &str = "__STREMIO_NATIVE_OS_VAULT_MASTER__";
+/// Placeholder stored in the `profile` row instead of the auth key,
+/// which lives in the OS vault. Backup restore checks archived rows
+/// against it to learn which vault slots the profile actually uses.
+pub const AUTH_VAULT_SENTINEL: &str = "__STREMIO_NATIVE_OS_VAULT__";
+/// Placeholder stored in the `profile` row instead of the master
+/// key; see [`AUTH_VAULT_SENTINEL`].
+pub const MASTER_KEY_VAULT_SENTINEL: &str = "__STREMIO_NATIVE_OS_VAULT_MASTER__";
 
 /// Installs the OS credential store implementation used for profile auth secrets.
 pub fn install_credential_store(store: Arc<dyn credential_store::CredentialStore>) {
