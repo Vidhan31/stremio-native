@@ -1266,6 +1266,15 @@ private slots:
         emit bridge.profileManagerOperationCompleted();
         QVERIFY(!picker.loading());
         QCOMPARE(picker.lastSubmittedOperationId(), quint64 {0});
+
+        // Closing the picker retires the pending operation too,
+        // mirroring the Rust claim consumed by close_profiles_manager.
+        picker.updateProfile(QStringLiteral("sub-2"), QStringLiteral("Kids"), QString(), false, true, 0, QString());
+        QVERIFY(picker.loading());
+        QVERIFY(picker.lastSubmittedOperationId() != 0);
+        picker.closePicker();
+        QVERIFY(!picker.loading());
+        QCOMPARE(picker.lastSubmittedOperationId(), quint64 {0});
     }
 };
 

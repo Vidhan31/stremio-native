@@ -125,6 +125,8 @@ void ProfilePickerController::openPicker() {
 
 void ProfilePickerController::closePicker() {
     if (m_bridge.isNull()) {
+        clearPendingManagerOperation();
+        setLoading(false);
         if (m_open) {
             m_open = false;
             emit stateChanged();
@@ -132,6 +134,12 @@ void ProfilePickerController::closePicker() {
         return;
     }
     m_bridge->withActiveSession([](const auto& session) { session.close_profiles_manager(); });
+    // Closing the picker retires the Rust-side manager operation
+    // claim (close_profiles_manager consumes it); clear the Qt
+    // pending mutation ID to match. Completion handling while the
+    // picker stays open is unchanged.
+    clearPendingManagerOperation();
+    setLoading(false);
 }
 
 void ProfilePickerController::selectProfile(const QString& profileId, const QString& pin) {
