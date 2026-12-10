@@ -1485,6 +1485,9 @@ impl AppSession {
                 None
             }
         };
+        if let Some(scope_id) = &ranking_scope {
+            migrate_legacy_startup_preferences(scope_id).await;
+        }
         let ranking_mode_str = match &ranking_scope {
             Some(scope_id) => db::get_profile_setting(scope_id, "stream-ranking-mode")
                 .await
@@ -2108,6 +2111,17 @@ pub(crate) async fn refresh_integration_projection(
     }
 }
 
+/// Migrates the active legacy local profile's home-layout and
+/// stream-ranking preferences into the resolved destination scope,
+/// preserving values already saved there.
+async fn migrate_legacy_startup_preferences(scope_id: &str) {
+    for key in ["home-layout-preset", "stream-ranking-mode"] {
+        if let Err(error) = db::migrate_legacy_profile_setting(scope_id, key).await {
+            tracing::warn!(%error, key, "could not migrate legacy profile preference");
+        }
+    }
+}
+
 async fn load_profile_customization(ui: &UiHandle) {
     let scope_id = match profile_scope::active_scope().await {
         Ok(scope_id) => Some(scope_id),
@@ -2116,6 +2130,9 @@ async fn load_profile_customization(ui: &UiHandle) {
             None
         }
     };
+    if let Some(scope_id) = &scope_id {
+        migrate_legacy_startup_preferences(scope_id).await;
+    }
     let preset = match &scope_id {
         Some(scope_id) => db::get_profile_setting(scope_id, "home-layout-preset")
             .await

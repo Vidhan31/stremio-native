@@ -732,6 +732,74 @@ pub async fn set_profile_setting(scope_id: &str, key: &str, value: &str) -> anyh
     Ok(())
 }
 
+/// Copies one setting from the active legacy local profile (recorded
+/// in `app_state` before the single-account scope) into the resolved
+/// destination scope, preserving any value already saved there.
+/// No-ops when there is no legacy profile, it is the destination
+/// itself, or neither side has the key.
+pub async fn migrate_legacy_profile_setting(scope_id: &str, key: &str) -> anyhow::Result<()> {
+    let conn = get_conn().await?;
+    migrate_legacy_profile_setting_on(&conn, scope_id, key).await
+}
+
+async fn migrate_legacy_profile_setting_on(
+    conn: &Connection,
+    scope_id: &str,
+    key: &str,
+) -> anyhow::Result<()> {
+    let mut rows = conn
+        .query(
+            "SELECT value FROM app_state WHERE key = 'active_profile_id'",
+            (),
+        )
+        .await?;
+    let legacy_id = match rows.next().await? {
+        Some(row) => Some(row.get::<String>(0)?),
+        None => None,
+    };
+    drop(rows);
+    let Some(legacy_id) = legacy_id else {
+        return Ok(());
+    };
+    if legacy_id == scope_id {
+        return Ok(());
+    }
+
+    let mut rows = conn
+        .query(
+            "SELECT value FROM profile_settings WHERE profile_id = ? AND key = ?",
+            (scope_id, key),
+        )
+        .await?;
+    let destination_exists = rows.next().await?.is_some();
+    drop(rows);
+    if destination_exists {
+        return Ok(());
+    }
+
+    let mut rows = conn
+        .query(
+            "SELECT value FROM profile_settings WHERE profile_id = ? AND key = ?",
+            (legacy_id.as_str(), key),
+        )
+        .await?;
+    let legacy_value = match rows.next().await? {
+        Some(row) => Some(row.get::<String>(0)?),
+        None => None,
+    };
+    drop(rows);
+    let Some(legacy_value) = legacy_value else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT INTO profile_settings(profile_id, key, value) VALUES (?, ?, ?)
+         ON CONFLICT(profile_id, key) DO NOTHING",
+        (scope_id, key, legacy_value),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Deletes one per-account setting, if present.
 pub async fn delete_profile_setting(scope_id: &str, key: &str) -> anyhow::Result<()> {
     let conn = get_conn().await?;
@@ -1188,5 +1256,58 @@ mod tests {
         )
         .await
         .expect("download row accepts the device scope");
+    }
+
+    #[tokio::test]
+    async fn legacy_profile_setting_migration_preserves_destination_values() {
+        let conn = memory_connection().await;
+        conn.execute_batch(
+            "CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE profile_settings (
+                 profile_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                 PRIMARY KEY(profile_id, key)
+             );",
+        )
+        .await
+        .expect("create legacy settings schema");
+        conn.execute_batch(
+            "INSERT INTO app_state (key, value) VALUES ('active_profile_id', 'legacy-1');
+             INSERT INTO profile_settings VALUES ('legacy-1', 'home-layout-preset', 'Top Bar');
+             INSERT INTO profile_settings VALUES ('legacy-1', 'stream-ranking-mode', 'Quality');
+             INSERT INTO profile_settings VALUES ('upstream-1', 'home-layout-preset', 'Minimal');",
+        )
+        .await
+        .expect("seed legacy and destination settings");
+
+        migrate_legacy_profile_setting_on(&conn, "upstream-1", "home-layout-preset")
+            .await
+            .expect("migrate layout preset");
+        migrate_legacy_profile_setting_on(&conn, "upstream-1", "stream-ranking-mode")
+            .await
+            .expect("migrate ranking mode");
+
+        let mut rows = conn
+            .query(
+                "SELECT key, value FROM profile_settings \
+                 WHERE profile_id = 'upstream-1' ORDER BY key",
+                (),
+            )
+            .await
+            .expect("query destination settings");
+        let mut migrated = Vec::new();
+        while let Some(row) = rows.next().await.expect("next row") {
+            migrated.push((
+                row.get::<String>(0).expect("setting key"),
+                row.get::<String>(1).expect("setting value"),
+            ));
+        }
+        assert_eq!(
+            migrated,
+            vec![
+                ("home-layout-preset".to_owned(), "Minimal".to_owned()),
+                ("stream-ranking-mode".to_owned(), "Quality".to_owned()),
+            ],
+            "legacy Top Bar/Quality preferences migrate only where the destination has no saved value"
+        );
     }
 }
