@@ -206,22 +206,11 @@ pub async fn restore(
     Ok(result_preview)
 }
 
-/// Builds unscoped `core_storage` rows from a legacy archive's
-/// `profile_core_storage` buckets for its recorded active profile
-/// (falling back to the first legacy profile row). The `profile`
-/// bucket is the session row: its auth reference points at a vault
-/// entry, so it is only translated when the archive's matching vault
-/// credentials are being restored with it. Returns `None` when the
-/// archive has no usable legacy buckets, preserving current rows.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "restore_session_profile selects whether the profile bucket is translated with the others"
-)]
-fn legacy_core_storage_rows(
-    payload: &DatabasePayload,
-    restore_session_profile: bool,
-) -> Option<Vec<Vec<serde_json::Value>>> {
-    let active_profile_id = payload
+/// The legacy archive's recorded active profile id: the
+/// `active_profile_id` app-state row, falling back to the first
+/// legacy profile row.
+fn legacy_active_profile_id(payload: &DatabasePayload) -> Option<String> {
+    payload
         .tables
         .get("app_state")
         .and_then(|rows| {
@@ -241,7 +230,82 @@ fn legacy_core_storage_rows(
                 .and_then(|row| row.first())
                 .and_then(serde_json::Value::as_str)
                 .map(ToOwned::to_owned)
-        })?;
+        })
+}
+
+/// The archived `profile` bucket JSON for one legacy profile.
+fn legacy_profile_bucket_json(
+    payload: &DatabasePayload,
+    legacy_profile_id: &str,
+) -> Option<String> {
+    payload
+        .tables
+        .get("profile_core_storage")?
+        .iter()
+        .find(|row| {
+            row.first().and_then(serde_json::Value::as_str) == Some(legacy_profile_id)
+                && row.get(1).and_then(serde_json::Value::as_str) == Some("profile")
+        })
+        .and_then(|row| row.get(2))
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+/// The upstream scope a legacy profile's integrations belong to:
+/// its `auth.user.id` in the archived profile bucket, or the guest
+/// scope when the bucket carries no signed-in user.
+fn legacy_upstream_scope(payload: &DatabasePayload, legacy_profile_id: &str) -> String {
+    legacy_profile_bucket_json(payload, legacy_profile_id)
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .and_then(|value| value["auth"]["user"]["id"].as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| crate::profile_scope::DEFAULT_SCOPE.to_owned())
+}
+
+/// Re-keys a legacy archive's `profile_integrations` rows for its
+/// selected legacy profile to that profile's upstream user id,
+/// preserving each row's vault credential reference (column 3), so
+/// the account-scoped integration lookups can find them. Current-
+/// format archives (no legacy tables) are left unchanged.
+fn normalize_legacy_integration_rows(payload: &mut DatabasePayload) {
+    let is_legacy_archive = payload.tables.contains_key("profile_core_storage")
+        || payload.tables.contains_key("local_profiles");
+    if !is_legacy_archive {
+        return;
+    }
+    let Some(legacy_profile_id) = legacy_active_profile_id(payload) else {
+        return;
+    };
+    let destination = legacy_upstream_scope(payload, &legacy_profile_id);
+    if destination == legacy_profile_id {
+        return;
+    }
+    if let Some(rows) = payload.tables.get_mut("profile_integrations") {
+        for row in rows {
+            if row.first().and_then(serde_json::Value::as_str) == Some(legacy_profile_id.as_str())
+                && let Some(profile_id) = row.first_mut()
+            {
+                *profile_id = serde_json::Value::String(destination.clone());
+            }
+        }
+    }
+}
+
+/// Builds unscoped `core_storage` rows from a legacy archive's
+/// `profile_core_storage` buckets for its recorded active profile
+/// (falling back to the first legacy profile row). The `profile`
+/// bucket is the session row: its auth reference points at a vault
+/// entry, so it is only translated when the archive's matching vault
+/// credentials are being restored with it. Returns `None` when the
+/// archive has no usable legacy buckets, preserving current rows.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "restore_session_profile selects whether the profile bucket is translated with the others"
+)]
+fn legacy_core_storage_rows(
+    payload: &DatabasePayload,
+    restore_session_profile: bool,
+) -> Option<Vec<Vec<serde_json::Value>>> {
+    let active_profile_id = legacy_active_profile_id(payload)?;
     let buckets = payload.tables.get("profile_core_storage")?;
     let rows: Vec<Vec<serde_json::Value>> = buckets
         .iter()
@@ -282,6 +346,11 @@ async fn restore_payload_into_conn(
     {
         payload.tables.insert("core_storage".to_owned(), rows);
     }
+    // Legacy archives key integration rows by the local profile;
+    // re-key the selected profile's rows to its upstream scope
+    // (vault references preserved) so they stay findable. Current-
+    // format rows are unchanged.
+    normalize_legacy_integration_rows(payload);
     // Without the archive's matching vault credentials, the current
     // signed-in profile row must survive the restore untouched.
     let preserved_profile_row = if restore_session_profile {
@@ -1222,6 +1291,115 @@ mod tests {
             name.as_deref(),
             Some("Current"),
             "current archives must not wipe the legacy tables they no longer export"
+        );
+    }
+
+    async fn query_integration_rows(conn: &turso::Connection) -> Vec<(String, String, String)> {
+        let mut rows = conn
+            .query(
+                "SELECT profile_id, provider, credential_ref FROM profile_integrations \
+                 ORDER BY profile_id, provider",
+                (),
+            )
+            .await
+            .expect("query restored integrations");
+        let mut restored = Vec::new();
+        while let Some(row) = rows.next().await.expect("next row") {
+            restored.push((
+                row.get::<String>(0).expect("scope"),
+                row.get::<String>(1).expect("provider"),
+                row.get::<String>(2).expect("credential ref"),
+            ));
+        }
+        restored
+    }
+
+    #[tokio::test]
+    async fn restore_legacy_archive_normalizes_selected_profile_integrations() {
+        let mut conn = open_test_restore_db().await;
+        let mut payload = legacy_archive_payload();
+        // Give the selected legacy profile a signed-in upstream id.
+        if let Some(rows) = payload.tables.get_mut("profile_core_storage") {
+            for row in rows {
+                if row.first().and_then(serde_json::Value::as_str) == Some("legacy-1")
+                    && row.get(1).and_then(serde_json::Value::as_str) == Some("profile")
+                {
+                    row[2] = serde_json::json!(
+                        r#"{"auth":{"user":{"id":"upstream-1"},"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#
+                    );
+                }
+            }
+        }
+        payload.tables.insert(
+            "profile_integrations".to_owned(),
+            vec![
+                vec![
+                    serde_json::json!("legacy-1"),
+                    serde_json::json!("debrid:real-debrid"),
+                    serde_json::json!(1),
+                    serde_json::json!("debrid/legacy-1/real-debrid"),
+                    serde_json::json!("{}"),
+                ],
+                vec![
+                    serde_json::json!("legacy-2"),
+                    serde_json::json!("metadata:tmdb"),
+                    serde_json::json!(1),
+                    serde_json::json!("metadata/legacy-2/tmdb"),
+                    serde_json::json!("{}"),
+                ],
+            ],
+        );
+
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore legacy payload with integrations");
+
+        assert_eq!(
+            query_integration_rows(&conn).await,
+            vec![
+                (
+                    "legacy-2".to_owned(),
+                    "metadata:tmdb".to_owned(),
+                    "metadata/legacy-2/tmdb".to_owned()
+                ),
+                (
+                    "upstream-1".to_owned(),
+                    "debrid:real-debrid".to_owned(),
+                    "debrid/legacy-1/real-debrid".to_owned()
+                ),
+            ],
+            "only the selected legacy profile's rows move to the upstream scope, references preserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_current_archive_leaves_integration_scopes_unchanged() {
+        let mut conn = open_test_restore_db().await;
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "profile_integrations".to_owned(),
+                vec![vec![
+                    serde_json::json!("upstream-1"),
+                    serde_json::json!("debrid:real-debrid"),
+                    serde_json::json!(1),
+                    serde_json::json!("debrid/upstream-1/real-debrid"),
+                    serde_json::json!("{}"),
+                ]],
+            )]),
+        };
+
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore current payload with integrations");
+
+        assert_eq!(
+            query_integration_rows(&conn).await,
+            vec![(
+                "upstream-1".to_owned(),
+                "debrid:real-debrid".to_owned(),
+                "debrid/upstream-1/real-debrid".to_owned()
+            )],
+            "current-format integration rows restore unchanged"
         );
     }
 }
