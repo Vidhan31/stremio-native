@@ -1372,47 +1372,26 @@ impl AppUiState {
         }
     }
 
-    /// Commits a freshly selected profile's prepared secrets and
-    /// storage scope under the profile-transition lock, serializing
-    /// against rollback writes (see `profile_transition`).
-    pub fn commit_prepared_profile_scope(
-        &self,
-        prepared: crate::secure_settings::PreparedProfile,
-        profile_id: &str,
-    ) {
+    /// Commits a freshly selected profile's prepared secrets under
+    /// the profile-transition lock, serializing against rollback
+    /// writes (see `profile_transition`). Storage itself is no longer
+    /// scoped per local profile: upstream core storage is a single
+    /// account scope.
+    pub fn commit_prepared_scope(&self, prepared: crate::secure_settings::PreparedScope) {
         let _guard = self
             .profile_transition
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::secure_settings::commit_prepared_profile(prepared);
-        core_env::set_active_profile_scope(profile_id);
+        crate::secure_settings::commit_prepared_scope(prepared);
     }
 
-    /// Restores the rollback target's storage scope only if
-    /// `generation` is still current, checked under the transition
-    /// lock. Returns `false` when a newer selection superseded the
-    /// failed switch: its scope must not be clobbered.
-    pub fn restore_profile_scope_if_current(&self, generation: u64, profile_id: &str) -> bool {
-        let _guard = self
-            .profile_transition
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.profile_generation() != generation {
-            return false;
-        }
-        core_env::set_active_profile_scope(profile_id);
-        true
-    }
-
-    /// Commits a rollback's prepared secrets and storage scope only
-    /// if `generation` is still current, checked under the transition
-    /// lock together with the writes. Returns `false` when
-    /// superseded meanwhile.
-    pub fn commit_restored_profile_if_current(
+    /// Commits a rollback's prepared secrets only if `generation` is
+    /// still current, checked under the transition lock together with
+    /// the writes. Returns `false` when superseded meanwhile.
+    pub fn commit_restored_scope_if_current(
         &self,
         generation: u64,
-        prepared: crate::secure_settings::PreparedProfile,
-        profile_id: &str,
+        prepared: crate::secure_settings::PreparedScope,
     ) -> bool {
         let _guard = self
             .profile_transition
@@ -1421,8 +1400,7 @@ impl AppUiState {
         if self.profile_generation() != generation {
             return false;
         }
-        crate::secure_settings::commit_prepared_profile(prepared);
-        core_env::set_active_profile_scope(profile_id);
+        crate::secure_settings::commit_prepared_scope(prepared);
         true
     }
 

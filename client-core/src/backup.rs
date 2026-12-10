@@ -15,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const BACKUP_VERSION: u32 = 1;
-const EXPORT_TABLES: [&str; 8] = [
+const EXPORT_TABLES: [&str; 9] = [
     "local_profiles",
     "app_state",
     "profile_settings",
     "profile_core_storage",
+    "core_storage",
     "profile_integrations",
     "download_jobs",
     "local_roots",
@@ -168,7 +169,6 @@ pub async fn restore(path: &Path, expected_checksum: &str) -> Result<RestorePrev
     .await
     .map_err(|_| BackupError::WorkerStopped)??;
     let result_preview = preview(manifest, &payload);
-    let _delete_guard = core_env::profile_delete_lock().lock().await;
     let mut conn = crate::db::get_conn()
         .await
         .map_err(|_| BackupError::Database)?;
@@ -185,20 +185,16 @@ async fn restore_payload_into_conn(
         .await
         .map_err(|_| BackupError::Database)?;
     for table in EXPORT_TABLES.iter().rev() {
-        if *table == "app_state" {
-            transaction
-                .execute(
-                    "DELETE FROM app_state WHERE key != ?",
-                    [core_env::PENDING_CREDENTIAL_DELETES_KEY],
-                )
-                .await
-                .map_err(|_| BackupError::Database)?;
-        } else {
-            transaction
-                .execute(&format!("DELETE FROM {table}"), ())
-                .await
-                .map_err(|_| BackupError::Database)?;
+        // Backups created before the single account scope have no
+        // `core_storage` rows; restoring one must not wipe the
+        // currently stored profile buckets.
+        if *table == "core_storage" && !payload.tables.contains_key("core_storage") {
+            continue;
         }
+        transaction
+            .execute(&format!("DELETE FROM {table}"), ())
+            .await
+            .map_err(|_| BackupError::Database)?;
     }
     for table in EXPORT_TABLES {
         let rows = payload.tables.remove(table).unwrap_or_default();
@@ -319,12 +315,6 @@ async fn restore_table(
         columns.join(", ")
     );
     for row in rows {
-        if table == "app_state"
-            && row.first().and_then(serde_json::Value::as_str)
-                == Some(core_env::PENDING_CREDENTIAL_DELETES_KEY)
-        {
-            continue;
-        }
         let values = row.into_iter().map(json_to_sql).collect::<Vec<_>>();
         transaction
             .execute(&sql, values)
@@ -490,7 +480,7 @@ fn table_columns(table: &str) -> &'static [&'static str] {
             "created_at",
             "updated_at",
         ],
-        "app_state" => &["key", "value"],
+        "app_state" | "core_storage" => &["key", "value"],
         "profile_settings" | "profile_core_storage" => &["profile_id", "key", "value"],
         "profile_integrations" => &[
             "profile_id",
@@ -638,6 +628,7 @@ mod tests {
                 last_used_at INTEGER NOT NULL
             );
             CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE core_storage (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE profile_settings (profile_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL);
             CREATE TABLE profile_core_storage (profile_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL);
             CREATE TABLE profile_integrations (profile_id TEXT NOT NULL, provider TEXT NOT NULL, enabled INTEGER NOT NULL, credential_ref TEXT, metadata_json TEXT NOT NULL);
@@ -651,58 +642,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restore_ignores_imported_pending_credential_deletes() {
+    async fn restore_without_core_storage_preserves_current_buckets() {
         let mut conn = open_test_restore_db().await;
-        let mut payload = DatabasePayload {
-            tables: BTreeMap::from([(
-                "app_state".to_owned(),
-                vec![
-                    vec![
-                        serde_json::json!("active_profile_id"),
-                        serde_json::json!("owner"),
-                    ],
-                    vec![
-                        serde_json::json!(core_env::PENDING_CREDENTIAL_DELETES_KEY),
-                        serde_json::json!(
-                            r#"[{"profile_id":"ghost","references":["stremio-auth/owner"]}]"#
-                        ),
-                    ],
-                ],
-            )]),
-        };
-
-        restore_payload_into_conn(&mut conn, &mut payload)
-            .await
-            .expect("restore payload");
-
-        let mut rows = conn
-            .query("SELECT key, value FROM app_state ORDER BY key", ())
-            .await
-            .expect("query app_state");
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next().await.expect("next row") {
-            entries.push((
-                row.get::<String>(0).expect("key"),
-                row.get::<String>(1).expect("value"),
-            ));
-        }
-        assert_eq!(
-            entries,
-            vec![("active_profile_id".to_owned(), "owner".to_owned())]
-        );
-    }
-
-    #[tokio::test]
-    async fn restore_preserves_local_pending_credential_deletes() {
-        let mut conn = open_test_restore_db().await;
-        let local_queue = r#"[{"profile_id":"deleted-1","references":["stremio-auth/deleted-1"]}]"#;
         conn.execute(
-            "INSERT INTO app_state (key, value) VALUES (?, ?)",
-            (core_env::PENDING_CREDENTIAL_DELETES_KEY, local_queue),
+            "INSERT INTO core_storage (key, value) VALUES ('profile', 'current')",
+            (),
         )
         .await
-        .expect("seed pending delete");
+        .expect("seed current bucket");
 
+        // A pre-single-scope backup has no core_storage table payload.
         let mut payload = DatabasePayload {
             tables: BTreeMap::from([(
                 "app_state".to_owned(),
@@ -718,25 +667,54 @@ mod tests {
             .expect("restore payload");
 
         let mut rows = conn
-            .query("SELECT key, value FROM app_state ORDER BY key", ())
+            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
             .await
-            .expect("query app_state");
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next().await.expect("next row") {
-            entries.push((
-                row.get::<String>(0).expect("key"),
-                row.get::<String>(1).expect("value"),
-            ));
-        }
+            .expect("query core_storage");
+        let value = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("bucket value"));
         assert_eq!(
-            entries,
-            vec![
-                ("active_profile_id".to_owned(), "owner".to_owned()),
-                (
-                    core_env::PENDING_CREDENTIAL_DELETES_KEY.to_owned(),
-                    local_queue.to_owned(),
-                ),
-            ]
+            value.as_deref(),
+            Some("current"),
+            "legacy backups must not wipe the stored profile buckets"
         );
+    }
+
+    #[tokio::test]
+    async fn restore_with_core_storage_replaces_current_buckets() {
+        let mut conn = open_test_restore_db().await;
+        conn.execute(
+            "INSERT INTO core_storage (key, value) VALUES ('profile', 'current')",
+            (),
+        )
+        .await
+        .expect("seed current bucket");
+
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![vec![
+                    serde_json::json!("profile"),
+                    serde_json::json!("restored"),
+                ]],
+            )]),
+        };
+
+        restore_payload_into_conn(&mut conn, &mut payload)
+            .await
+            .expect("restore payload");
+
+        let mut rows = conn
+            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
+            .await
+            .expect("query core_storage");
+        let value = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("bucket value"));
+        assert_eq!(value.as_deref(), Some("restored"));
     }
 }

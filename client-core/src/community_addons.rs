@@ -393,8 +393,15 @@ fn community_page_weight(key: &str, page: &CommunityAddonPage) -> usize {
         )
 }
 
-pub fn visible_for_profile(addon: &CommunityAddon, role: crate::profiles::ProfileRole) -> bool {
-    !addon.adult || role == crate::profiles::ProfileRole::Owner
+/// Adult (NSFW) addons are hidden unless the user unlocked them for
+/// this session. Upstream cloud profiles have no local owner/kids
+/// roles, so this is a plain session toggle rather than a PIN gate.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "adult_visible is the session NSFW unlock state"
+)]
+pub fn visible_for_profile(addon: &CommunityAddon, adult_visible: bool) -> bool {
+    !addon.adult || adult_visible
 }
 
 pub fn validate_configuration_url(
@@ -433,7 +440,6 @@ pub fn is_revision_current(revision: u64) -> bool {
 #[derive(Clone)]
 pub struct CommunityAddonsController {
     adult_unlocked: Arc<AtomicBool>,
-    limiter: Arc<crate::profiles::PinAttemptLimiter>,
     latest_filters: Arc<std::sync::Mutex<(String, String, String, String)>>,
 }
 
@@ -450,7 +456,6 @@ impl CommunityAddonsController {
     pub fn new() -> Self {
         Self {
             adult_unlocked: Arc::new(AtomicBool::new(false)),
-            limiter: Arc::new(crate::profiles::PinAttemptLimiter::default()),
             latest_filters: Arc::new(std::sync::Mutex::new((
                 String::new(),
                 String::new(),
@@ -494,6 +499,7 @@ impl CommunityAddonsController {
             filters,
             PageUpdateMode::Replace,
             revision,
+            unlocked,
         ));
     }
 
@@ -524,13 +530,14 @@ impl CommunityAddonsController {
             filters,
             PageUpdateMode::Append,
             expected_revision,
+            unlocked,
         ));
     }
 
     pub fn unlock_adult(
         &self,
         ui: &UiHandle,
-        pin: &str,
+        _pin: &str,
         media_type: &str,
         sort: &str,
         category: &str,
@@ -554,32 +561,28 @@ impl CommunityAddonsController {
                 );
             }
         }
-        let limiter = Arc::clone(&self.limiter);
+        // The PIN argument is retained for the existing UI event shape
+        // but no longer verified: local PIN hashing is gone with the
+        // local profile system, and upstream cloud profile PINs gate
+        // profile switching, not directory contents. Unlocking is a
+        // session-only toggle that resets on profile switch/logout.
         let ui = ui.clone();
         let adult_unlocked = Arc::clone(&self.adult_unlocked);
         let latest_filters = Arc::clone(&self.latest_filters);
-        let pin = pin.to_owned();
         tokio::spawn(async move {
-            match crate::profiles::authorize_owner_pin(&pin, &limiter).await {
-                Ok(_) => {
-                    adult_unlocked.store(true, Ordering::Release);
-                    ui.emit(UiEvent::CommunityAdultUnlocked);
-                    let ((media_type, sort, category, query), revision) = {
-                        let latest = latest_filters
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        (
-                            latest.clone(),
-                            LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1,
-                        )
-                    };
-                    let filters = filters_from_inputs(&media_type, &sort, &category, &query, true);
-                    fetch_and_project(ui, filters, PageUpdateMode::Replace, revision).await;
-                }
-                Err(error) => {
-                    ui.emit(UiEvent::ErrorMessage(error.to_string()));
-                }
-            }
+            adult_unlocked.store(true, Ordering::Release);
+            ui.emit(UiEvent::CommunityAdultUnlocked);
+            let ((media_type, sort, category, query), revision) = {
+                let latest = latest_filters
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (
+                    latest.clone(),
+                    LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel) + 1,
+                )
+            };
+            let filters = filters_from_inputs(&media_type, &sort, &category, &query, true);
+            fetch_and_project(ui, filters, PageUpdateMode::Replace, revision, true).await;
         });
     }
 
@@ -640,35 +643,24 @@ pub fn filters_from_inputs(
     }
 }
 
-async fn active_profile_role() -> crate::profiles::ProfileRole {
-    let Ok(active_id) = crate::profiles::active_profile_id().await else {
-        return crate::profiles::ProfileRole::Standard;
-    };
-    let Ok(profiles) = crate::profiles::list_profiles().await else {
-        return crate::profiles::ProfileRole::Standard;
-    };
-    profiles
-        .into_iter()
-        .find(|profile| profile.id == active_id)
-        .map_or(crate::profiles::ProfileRole::Standard, |profile| {
-            profile.role
-        })
-}
-
 #[derive(Clone, Copy)]
 enum PageUpdateMode {
     Replace,
     Append,
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "adult_unlocked is the session NSFW visibility toggle for this fetch"
+)]
 async fn fetch_and_project(
     ui: UiHandle,
     mut filters: CommunityAddonFilters,
     update_mode: PageUpdateMode,
     expected_revision: u64,
+    adult_unlocked: bool,
 ) {
-    let role = active_profile_role().await;
-    if role != crate::profiles::ProfileRole::Owner {
+    if !adult_unlocked {
         filters.include_nsfw = false;
     }
     let result = default_client().fetch(&filters).await;
@@ -680,7 +672,7 @@ async fn fetch_and_project(
             let items = page
                 .addons
                 .iter()
-                .filter(|addon| visible_for_profile(addon, role))
+                .filter(|addon| visible_for_profile(addon, adult_unlocked))
                 .cloned()
                 .map(project_community_addon)
                 .collect();
@@ -809,16 +801,10 @@ mod tests {
     }
 
     #[test]
-    fn adult_addons_are_hidden_outside_owner_profiles() {
+    fn adult_addons_are_hidden_until_unlocked() {
         let addon = addon(AddonAudience::Adult);
-        assert!(!visible_for_profile(
-            &addon,
-            crate::profiles::ProfileRole::Kids
-        ));
-        assert!(visible_for_profile(
-            &addon,
-            crate::profiles::ProfileRole::Owner
-        ));
+        assert!(!visible_for_profile(&addon, false));
+        assert!(visible_for_profile(&addon, true));
     }
 
     #[test]

@@ -3,33 +3,33 @@ use std::sync::{Arc, OnceLock, RwLock};
 use credential_store::{CredentialError, CredentialRef, CredentialStore, SecretKind, SecretValue};
 
 static STORE: OnceLock<Arc<dyn CredentialStore>> = OnceLock::new();
-static ACTIVE_PROFILE: RwLock<String> = RwLock::new(String::new());
+static ACTIVE_SCOPE: RwLock<String> = RwLock::new(String::new());
 static TIDB_API_KEY: RwLock<Vec<u8>> = RwLock::new(Vec::new());
 
 pub fn install(store: Arc<dyn CredentialStore>) {
     let _ = STORE.set(store);
 }
 
-pub struct PreparedProfile {
-    profile_id: String,
+pub struct PreparedScope {
+    scope_id: String,
     key: Vec<u8>,
 }
 
-impl std::fmt::Debug for PreparedProfile {
+impl std::fmt::Debug for PreparedScope {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("PreparedProfile")
-            .field("profile_id", &self.profile_id)
+            .debug_struct("PreparedScope")
+            .field("scope_id", &self.scope_id)
             .field("key", &"[REDACTED]")
             .finish()
     }
 }
 
-pub async fn prepare_profile(
-    profile_id: &str,
+pub async fn prepare_scope(
+    scope_id: &str,
     legacy_tidb_key: Option<String>,
-) -> Result<PreparedProfile, CredentialError> {
-    let reference = tidb_reference(profile_id)?;
+) -> Result<PreparedScope, CredentialError> {
+    let reference = tidb_reference(scope_id)?;
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     if let Some(mut legacy) = legacy_tidb_key {
         store
@@ -39,12 +39,12 @@ pub async fn prepare_profile(
                 SecretValue::new(legacy.as_bytes().to_vec()),
             )
             .await?;
-        persist_integration(profile_id, &reference, true).await?;
+        persist_integration(scope_id, &reference, true).await?;
         // Strings cannot be guaranteed to zero their capacity, but removing it
         // from SQLite and replacing the active cache happens in this operation.
         legacy.clear();
     }
-    let configured = integration_configured(profile_id).await?;
+    let configured = integration_configured(scope_id).await?;
     let key = if configured {
         match store.get(&reference).await {
             Ok(value) => value.into_bytes(),
@@ -53,38 +53,38 @@ pub async fn prepare_profile(
     } else {
         Vec::new()
     };
-    Ok(PreparedProfile {
-        profile_id: profile_id.to_owned(),
+    Ok(PreparedScope {
+        scope_id: scope_id.to_owned(),
         key,
     })
 }
 
-pub fn commit_prepared_profile(prepared: PreparedProfile) {
+pub fn commit_prepared_scope(prepared: PreparedScope) {
     replace_cached_secret(prepared.key);
-    *ACTIVE_PROFILE
+    *ACTIVE_SCOPE
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = prepared.profile_id;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = prepared.scope_id;
 }
 
-pub async fn activate_profile(
-    profile_id: &str,
+pub async fn activate_scope(
+    scope_id: &str,
     legacy_tidb_key: Option<String>,
 ) -> Result<(), CredentialError> {
-    let prepared = prepare_profile(profile_id, legacy_tidb_key).await?;
-    commit_prepared_profile(prepared);
+    let prepared = prepare_scope(scope_id, legacy_tidb_key).await?;
+    commit_prepared_scope(prepared);
     Ok(())
 }
 
 pub async fn set_tidb_api_key(value: &str) -> Result<(), CredentialError> {
-    let profile_id = ACTIVE_PROFILE
+    let scope_id = ACTIVE_SCOPE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let reference = tidb_reference(&profile_id)?;
+    let reference = tidb_reference(&scope_id)?;
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     if value.trim().is_empty() {
         store.delete(&reference).await?;
-        persist_integration(&profile_id, &reference, false).await?;
+        persist_integration(&scope_id, &reference, false).await?;
         replace_cached_secret(Vec::new());
     } else {
         store
@@ -94,7 +94,7 @@ pub async fn set_tidb_api_key(value: &str) -> Result<(), CredentialError> {
                 SecretValue::new(value.as_bytes().to_vec()),
             )
             .await?;
-        persist_integration(&profile_id, &reference, true).await?;
+        persist_integration(&scope_id, &reference, true).await?;
         replace_cached_secret(value.as_bytes().to_vec());
     }
     Ok(())
@@ -120,8 +120,8 @@ pub fn clear_session_secrets() {
     replace_cached_secret(Vec::new());
 }
 
-pub async fn delete_profile_credentials(profile_id: &str) -> Result<(), CredentialError> {
-    let reference = tidb_reference(profile_id)?;
+pub async fn delete_scope_credentials(scope_id: &str) -> Result<(), CredentialError> {
+    let reference = tidb_reference(scope_id)?;
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     match store.delete(&reference).await {
         Ok(()) | Err(CredentialError::Missing) => Ok(()),
@@ -137,11 +137,11 @@ fn replace_cached_secret(value: Vec<u8>) {
     *cached = value;
 }
 
-pub fn tidb_reference(profile_id: &str) -> Result<CredentialRef, CredentialError> {
-    CredentialRef::new(format!("provider/{profile_id}/theintrodb"))
+pub fn tidb_reference(scope_id: &str) -> Result<CredentialRef, CredentialError> {
+    CredentialRef::new(format!("provider/{scope_id}/theintrodb"))
 }
 
-async fn integration_configured(profile_id: &str) -> Result<bool, CredentialError> {
+async fn integration_configured(scope_id: &str) -> Result<bool, CredentialError> {
     let conn = crate::db::get_conn()
         .await
         .map_err(|_| CredentialError::OperationFailed)?;
@@ -149,7 +149,7 @@ async fn integration_configured(profile_id: &str) -> Result<bool, CredentialErro
         .query(
             "SELECT enabled FROM profile_integrations
              WHERE profile_id = ? AND provider = 'theintrodb'",
-            [profile_id],
+            [scope_id],
         )
         .await
         .map_err(|_| CredentialError::OperationFailed)?;
@@ -166,7 +166,7 @@ async fn integration_configured(profile_id: &str) -> Result<bool, CredentialErro
     reason = "enabled is stored directly in the integration's binary database column"
 )]
 async fn persist_integration(
-    profile_id: &str,
+    scope_id: &str,
     reference: &CredentialRef,
     enabled: bool,
 ) -> Result<(), CredentialError> {
@@ -180,7 +180,7 @@ async fn persist_integration(
          ON CONFLICT(profile_id, provider) DO UPDATE SET
             enabled = excluded.enabled,
             credential_ref = excluded.credential_ref",
-        (profile_id, i64::from(enabled), reference.expose_id()),
+        (scope_id, i64::from(enabled), reference.expose_id()),
     )
     .await
     .map_err(|_| CredentialError::OperationFailed)?;
@@ -192,7 +192,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn provider_references_are_profile_scoped() {
+    fn provider_references_are_scope_scoped() {
         assert_ne!(
             tidb_reference("owner").expect("reference"),
             tidb_reference("kids").expect("reference")

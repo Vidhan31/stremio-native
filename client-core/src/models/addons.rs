@@ -35,7 +35,7 @@ use crate::{
 };
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
-type PendingAddonOrder = Mutex<Option<(String, Vec<String>)>>;
+type PendingAddonOrder = Mutex<Option<Vec<String>>>;
 
 static PENDING_ADDON_ORDER: OnceLock<PendingAddonOrder> = OnceLock::new();
 static ADDON_REORDER_WRITER: OnceLock<tokio::sync::mpsc::UnboundedSender<AddonReorderPersistTask>> =
@@ -57,7 +57,6 @@ pub fn clear_pending_order() {
 }
 
 struct AddonReorderPersistTask {
-    profile_id: String,
     profile: stremio_core::types::profile::Profile,
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     ui: UiHandle,
@@ -78,7 +77,6 @@ fn reorder_writer() -> &'static tokio::sync::mpsc::UnboundedSender<AddonReorderP
 
 async fn persist_addon_reorder(task: AddonReorderPersistTask) {
     let AddonReorderPersistTask {
-        profile_id,
         profile,
         runtime,
         ui,
@@ -89,16 +87,13 @@ async fn persist_addon_reorder(task: AddonReorderPersistTask) {
         .iter()
         .map(|addon| addon.transport_url.to_string())
         .collect::<Vec<_>>();
-    if let Err(error) =
-        core_env::set_profile_storage(&profile_id, ADDON_ORDER_STORAGE_KEY, Some(&order)).await
-    {
+    if let Err(error) = core_env::set_profile_storage(ADDON_ORDER_STORAGE_KEY, Some(&order)).await {
         tracing::error!(%error, "failed to persist addon order");
     }
 
     let Some(auth_key) = profile.auth_key().cloned() else {
         let stored_profile =
             core_env::get_profile_storage::<stremio_core::types::profile::Profile>(
-                &profile_id,
                 PROFILE_STORAGE_KEY,
             )
             .await;
@@ -112,8 +107,7 @@ async fn persist_addon_reorder(task: AddonReorderPersistTask) {
         };
         apply_transport_order(&mut stored_profile.addons, &order);
         if let Err(error) =
-            core_env::set_profile_storage(&profile_id, PROFILE_STORAGE_KEY, Some(&stored_profile))
-                .await
+            core_env::set_profile_storage(PROFILE_STORAGE_KEY, Some(&stored_profile)).await
         {
             tracing::error!(%error, "failed to persist the local addon profile");
         }
@@ -197,14 +191,11 @@ fn apply_transport_order(addons: &mut [Descriptor], order: &[String]) -> bool {
 
 fn ordered_installed(addons: &[Descriptor]) -> Vec<Descriptor> {
     let mut ordered = addons.to_vec();
-    let active_profile = core_env::active_profile_scope();
     let pending = PENDING_ADDON_ORDER
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((profile_id, order)) = pending.as_ref()
-        && profile_id == &active_profile
-    {
+    if let Some(order) = pending.as_ref() {
         apply_transport_order(&mut ordered, order);
     }
     ordered
@@ -357,20 +348,15 @@ impl AddonsController {
         let ui = self.ui.clone();
         let ui_state = Arc::clone(&self.ui_state);
         tokio::spawn(async move {
-            let profile_id = core_env::active_profile_scope();
             let Ok(Some(order)) =
-                core_env::get_profile_storage::<Vec<String>>(&profile_id, ADDON_ORDER_STORAGE_KEY)
-                    .await
+                core_env::get_profile_storage::<Vec<String>>(ADDON_ORDER_STORAGE_KEY).await
             else {
                 return;
             };
-            if core_env::active_profile_scope() != profile_id {
-                return;
-            }
             *PENDING_ADDON_ORDER
                 .get_or_init(|| Mutex::new(None))
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((profile_id, order));
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(order);
 
             let Some((remote_addons, installed)) = runtime.model().ok().map(|model| {
                 (
@@ -500,28 +486,24 @@ impl AddonsController {
         else {
             return;
         };
-        let profile_id = core_env::active_profile_scope();
         {
             let mut pending = PENDING_ADDON_ORDER
                 .get_or_init(|| Mutex::new(None))
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((pending_profile, order)) = pending.as_ref()
-                && pending_profile == &profile_id
-            {
+            if let Some(order) = pending.as_ref() {
                 apply_transport_order(&mut profile.addons, order);
             }
             if !move_item(&mut profile.addons, from, to) {
                 return;
             }
-            *pending = Some((
-                profile_id.clone(),
+            *pending = Some(
                 profile
                     .addons
                     .iter()
                     .map(|addon| addon.transport_url.to_string())
                     .collect(),
-            ));
+            );
         }
 
         if let Some((has_next_page, items)) = build_sync(
@@ -536,7 +518,6 @@ impl AddonsController {
         }
 
         let _ = reorder_writer().send(AddonReorderPersistTask {
-            profile_id,
             profile,
             runtime: Arc::clone(&self.runtime),
             ui: self.ui.clone(),

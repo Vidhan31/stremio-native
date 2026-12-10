@@ -20,7 +20,7 @@ const DB_BUSY_TIMEOUT_MS: u64 = 1_000;
 const SHUTDOWN_CHECKPOINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_LOG_ROWS: i64 = 10_000;
 const LOG_CLEANUP_INTERVAL: usize = 64;
-const LATEST_SCHEMA_VERSION: i64 = 2;
+const LATEST_SCHEMA_VERSION: i64 = 3;
 
 #[tracing::instrument(skip(database_path))]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -224,6 +224,7 @@ async fn run_migrations(conn: &mut Connection) -> anyhow::Result<()> {
         match version {
             1 => migrate_profiles(&transaction).await?,
             2 => migrate_downloads_and_local_media(&transaction).await?,
+            3 => migrate_to_single_account_scope(&transaction).await?,
             unsupported => {
                 return Err(anyhow::anyhow!(
                     "no database migration is registered for version {unsupported}"
@@ -375,6 +376,90 @@ async fn migrate_profiles(transaction: &turso::transaction::Transaction<'_>) -> 
             "INSERT INTO profile_core_storage(profile_id, key, value)
              SELECT ?, key, value FROM core_storage",
             [profile_id],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Moves core storage to the single account scope used now that
+/// upstream `stremio-core` cloud profiles own profile switching:
+///
+/// - every bucket row of the previously active local profile is copied
+///   into the unscoped `core_storage` table (the legacy
+///   `profile_core_storage` table is left in place, ignored);
+/// - desktop-only tables whose `profile_id` now holds a plain scope
+///   key (upstream `UserId`, or `"default"`) are rebuilt without the
+///   foreign key to `local_profiles`, which a `UserId` scope could
+///   never satisfy;
+/// - download jobs are device-wide, so their rows are re-keyed to
+///   `"default"` to stay visible after the move.
+async fn migrate_to_single_account_scope(
+    transaction: &turso::transaction::Transaction<'_>,
+) -> anyhow::Result<()> {
+    transaction
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS core_storage (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             INSERT OR IGNORE INTO core_storage (key, value)
+             SELECT key, value FROM profile_core_storage
+             WHERE profile_id = COALESCE(
+                 (SELECT value FROM app_state WHERE key = 'active_profile_id'),
+                 (SELECT id FROM local_profiles ORDER BY created_at, id LIMIT 1)
+             );",
+        )
+        .await?;
+
+    transaction
+        .execute_batch(
+            "CREATE TABLE profile_integrations_new (
+                 profile_id TEXT NOT NULL,
+                 provider TEXT NOT NULL,
+                 enabled INTEGER NOT NULL DEFAULT 0,
+                 credential_ref TEXT,
+                 metadata_json TEXT NOT NULL DEFAULT '{}',
+                 PRIMARY KEY(profile_id, provider)
+             );
+             INSERT OR IGNORE INTO profile_integrations_new (
+                 profile_id, provider, enabled, credential_ref, metadata_json
+             ) SELECT profile_id, provider, enabled, credential_ref, metadata_json
+               FROM profile_integrations;
+             DROP TABLE profile_integrations;
+             ALTER TABLE profile_integrations_new RENAME TO profile_integrations;",
+        )
+        .await?;
+
+    transaction
+        .execute_batch(
+            "CREATE TABLE download_jobs_new (
+                 id TEXT PRIMARY KEY,
+                 profile_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 filename TEXT NOT NULL,
+                 destination TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 source_kind TEXT NOT NULL,
+                 credential_ref TEXT NOT NULL,
+                 bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+                 bytes_total INTEGER,
+                 error_code TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 completed_at INTEGER
+             );
+             INSERT OR IGNORE INTO download_jobs_new (
+                 id, profile_id, title, filename, destination, state, source_kind,
+                 credential_ref, bytes_downloaded, bytes_total, error_code,
+                 created_at, updated_at, completed_at
+             ) SELECT id, 'default', title, filename, destination, state, source_kind,
+                     credential_ref, bytes_downloaded, bytes_total, error_code,
+                     created_at, updated_at, completed_at
+                FROM download_jobs;
+             DROP TABLE download_jobs;
+             ALTER TABLE download_jobs_new RENAME TO download_jobs;
+             CREATE INDEX IF NOT EXISTS download_jobs_profile_state
+                 ON download_jobs(profile_id, state, created_at);",
         )
         .await?;
     Ok(())
@@ -720,5 +805,144 @@ mod tests {
             .expect("second close_and_checkpoint_db");
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the migration test seeds a full legacy schema and asserts each moved row"
+    )]
+    async fn single_account_scope_migration_copies_active_profile_rows() {
+        let mut conn = memory_connection().await;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE core_storage (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE local_profiles (
+                 id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT,
+                 role TEXT NOT NULL, pin_hash TEXT,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE profile_settings (
+                 profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
+                 key TEXT NOT NULL, value TEXT NOT NULL,
+                 PRIMARY KEY(profile_id, key)
+             );
+             CREATE TABLE profile_core_storage (
+                 profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
+                 key TEXT NOT NULL, value TEXT NOT NULL,
+                 PRIMARY KEY(profile_id, key)
+             );
+             CREATE TABLE profile_integrations (
+                 profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
+                 provider TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
+                 credential_ref TEXT, metadata_json TEXT NOT NULL DEFAULT '{}',
+                 PRIMARY KEY(profile_id, provider)
+             );
+             CREATE TABLE download_jobs (
+                 id TEXT PRIMARY KEY,
+                 profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
+                 title TEXT NOT NULL, filename TEXT NOT NULL, destination TEXT NOT NULL,
+                 state TEXT NOT NULL, source_kind TEXT NOT NULL,
+                 credential_ref TEXT NOT NULL, bytes_downloaded INTEGER NOT NULL DEFAULT 0,
+                 bytes_total INTEGER, error_code TEXT,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER
+             );",
+        )
+        .await
+        .expect("create legacy schema");
+
+        let active = "11111111-1111-4111-8111-111111111111";
+        let other = "22222222-2222-4222-8222-222222222222";
+        for (id, created) in [(active, 1_i64), (other, 2_i64)] {
+            conn.execute(
+                "INSERT INTO local_profiles (id, name, role, created_at, updated_at)
+                 VALUES (?, 'P', 'owner', ?, ?)",
+                (id, created, created),
+            )
+            .await
+            .expect("insert local profile");
+        }
+        conn.execute(
+            "INSERT INTO app_state (key, value) VALUES ('active_profile_id', ?)",
+            [active],
+        )
+        .await
+        .expect("set active profile");
+        for (profile_id, value) in [(active, "active-bucket"), (other, "other-bucket")] {
+            conn.execute(
+                "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, 'profile', ?)",
+                (profile_id, value),
+            )
+            .await
+            .expect("insert scoped bucket");
+        }
+        conn.execute(
+            "INSERT INTO download_jobs (id, profile_id, title, filename, destination, state,
+                source_kind, credential_ref, created_at, updated_at)
+             VALUES ('job-1', ?, 'T', 't.mkv', '/tmp/t.mkv', 'queued', 'direct-http', 'ref', 1, 1)",
+            [active],
+        )
+        .await
+        .expect("insert legacy download job");
+
+        run_migrations(&mut conn)
+            .await
+            .expect("run migrations to latest schema");
+
+        let mut rows = conn
+            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
+            .await
+            .expect("query copied bucket");
+        let copied = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("bucket value"));
+        assert_eq!(
+            copied.as_deref(),
+            Some("active-bucket"),
+            "only the previously active local profile's buckets move to the single scope"
+        );
+        drop(rows);
+
+        let mut rows = conn
+            .query(
+                "SELECT profile_id FROM download_jobs WHERE id = 'job-1'",
+                (),
+            )
+            .await
+            .expect("query download job");
+        let scope = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("job scope"));
+        assert_eq!(
+            scope.as_deref(),
+            Some(crate::profile_scope::DEFAULT_SCOPE),
+            "downloads are device-wide after the move"
+        );
+        drop(rows);
+
+        // Scope keys are upstream user ids now, which have no
+        // `local_profiles` row: inserts must not fail the legacy FK.
+        conn.execute(
+            "INSERT INTO profile_integrations (profile_id, provider, enabled)
+             VALUES ('upstream-user-1', 'webhook', 1)",
+            (),
+        )
+        .await
+        .expect("integration row accepts a non-local scope key");
+        conn.execute(
+            "INSERT INTO download_jobs (id, profile_id, title, filename, destination, state,
+                source_kind, credential_ref, created_at, updated_at)
+             VALUES ('job-2', 'default', 'T2', 't2.mkv', '/tmp/t2.mkv', 'queued',
+                'direct-http', 'ref-2', 2, 2)",
+            (),
+        )
+        .await
+        .expect("download row accepts the device scope");
     }
 }

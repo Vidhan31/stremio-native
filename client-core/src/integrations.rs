@@ -115,7 +115,7 @@ pub async fn test_notification(
 }
 
 pub async fn configure_notification(
-    profile_id: &str,
+    scope_id: &str,
     kind: NotificationKind,
     endpoint: &str,
     token: Option<&str>,
@@ -123,7 +123,7 @@ pub async fn configure_notification(
 ) -> Result<(), IntegrationError> {
     let credential = build_notification_credential(kind, endpoint, token, chat_id)?;
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
-    let reference = notification_reference(profile_id, kind)?;
+    let reference = notification_reference(scope_id, kind)?;
     let value =
         serde_json::to_vec(&credential).map_err(|_| IntegrationError::InvalidNotification)?;
     store
@@ -142,11 +142,7 @@ pub async fn configure_notification(
          ) VALUES (?, ?, 1, ?, '{}')
          ON CONFLICT(profile_id, provider) DO UPDATE SET
             enabled = 1, credential_ref = excluded.credential_ref",
-        (
-            profile_id,
-            notification_db_name(kind),
-            reference.expose_id(),
-        ),
+        (scope_id, notification_db_name(kind), reference.expose_id()),
     )
     .await
     .map_err(|_| IntegrationError::Database)?;
@@ -154,12 +150,12 @@ pub async fn configure_notification(
 }
 
 pub async fn send_notification(
-    profile_id: &str,
+    scope_id: &str,
     kind: NotificationKind,
     message: &str,
 ) -> Result<(), IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
-    let reference = notification_reference(profile_id, kind)?;
+    let reference = notification_reference(scope_id, kind)?;
     let secret = store.get(&reference).await?;
     let credential: NotificationCredential = serde_json::from_slice(secret.expose())
         .map_err(|_| IntegrationError::InvalidNotification)?;
@@ -167,11 +163,11 @@ pub async fn send_notification(
 }
 
 pub async fn disconnect_notification(
-    profile_id: &str,
+    scope_id: &str,
     kind: NotificationKind,
 ) -> Result<(), IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
-    let reference = notification_reference(profile_id, kind)?;
+    let reference = notification_reference(scope_id, kind)?;
     match store.delete(&reference).await {
         Ok(()) | Err(CredentialError::Missing) => {}
         Err(error) => return Err(error.into()),
@@ -181,7 +177,7 @@ pub async fn disconnect_notification(
         .map_err(|_| IntegrationError::Database)?;
     conn.execute(
         "UPDATE profile_integrations SET enabled = 0 WHERE profile_id = ? AND provider = ?",
-        (profile_id, notification_db_name(kind)),
+        (scope_id, notification_db_name(kind)),
     )
     .await
     .map_err(|_| IntegrationError::Database)?;
@@ -189,11 +185,11 @@ pub async fn disconnect_notification(
 }
 
 fn notification_reference(
-    profile_id: &str,
+    scope_id: &str,
     kind: NotificationKind,
 ) -> Result<CredentialRef, CredentialError> {
     CredentialRef::new(format!(
-        "notification/{profile_id}/{}",
+        "notification/{scope_id}/{}",
         notification_db_name(kind)
     ))
 }
@@ -209,9 +205,7 @@ pub fn install(store: Arc<dyn CredentialStore>) {
     let _ = STORE.set(store);
 }
 
-pub async fn profile_credential_refs(
-    profile_id: &str,
-) -> Result<Vec<CredentialRef>, IntegrationError> {
+pub async fn scope_credential_refs(scope_id: &str) -> Result<Vec<CredentialRef>, IntegrationError> {
     let conn = crate::db::get_conn()
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -220,7 +214,7 @@ pub async fn profile_credential_refs(
         .query(
             "SELECT credential_ref FROM profile_integrations
              WHERE profile_id = ? AND credential_ref IS NOT NULL",
-            [profile_id],
+            [scope_id],
         )
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -238,7 +232,7 @@ pub async fn profile_credential_refs(
     let mut download_rows = conn
         .query(
             "SELECT credential_ref FROM download_jobs WHERE profile_id = ?",
-            [profile_id],
+            [scope_id],
         )
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -284,8 +278,8 @@ pub async fn delete_credential_refs(references: &[CredentialRef]) -> Result<(), 
     }
 }
 
-pub async fn delete_profile_credentials(profile_id: &str) -> Result<(), IntegrationError> {
-    let references = profile_credential_refs(profile_id).await?;
+pub async fn delete_scope_credentials(scope_id: &str) -> Result<(), IntegrationError> {
+    let references = scope_credential_refs(scope_id).await?;
     delete_credential_refs(&references).await
 }
 
@@ -315,6 +309,14 @@ pub async fn exportable_secrets() -> Result<Vec<(String, SecretKind, Vec<u8>)>, 
         ));
     }
     drop(profiles);
+    references.push((
+        CredentialRef::stremio_auth_account().expose_id().to_owned(),
+        SecretKind::StremioAuth,
+    ));
+    references.push((
+        CredentialRef::stremio_master_key().expose_id().to_owned(),
+        SecretKind::StremioAuth,
+    ));
     let mut integration_rows = conn
         .query(
             "SELECT credential_ref, provider FROM profile_integrations
@@ -390,12 +392,12 @@ pub async fn restore_secrets(
 }
 
 pub async fn configure_debrid(
-    profile_id: &str,
+    scope_id: &str,
     provider: ProviderKind,
     api_key: &str,
 ) -> Result<AccountStatus, IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
-    let reference = debrid_reference(profile_id, provider)?;
+    let reference = debrid_reference(scope_id, provider)?;
     store
         .put(
             &reference,
@@ -413,17 +415,17 @@ pub async fn configure_debrid(
         }
     };
     let metadata = serde_json::to_string(&status).map_err(|_| IntegrationError::Database)?;
-    persist_integration(profile_id, provider, true, Some(&reference), &metadata).await?;
+    persist_integration(scope_id, provider, true, Some(&reference), &metadata).await?;
     Ok(status)
 }
 
 pub async fn configure_metadata_provider(
-    profile_id: &str,
+    scope_id: &str,
     provider: media_integrations::ProviderKind,
     api_key: &str,
 ) -> Result<(), IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
-    let reference = metadata_reference(profile_id, provider)?;
+    let reference = metadata_reference(scope_id, provider)?;
     if api_key.trim().is_empty() {
         return Err(IntegrationError::InvalidNotification);
     }
@@ -461,7 +463,7 @@ pub async fn configure_metadata_provider(
          ON CONFLICT(profile_id, provider) DO UPDATE SET
             enabled = 1, credential_ref = excluded.credential_ref",
         (
-            profile_id,
+            scope_id,
             metadata_db_name(provider),
             reference.expose_id(),
         ),
@@ -471,9 +473,7 @@ pub async fn configure_metadata_provider(
     Ok(())
 }
 
-pub async fn configured_integration_names(
-    profile_id: &str,
-) -> Result<Vec<String>, IntegrationError> {
+pub async fn configured_integration_names(scope_id: &str) -> Result<Vec<String>, IntegrationError> {
     let conn = crate::db::get_conn()
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -482,7 +482,7 @@ pub async fn configured_integration_names(
             "SELECT provider FROM profile_integrations
              WHERE profile_id = ? AND enabled = 1
              ORDER BY provider",
-            [profile_id],
+            [scope_id],
         )
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -512,11 +512,11 @@ pub async fn configured_integration_names(
 }
 
 pub async fn disconnect_metadata_provider(
-    profile_id: &str,
+    scope_id: &str,
     provider: media_integrations::ProviderKind,
 ) -> Result<(), IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
-    let reference = metadata_reference(profile_id, provider)?;
+    let reference = metadata_reference(scope_id, provider)?;
     match store.delete(&reference).await {
         Ok(()) | Err(CredentialError::Missing) => {}
         Err(error) => return Err(error.into()),
@@ -527,7 +527,7 @@ pub async fn disconnect_metadata_provider(
         .map_err(|_| IntegrationError::Database)?;
     conn.execute(
         "UPDATE profile_integrations SET enabled = 0 WHERE profile_id = ? AND provider = ?",
-        (profile_id, metadata_db_name(provider)),
+        (scope_id, metadata_db_name(provider)),
     )
     .await
     .map_err(|_| IntegrationError::Database)?;
@@ -535,7 +535,7 @@ pub async fn disconnect_metadata_provider(
 }
 
 pub async fn enabled_metadata_providers(
-    profile_id: &str,
+    scope_id: &str,
 ) -> Result<Vec<Arc<dyn MetadataProvider>>, IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     let conn = crate::db::get_conn()
@@ -545,7 +545,7 @@ pub async fn enabled_metadata_providers(
         .query(
             "SELECT provider, credential_ref FROM profile_integrations
              WHERE profile_id = ? AND enabled = 1 AND provider LIKE 'metadata:%'",
-            [profile_id],
+            [scope_id],
         )
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -582,19 +582,19 @@ pub async fn enabled_metadata_providers(
 }
 
 pub async fn disconnect_debrid(
-    profile_id: &str,
+    scope_id: &str,
     provider: ProviderKind,
 ) -> Result<(), IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
-    let reference = debrid_reference(profile_id, provider)?;
+    let reference = debrid_reference(scope_id, provider)?;
     store.delete(&reference).await?;
     debrid::invalidate_availability_cache();
-    persist_integration(profile_id, provider, false, Some(&reference), "{}").await?;
+    persist_integration(scope_id, provider, false, Some(&reference), "{}").await?;
     Ok(())
 }
 
 pub async fn enabled_debrid_providers(
-    profile_id: &str,
+    scope_id: &str,
 ) -> Result<Vec<Arc<dyn DebridProvider>>, IntegrationError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     let conn = crate::db::get_conn()
@@ -604,7 +604,7 @@ pub async fn enabled_debrid_providers(
         .query(
             "SELECT provider, credential_ref FROM profile_integrations
              WHERE profile_id = ? AND enabled = 1 AND provider LIKE 'debrid:%'",
-            [profile_id],
+            [scope_id],
         )
         .await
         .map_err(|_| IntegrationError::Database)?;
@@ -631,10 +631,8 @@ pub async fn resolve_explicit_selection(mut selected: Selected) -> Selected {
     };
     let hash = hex::encode(info_hash);
     let magnet = format!("magnet:?xt=urn:btih:{hash}");
-    let Ok(profile_id) = crate::profiles::active_profile_id().await else {
-        return selected;
-    };
-    let Ok(providers) = enabled_debrid_providers(profile_id.as_str()).await else {
+    let scope_id = crate::profile_scope::active_scope().await;
+    let Ok(providers) = enabled_debrid_providers(&scope_id).await else {
         return selected;
     };
     for provider in providers {
@@ -662,7 +660,7 @@ pub async fn resolve_explicit_selection(mut selected: Selected) -> Selected {
     reason = "enabled is persisted directly to the integration's SQLite state column"
 )]
 async fn persist_integration(
-    profile_id: &str,
+    scope_id: &str,
     provider: ProviderKind,
     enabled: bool,
     reference: Option<&CredentialRef>,
@@ -680,7 +678,7 @@ async fn persist_integration(
             credential_ref = excluded.credential_ref,
             metadata_json = excluded.metadata_json",
         (
-            profile_id,
+            scope_id,
             provider_db_name(provider),
             i64::from(enabled),
             reference.map(CredentialRef::expose_id),
@@ -693,21 +691,21 @@ async fn persist_integration(
 }
 
 fn debrid_reference(
-    profile_id: &str,
+    scope_id: &str,
     provider: ProviderKind,
 ) -> Result<CredentialRef, CredentialError> {
     CredentialRef::new(format!(
-        "debrid/{profile_id}/{}",
+        "debrid/{scope_id}/{}",
         provider_db_name(provider).trim_start_matches("debrid:")
     ))
 }
 
 fn metadata_reference(
-    profile_id: &str,
+    scope_id: &str,
     provider: media_integrations::ProviderKind,
 ) -> Result<CredentialRef, CredentialError> {
     CredentialRef::new(format!(
-        "metadata/{profile_id}/{}",
+        "metadata/{scope_id}/{}",
         metadata_db_name(provider).trim_start_matches("metadata:")
     ))
 }
@@ -765,7 +763,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_provider_has_a_stable_profile_scoped_reference() {
+    fn every_provider_has_a_stable_scope_scoped_reference() {
         for provider in ProviderKind::ALL {
             let reference = debrid_reference("owner", provider).expect("reference");
             assert!(reference.expose_id().starts_with("debrid/owner/"));

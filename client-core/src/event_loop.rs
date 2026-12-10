@@ -966,22 +966,10 @@ fn auth_update_for_projection(
     })
 }
 
-/// Dispatches a tokenless (guest) selection's logout as a
-/// local-only transition: core's Logout resets its in-memory
-/// profile to the guest default, but the previously selected
-/// profile's server session must not be deleted (that account
-/// stays saved locally and may be switched back to), so the
-/// session deletion for the currently installed key is suppressed
-/// in the env layer. Explicit sign-out keeps the plain remote
-/// `ActionCtx::Logout` dispatch.
-pub(crate) fn dispatch_local_guest_logout(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
-    let installed_key = runtime
-        .model()
-        .ok()
-        .and_then(|model| model.ctx.profile.auth_key().cloned());
-    if let Some(auth_key) = installed_key {
-        core_env::suppress_session_deletion_for_guest_logout(&auth_key.0);
-    }
+/// Dispatches a plain core logout. There is no local session-deletion
+/// suppression anymore: with a single upstream account scope, a
+/// logout really ends that account's session.
+pub(crate) fn dispatch_logout(runtime: &Arc<Runtime<DesktopEnv, AppModel>>) {
     runtime.dispatch(RuntimeAction {
         field: None,
         action: Action::Ctx(ActionCtx::Logout),
@@ -1018,7 +1006,7 @@ fn handle_cancelled_auth_completion(
         let deferred_guest_logout = guest_generation.is_some();
         if logout_dispatched {
             if deferred_guest_logout {
-                dispatch_local_guest_logout(runtime);
+                dispatch_logout(runtime);
             } else {
                 runtime.dispatch(RuntimeAction {
                     field: None,
@@ -1045,7 +1033,7 @@ fn handle_cancelled_auth_completion(
             let dispatch_runtime = Arc::clone(runtime);
             let generation = ui_state.profile_generation();
             guest_logout_dispatched = ui_state.dispatch_pending_guest_logout_if_ready(move || {
-                dispatch_local_guest_logout(&dispatch_runtime);
+                dispatch_logout(&dispatch_runtime);
                 ui_state.note_logout_dispatched_on_auth_settle(generation);
             });
         }
@@ -1091,7 +1079,7 @@ pub(crate) fn restore_previous_profile_scope(
     previous_profile_id: String,
     generation: u64,
 ) -> bool {
-    if !ui_state.restore_profile_scope_if_current(generation, &previous_profile_id) {
+    if ui_state.profile_generation() != generation {
         return false;
     }
     ui_state.begin_profile_restore(generation);
@@ -1126,16 +1114,12 @@ pub(crate) fn restore_previous_profile_scope(
             }
         }
         if ui_state.profile_generation() == generation {
-            match crate::secure_settings::prepare_profile(&previous_profile_id, None).await {
+            match crate::secure_settings::prepare_scope(&previous_profile_id, None).await {
                 Ok(prepared) => {
                     // Generation-checked together with the writes, so
                     // a newer selection's secrets/scope cannot be
                     // clobbered by this commit landing late.
-                    let _ = ui_state.commit_restored_profile_if_current(
-                        generation,
-                        prepared,
-                        &previous_profile_id,
-                    );
+                    let _ = ui_state.commit_restored_scope_if_current(generation, prepared);
                 }
                 Err(error) => {
                     tracing::warn!(%error, "could not restore previous profile secrets");
@@ -1202,7 +1186,7 @@ fn spawn_reinstall_previous_profile(
         if ui_state.profile_generation() != generation {
             return;
         }
-        let Ok(Some(previous_scope)) = core_env::load_profile_scope(&previous_id).await else {
+        let Ok(Some(previous_scope)) = core_env::load_profile().await else {
             return;
         };
         let Some(token) = previous_scope.auth_key().cloned() else {
@@ -1242,7 +1226,7 @@ fn dispatch_pending_guest_logout_if_ready(
     let dispatch_runtime = Arc::clone(runtime);
     let generation = ui_state.profile_generation();
     let dispatched = ui_state.dispatch_pending_guest_logout_if_ready(move || {
-        dispatch_local_guest_logout(&dispatch_runtime);
+        dispatch_logout(&dispatch_runtime);
         ui_state.note_logout_dispatched_on_auth_settle(generation);
     });
     if dispatched && ui_state.arm_profile_addons_pull(None) {
@@ -2347,10 +2331,6 @@ mod tests {
         assert!(!ui_state.profile_addons_sync_pending());
     }
 
-    // The profile-scope tests below share the process-wide active
-    // scope, so they must not run concurrently with each other.
-    static PROFILE_SCOPE_TEST_LOCK: Mutex<()> = Mutex::new(());
-
     fn failed_switch_setup(ui_state: &AppUiState) -> u64 {
         let generation = ui_state.advance_profile_generation();
         ui_state.begin_post_user_pull_sync(generation, None, Some("profile-a".to_owned()));
@@ -2364,17 +2344,11 @@ mod tests {
 
     #[tokio::test]
     async fn expired_switch_target_defers_restore_until_logout_lands() {
-        let _scope_guard = PROFILE_SCOPE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let original_scope = core_env::active_profile_scope();
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
         let ui_state = Arc::new(AppUiState::new());
         let runtime = test_runtime();
         failed_switch_setup(&ui_state);
-        // The switch already pointed storage at the target profile.
-        core_env::set_active_profile_scope("profile-b");
 
         handle_core_event(
             &Event::Error {
@@ -2393,7 +2367,6 @@ mod tests {
         // event loop yet: restoring profile-a's scope now would let
         // its guest-profile write land in profile-a. The rollback (and
         // the barrier keeping refreshes retained) stays deferred.
-        assert_eq!(core_env::active_profile_scope(), "profile-b");
         assert!(ui_state.switch_barrier_active());
 
         handle_core_event(
@@ -2403,23 +2376,16 @@ mod tests {
             &ui_state,
         );
 
-        assert_eq!(core_env::active_profile_scope(), "profile-a");
         assert_eq!(ui_state.take_pending_deferred_restore(), None);
-        core_env::set_active_profile_scope(original_scope);
     }
 
     #[tokio::test]
     async fn network_failed_switch_restores_scope_without_deferral() {
-        let _scope_guard = PROFILE_SCOPE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let original_scope = core_env::active_profile_scope();
         let events = Arc::new(Mutex::new(Vec::new()));
         let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
         let ui_state = Arc::new(AppUiState::new());
         let runtime = test_runtime();
         failed_switch_setup(&ui_state);
-        core_env::set_active_profile_scope("profile-b");
 
         handle_core_event(
             &Event::Error {
@@ -2433,9 +2399,7 @@ mod tests {
 
         // No expiry logout is coming, so the rollback runs immediately
         // and nothing is deferred.
-        assert_eq!(core_env::active_profile_scope(), "profile-a");
         assert_eq!(ui_state.take_pending_deferred_restore(), None);
-        core_env::set_active_profile_scope(original_scope);
     }
 
     #[test]

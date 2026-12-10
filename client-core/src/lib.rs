@@ -59,6 +59,7 @@ pub mod playback;
 pub mod player_features;
 #[cfg(feature = "plugins")]
 pub mod plugins;
+pub mod profile_scope;
 pub mod profiles;
 pub mod ratings;
 pub mod runtime_host;
