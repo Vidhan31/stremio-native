@@ -20,7 +20,13 @@ Item {
                         || SearchController.catalogCount !== searchPageRoot.lastAnnouncedCount)) {
                 searchPageRoot.lastAnnouncedQuery = SearchController.submittedQuery;
                 searchPageRoot.lastAnnouncedCount = SearchController.catalogCount;
-                ThemeHelper.announce(searchPageRoot, qsTr("%1 results found").arg(SearchController.catalogCount),
+                // catalogCount is the number of catalogs searched, not a
+                // count of matching titles.
+                ThemeHelper.announce(searchPageRoot, SearchController.catalogCount === 1 ? qsTr(
+                                                                                               "%1 catalog searched").arg(
+                                                                                               SearchController.catalogCount) :
+                                                                                           qsTr("%1 catalogs searched").arg(
+                                                                                               SearchController.catalogCount),
                                      false);
             }
         }

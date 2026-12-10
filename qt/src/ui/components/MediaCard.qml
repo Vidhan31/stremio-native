@@ -78,6 +78,7 @@ T.Button {
         Rectangle {
             id: posterFrame
 
+            Layout.alignment: Qt.AlignHCenter
             Layout.preferredWidth: mediaCardRoot.cardW
             Layout.preferredHeight: mediaCardRoot.posterH
             radius: Theme.radiusMd

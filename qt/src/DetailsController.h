@@ -129,8 +129,8 @@ public:
     Q_INVOKABLE void setActiveProvider(const QString& provider);
     Q_INVOKABLE void setRankingMode(const QString& mode);
     Q_INVOKABLE void setShowFilteredStreams(bool show);
-    Q_INVOKABLE void copyStreamLink(const QString& streamId);
-    Q_INVOKABLE void copyMagnetLink(const QString& streamId);
+    Q_INVOKABLE bool copyStreamLink(const QString& streamId);
+    Q_INVOKABLE bool copyMagnetLink(const QString& streamId);
     Q_INVOKABLE void downloadStream(const QString& streamId);
 
 signals:

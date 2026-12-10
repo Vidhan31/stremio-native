@@ -19,8 +19,8 @@ ColumnLayout {
     property bool showSeeAll: true
     property bool shelfCompleted: false
     // Row index injected by an enclosing ListView when this shelf is a
-    // delegate; -1 for header/standalone shelves.
-    property int index: -1
+    // delegate; -1 for header/standalone shelves (set explicitly there).
+    required property int index
 
     signal visibleTriggered(int index)
     signal itemFocused(int index)

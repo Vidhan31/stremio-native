@@ -9,6 +9,23 @@ Item {
     id: addonsPageRoot
 
     property string lastSyncedSearch: ""
+    // Identity of the addon being reordered; the delegate that receives
+    // this transportUrl after the model sync reclaims focus (the model
+    // reuses delegate objects per row, so focus would otherwise stay on
+    // the row's new occupant).
+    property string pendingReorderTransportUrl: ""
+    property string pendingReorderName: ""
+
+    Timer {
+        id: pendingReorderClearTimer
+
+        interval: 0
+        repeat: false
+        onTriggered: {
+            addonsPageRoot.pendingReorderTransportUrl = "";
+            addonsPageRoot.pendingReorderName = "";
+        }
+    }
 
     Timer {
         id: addonsSearchDebounce
@@ -29,6 +46,14 @@ Item {
                 addonsPageRoot.lastSyncedSearch = AddonsController.searchQuery;
                 addonsSearchField.text = AddonsController.searchQuery;
             }
+        }
+
+        function onAddonsChanged(): void {
+            // Clear any stale pending reorder after the sync turn, so a
+            // failed reorder cannot make a later data change steal focus.
+            // A delegate that matched during setItems has already cleared
+            // and announced by then.
+            pendingReorderClearTimer.restart();
         }
     }
 
@@ -239,22 +264,34 @@ Item {
                     Accessible.description: addonCard.description.length > 0 ? addonCard.typesLabel + ", "
                                                                                + addonCard.description :
                                                                                addonCard.typesLabel
+                    Accessible.onPressAction: AddonsController.openDetails(addonCard.transportUrl)
+
+                    onTransportUrlChanged: {
+                        if (addonsPageRoot.pendingReorderTransportUrl.length > 0 && addonCard.transportUrl
+                                === addonsPageRoot.pendingReorderTransportUrl) {
+                            const movedName = addonsPageRoot.pendingReorderName;
+                            const movedIndex = addonCard.index;
+                            addonsPageRoot.pendingReorderTransportUrl = "";
+                            addonsPageRoot.pendingReorderName = "";
+                            addonCard.forceActiveFocus();
+                            ThemeHelper.announce(addonCard, qsTr("%1 moved to position %2 of %3").arg(movedName).arg(
+                                                     movedIndex + 1).arg(AddonsController.itemsModel.count), false);
+                        }
+                    }
 
                     function moveUp(): void {
                         if (addonCard.index > 0 && AddonsController.canReorder) {
+                            addonsPageRoot.pendingReorderTransportUrl = addonCard.transportUrl;
+                            addonsPageRoot.pendingReorderName = addonCard.name;
                             AddonsController.moveAddonUp(addonCard.index);
-                            ThemeHelper.announce(addonCard, qsTr("%1 moved to position %2 of %3").arg(
-                                                     addonCard.name).arg(addonCard.index).arg(
-                                                     AddonsController.itemsModel.count), false);
                         }
                     }
 
                     function moveDown(): void {
                         if (addonCard.index + 1 < AddonsController.itemsModel.count && AddonsController.canReorder) {
+                            addonsPageRoot.pendingReorderTransportUrl = addonCard.transportUrl;
+                            addonsPageRoot.pendingReorderName = addonCard.name;
                             AddonsController.moveAddonDown(addonCard.index);
-                            ThemeHelper.announce(addonCard, qsTr("%1 moved to position %2 of %3").arg(
-                                                     addonCard.name).arg(addonCard.index + 2).arg(
-                                                     AddonsController.itemsModel.count), false);
                         }
                     }
 

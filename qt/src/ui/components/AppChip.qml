@@ -8,6 +8,9 @@ T.Button {
     id: appChipRoot
 
     property bool selected: false
+    // Only selection controls (sort, season, filter-option chips) expose
+    // checkable/selectable state; link-action chips stay plain buttons.
+    property bool selectionControl: false
 
     implicitWidth: implicitContentWidth + leftPadding + rightPadding
     implicitHeight: 30
@@ -16,10 +19,10 @@ T.Button {
     focusPolicy: Qt.StrongFocus
     Accessible.role: Accessible.Button
     Accessible.name: text
-    Accessible.checkable: true
-    Accessible.checked: selected
-    Accessible.selectable: true
-    Accessible.selected: selected
+    Accessible.checkable: selectionControl
+    Accessible.checked: selectionControl && selected
+    Accessible.selectable: selectionControl
+    Accessible.selected: selectionControl && selected
 
     background: Rectangle {
         radius: Theme.radiusPill

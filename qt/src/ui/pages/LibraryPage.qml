@@ -112,6 +112,7 @@ Item {
 
                             text: modelData
                             selected: modelData === LibraryController.activeSort
+                            selectionControl: true
                             onClicked: LibraryController.setSort(modelData)
                         }
                     }
@@ -192,57 +193,23 @@ Item {
                 onContentHeightChanged: checkPagination()
                 onCountChanged: checkPagination()
 
-                delegate: Item {
-                    id: libraryCell
-
-                    required property int index
-                    required property string mediaId
-                    required property string mediaType
-                    required property string videoId
-                    required property string title
-                    required property string posterSource
-                    required property string description
-                    required property bool showCheckmark
-                    required property bool showProgress
-                    required property real progressValue
-                    required property int newVideos
-                    required property bool canPlay
-
+                delegate: MediaCard {
                     width: libraryGrid.cellWidth
                     height: libraryGrid.cellHeight
-
-                    MediaCard {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        index: libraryCell.index
-                        mediaId: libraryCell.mediaId
-                        mediaType: libraryCell.mediaType
-                        videoId: libraryCell.videoId
-                        title: libraryCell.title
-                        posterSource: libraryCell.posterSource
-                        description: libraryCell.description
-                        showCheckmark: libraryCell.showCheckmark
-                        showProgress: libraryCell.showProgress
-                        progressValue: libraryCell.progressValue
-                        newVideos: libraryCell.newVideos
-                        canPlay: libraryCell.canPlay
-                        dismissible: LibraryController.continueWatchingMode
-                        libraryActionsEnabled: !LibraryController.continueWatchingMode
-                        onActiveFocusChanged: {
-                            if (activeFocus) {
-                                libraryGrid.currentIndex = libraryCell.index;
-                                libraryGrid.positionViewAtIndex(libraryCell.index, GridView.Contain);
-                            }
+                    dismissible: LibraryController.continueWatchingMode
+                    libraryActionsEnabled: !LibraryController.continueWatchingMode
+                    onActiveFocusChanged: {
+                        if (activeFocus) {
+                            libraryGrid.currentIndex = index;
+                            libraryGrid.positionViewAtIndex(index, GridView.Contain);
                         }
-                        onClicked: LibraryController.selectItem(libraryCell.mediaId, libraryCell.mediaType,
-                                                                libraryCell.videoId)
-                        onActivated: LibraryController.selectItem(libraryCell.mediaId, libraryCell.mediaType,
-                                                                  libraryCell.videoId)
-                        onPlayRequested: LibraryController.playItem(libraryCell.mediaId)
-                        onDismissRequested: LibraryController.dismissItem(libraryCell.mediaId)
-                        onToggleWatchedRequested: LibraryController.setWatched(libraryCell.mediaId,
-                                                                               !libraryCell.showCheckmark)
-                        onRemoveRequested: LibraryController.removeItem(libraryCell.mediaId)
                     }
+                    onClicked: LibraryController.selectItem(mediaId, mediaType, videoId)
+                    onActivated: LibraryController.selectItem(mediaId, mediaType, videoId)
+                    onPlayRequested: LibraryController.playItem(mediaId)
+                    onDismissRequested: LibraryController.dismissItem(mediaId)
+                    onToggleWatchedRequested: LibraryController.setWatched(mediaId, !showCheckmark)
+                    onRemoveRequested: LibraryController.removeItem(mediaId)
                 }
             }
 

@@ -51,7 +51,9 @@ T.Button {
 
     readonly property color resolvedBorderColor: {
         if (visualFocus) {
-            return Theme.focusRingColor;
+            // The white focus ring is invisible on the apple variant's
+            // white fill; use accent there instead.
+            return variant === "apple" ? Theme.accent : Theme.focusRingColor;
         }
         if (variant === "ghost" || variant === "primary" || variant === "facebook" || variant === "apple" || variant
                 === "danger") {

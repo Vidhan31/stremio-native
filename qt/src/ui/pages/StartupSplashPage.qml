@@ -19,7 +19,11 @@ Rectangle {
             if (BridgeClient.sessionError.length > 0 && BridgeClient.sessionError
                     !== startupSplashPageRoot.lastAnnouncedError) {
                 startupSplashPageRoot.lastAnnouncedError = BridgeClient.sessionError;
-                ThemeHelper.announce(startupSplashPageRoot, BridgeClient.sessionError, true);
+                // Announce an actionable summary, never the raw error:
+                // it can contain the full local application-data path.
+                ThemeHelper.announce(startupSplashPageRoot, qsTr(
+                                         "Stremio could not initialize. Try again, or check the log file if the problem continues."),
+                                     true);
             } else if (BridgeClient.sessionError.length === 0) {
                 startupSplashPageRoot.lastAnnouncedError = "";
             }
@@ -80,7 +84,11 @@ Rectangle {
 
         AppBanner {
             Layout.fillWidth: true
-            message: BridgeClient.sessionError
+            // Sanitized summary only: the raw session error (which is also
+            // the banner's accessible description) can expose local paths.
+            message: BridgeClient.sessionError.length > 0 ? qsTr(
+                                                                "Stremio could not initialize. Try again, or check the log file if the problem continues.") :
+                                                            ""
             severity: "error"
             dismissible: false
             // Announced by the page-level handler above instead.

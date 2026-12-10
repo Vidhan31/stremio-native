@@ -363,20 +363,26 @@ void DetailsController::setShowFilteredStreams(bool show) {
     }
 }
 
-void DetailsController::copyStreamLink(const QString& streamId) {
+bool DetailsController::copyStreamLink(const QString& streamId) {
     if (m_bridge.isNull()) {
-        return;
+        return false;
     }
     const QByteArray utf8 = streamId.toUtf8();
-    m_bridge->withActiveSession([&utf8](const auto& session) { session.stream_copy_link(toRustStr(utf8)); });
+    bool copied = false;
+    const bool dispatched = m_bridge->withActiveSession(
+        [&utf8, &copied](const auto& session) { copied = session.stream_copy_link(toRustStr(utf8)); });
+    return dispatched && copied;
 }
 
-void DetailsController::copyMagnetLink(const QString& streamId) {
+bool DetailsController::copyMagnetLink(const QString& streamId) {
     if (m_bridge.isNull()) {
-        return;
+        return false;
     }
     const QByteArray utf8 = streamId.toUtf8();
-    m_bridge->withActiveSession([&utf8](const auto& session) { session.stream_copy_magnet(toRustStr(utf8)); });
+    bool copied = false;
+    const bool dispatched = m_bridge->withActiveSession(
+        [&utf8, &copied](const auto& session) { copied = session.stream_copy_magnet(toRustStr(utf8)); });
+    return dispatched && copied;
 }
 
 void DetailsController::downloadStream(const QString& streamId) {

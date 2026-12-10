@@ -55,6 +55,7 @@ Item {
                     CatalogShelf {
                         id: cwShelf
 
+                        index: -1
                         anchors.left: parent.left
                         anchors.right: parent.right
                         sectionTitle: qsTr("Continue Watching")

@@ -15,6 +15,15 @@ Rectangle {
     // Pages that announce their errors themselves (auth, startup) opt out
     // here to avoid speaking the same message twice.
     property bool announceOnShow: true
+    property string lastAnnouncedMessage: ""
+
+    function announceIfNeeded(): void {
+        if (!announceOnShow || !visible || message.length === 0 || message === lastAnnouncedMessage) {
+            return;
+        }
+        lastAnnouncedMessage = message;
+        ThemeHelper.announce(appBannerRoot, message, severity === "error");
+    }
 
     signal primaryActionTriggered
     signal secondaryActionTriggered
@@ -40,8 +49,17 @@ Rectangle {
     Accessible.description: message
 
     onVisibleChanged: {
-        if (announceOnShow && visible && message.length > 0) {
-            ThemeHelper.announce(appBannerRoot, message, severity === "error");
+        if (!visible) {
+            lastAnnouncedMessage = "";
+        } else {
+            announceIfNeeded();
+        }
+    }
+    onMessageChanged: {
+        if (message.length === 0) {
+            lastAnnouncedMessage = "";
+        } else {
+            announceIfNeeded();
         }
     }
     radius: Theme.radiusMd

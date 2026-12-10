@@ -47,8 +47,10 @@ QtObject {
     readonly property color textOnAccent: "#ffffff"
     readonly property color textOnLight: "#0c0b11"
 
-    // Accessibility & semantic states
-    readonly property color focusRingColor: theme.highContrast ? "#FFFFFF" : theme.accent
+    // Accessibility & semantic states. White stays distinct from the
+    // accent fill of primary buttons and checked checkboxes (an accent
+    // ring would blend into them); high contrast keeps the wider ring.
+    readonly property color focusRingColor: "#FFFFFF"
     readonly property int focusRingWidth: theme.highContrast ? 3 : 2
     readonly property color focusRing: theme.focusRingColor
     readonly property color success: "#22b365"

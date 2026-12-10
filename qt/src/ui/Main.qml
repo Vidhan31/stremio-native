@@ -50,8 +50,8 @@ T.ApplicationWindow {
 
     Shortcut {
         sequences: [StandardKey.Find]
-        enabled: window.workspaceActive && !window.inDetailsRoute && !ProfilePickerController.open &&
-                 !addonDetailsDialog.opened
+        enabled: window.workspaceActive && !window.inDetailsRoute && !window.inPlayerRoute &&
+                 !ProfilePickerController.open && !addonDetailsDialog.opened
         onActivated: topBar.focusSearch()
     }
 

@@ -486,6 +486,8 @@ Item {
                     spacing: Theme.spaceSm
 
                     AppButton {
+                        id: episodesTabButton
+
                         Layout.fillWidth: true
                         variant: detailsPageRoot.showEpisodesTab ? "primary" : "secondary"
                         iconName: "episodes"
@@ -496,10 +498,13 @@ Item {
                         Accessible.selected: detailsPageRoot.showEpisodesTab
                         Accessible.checkable: true
                         Accessible.checked: detailsPageRoot.showEpisodesTab
+                        Accessible.onPressAction: episodesTabButton.click()
                         onClicked: detailsPageRoot.showEpisodesTab = true
                     }
 
                     AppButton {
+                        id: streamsTabButton
+
                         Layout.fillWidth: true
                         variant: !detailsPageRoot.showEpisodesTab ? "primary" : "secondary"
                         iconName: "play"
@@ -510,6 +515,7 @@ Item {
                         Accessible.selected: !detailsPageRoot.showEpisodesTab
                         Accessible.checkable: true
                         Accessible.checked: !detailsPageRoot.showEpisodesTab
+                        Accessible.onPressAction: streamsTabButton.click()
                         onClicked: detailsPageRoot.showEpisodesTab = false
                     }
                 }
@@ -553,6 +559,7 @@ Item {
 
                                         text: modelData === 0 ? qsTr("Specials") : qsTr("S%1").arg(modelData)
                                         selected: DetailsController.activeSeason === modelData
+                                        selectionControl: true
                                         onClicked: DetailsController.selectSeason(modelData)
                                     }
                                 }
@@ -937,8 +944,10 @@ Item {
                                         tooltipText: qsTr("Copy stream link")
                                         accessibleName: qsTr("Copy stream link for %1").arg(streamDelegate.name)
                                         onClicked: {
-                                            DetailsController.copyStreamLink(streamDelegate.streamId);
-                                            ThemeHelper.announce(detailsPageRoot, qsTr("Stream link copied"), false);
+                                            if (DetailsController.copyStreamLink(streamDelegate.streamId)) {
+                                                ThemeHelper.announce(detailsPageRoot, qsTr("Stream link copied"),
+                                                                     false);
+                                            }
                                         }
                                     }
 
@@ -950,8 +959,10 @@ Item {
                                         tooltipText: qsTr("Copy magnet link")
                                         accessibleName: qsTr("Copy magnet link for %1").arg(streamDelegate.name)
                                         onClicked: {
-                                            DetailsController.copyMagnetLink(streamDelegate.streamId);
-                                            ThemeHelper.announce(detailsPageRoot, qsTr("Magnet link copied"), false);
+                                            if (DetailsController.copyMagnetLink(streamDelegate.streamId)) {
+                                                ThemeHelper.announce(detailsPageRoot, qsTr("Magnet link copied"),
+                                                                     false);
+                                            }
                                         }
                                     }
 

@@ -92,7 +92,10 @@ T.Popup {
                 iconSize: 16
                 buttonSize: 32
                 tooltipText: qsTr("Close")
-                KeyNavigation.backtab: AddonsController.addMode ? installManifestButton : primaryActionButton
+                KeyNavigation.backtab: AddonsController.addMode ? (installManifestButton.enabled
+                                                                   ? installManifestButton :
+                                                                     manifestUrlField.textInputItem) :
+                                                                  primaryActionButton
                 onClicked: addonDetailsDialogRoot.close()
             }
         }
