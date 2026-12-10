@@ -396,14 +396,54 @@ pub struct PlayerOpeningView {
     pub clear_menus: bool,
 }
 
-/// UI-agnostic local profile list item view model.
+/// UI-agnostic upstream cloud profile view model.
+///
+/// Mirrors the quick-switch list derived upstream from
+/// `ctx.profile.auth.user.premium_prefs.user_profiles`
+/// (`derive_user_profiles_from_ctx` in stremio-core-web).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProfileItemView {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag mirrors an independent upstream cloud-profile attribute"
+)]
+pub struct CloudProfileView {
     pub id: String,
     pub name: String,
-    pub avatar: String,
-    pub role: String,
     pub has_pin: bool,
+    pub can_manage_addons: bool,
+    pub locked: bool,
+    /// Avatar index selected for the profile (upstream `avatar`).
+    pub avatar: i32,
+    /// Gravatar URL/hash when the profile uses one.
+    pub gravatar: String,
+    pub is_master: bool,
+    pub selected: bool,
+}
+
+/// Snapshot of upstream cloud-profile state for the active account.
+///
+/// Emitted whenever the `Ctx` or `ProfilesManager` model changes, so
+/// the frontend can render the profile switcher/manager and gate
+/// profile-management and add-on mutation affordances.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent upstream account capability"
+)]
+pub struct CloudProfilesSnapshot {
+    pub profiles: Vec<CloudProfileView>,
+    /// The signed-in user is the master account (no parent profile).
+    pub is_master_account: bool,
+    /// Master account with the profiles feature enabled for >1 profile.
+    pub can_manage_profiles: bool,
+    /// Total profiles the account's feature tier allows.
+    pub max_profiles: u32,
+    /// Currently active upstream user id, if authenticated.
+    pub active_profile_id: Option<String>,
+    /// Add-on mutations are locked for the active profile.
+    pub addons_locked: bool,
+    /// The active profile may manage its own add-ons.
+    pub can_manage_addons: bool,
 }
 
 /// Theme / appearance payload emitted by `client-core` customization loaders.
@@ -1021,18 +1061,23 @@ pub enum UiEvent {
     /// Initial profile-scoped settings snapshot ready after startup.
     SettingsBootstrapped(crate::models::settings::SettingsBootstrapView),
 
-    /// Local profile directory updated.
-    LocalProfilesUpdated {
-        profiles: Vec<ProfileItemView>,
-        selected_id: Option<String>,
+    /// Upstream cloud profile directory + capability flags updated.
+    CloudProfilesUpdated(CloudProfilesSnapshot),
+    /// Add-on mutation permissions for the active profile changed.
+    AddonPermissionsUpdated {
+        addons_locked: bool,
+        can_manage_addons: bool,
     },
-    /// Profile picker visibility and error message changed.
+    /// Cloud profile picker visibility and error message changed.
     ProfilePickerState {
         open: bool,
         error: String,
     },
-    /// Profile manager error or status text changed.
+    /// Cloud profile manager error or status text changed.
     ProfileManagerError(String),
+    /// A submitted profile create/update/delete operation completed
+    /// successfully (terminal acknowledgment for its submitter).
+    ProfileManagerCompleted,
     /// Clears transient UI dialogs and caches immediately on profile switch.
     ProfileSwitchedCleanup,
 

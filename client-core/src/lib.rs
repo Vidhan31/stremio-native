@@ -59,9 +59,8 @@ pub mod playback;
 pub mod player_features;
 #[cfg(feature = "plugins")]
 pub mod plugins;
-pub mod profiles;
+pub mod profile_scope;
 pub mod ratings;
-pub mod runtime_host;
 pub mod secure_settings;
 pub mod shortcuts;
 pub mod single_instance;

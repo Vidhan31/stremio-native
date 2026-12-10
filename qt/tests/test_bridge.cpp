@@ -885,10 +885,10 @@ private slots:
         QCOMPARE(details.rankingMode(), QStringLiteral("Quality"));
         QVERIFY(details.showFilteredStreams());
 
-        emit bridge.profileManagerMessageReceived(
-            QStringLiteral("Profile deleted, but account and integration credential cleanup is pending."));
-        QVERIFY(profiles.managerIsSuccess());
-        QVERIFY(profiles.managerIsWarning());
+        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not switch profile: PIN is incorrect"));
+        QCOMPARE(profiles.managerMessage(), QStringLiteral("Could not switch profile: PIN is incorrect"));
+        QVERIFY(!profiles.managerIsSuccess());
+        QVERIFY(!profiles.managerIsWarning());
 
         stremio::qt::SearchSuggestionEntry suggestion;
         suggestion.title = QStringLiteral("Existing suggestion");
@@ -1053,7 +1053,19 @@ private slots:
         QCOMPARE(addons.activeSource(), QStringLiteral("Installed"));
         QCOMPARE(addons.activeType(), QStringLiteral("All"));
         QVERIFY(addons.canReorder());
+        QVERIFY(addons.canMutateAddons());
         QCOMPARE(addons.itemsModel()->count(), 0);
+
+        // A restricted sub-profile locks add-on mutations.
+        emit bridge.addonPermissionsUpdated(true, false);
+        QVERIFY(addons.addonsLocked());
+        QVERIFY(!addons.canManageAddons());
+        QVERIFY(!addons.canMutateAddons());
+        QVERIFY(!addons.canReorder());
+
+        emit bridge.addonPermissionsUpdated(false, true);
+        QVERIFY(addons.canMutateAddons());
+        QVERIFY(addons.canReorder());
 
         stremio::qt::AddonItemEntry cinemeta;
         cinemeta.id = QStringLiteral("com.stremio.cinemeta");
@@ -1128,28 +1140,41 @@ private slots:
         stremio::qt::AuthController auth(&bridge);
 
         stremio::qt::ProfileEntry owner;
-        owner.id = QStringLiteral("00000000-0000-0000-0000-000000000001");
+        owner.id = QStringLiteral("master-1");
         owner.name = QStringLiteral("Main");
-        owner.role = QStringLiteral("Owner");
+        owner.isMaster = true;
+        owner.selected = true;
         owner.hasPin = false;
 
         stremio::qt::ProfileEntry kids;
-        kids.id = QStringLiteral("00000000-0000-0000-0000-000000000002");
+        kids.id = QStringLiteral("sub-2");
         kids.name = QStringLiteral("Kids");
-        kids.role = QStringLiteral("Kids");
         kids.hasPin = true;
+        kids.canManageAddons = false;
 
-        emit bridge.localProfilesUpdated({owner, kids}, owner.id);
+        stremio::qt::CloudProfilesState cloudState;
+        cloudState.profiles = {owner, kids};
+        cloudState.isMasterAccount = true;
+        cloudState.canManageProfiles = true;
+        cloudState.maxProfiles = 5;
+        cloudState.activeProfileId = owner.id;
+
+        emit bridge.cloudProfilesUpdated(cloudState);
         QCOMPARE(picker.profiles()->count(), 2);
         QCOMPARE(picker.selectedProfileId(), owner.id);
         QCOMPARE(picker.selectedProfileName(), QStringLiteral("Main"));
+        QCOMPARE(picker.activeProfileName(), QStringLiteral("Main"));
+        QVERIFY(picker.isMasterAccount());
+        QVERIFY(picker.canManageProfiles());
+        QCOMPARE(picker.maxProfiles(), quint32 {5});
+        QCOMPARE(picker.activeProfileId(), owner.id);
 
         emit bridge.profilePickerStateUpdated(true, QString());
         QVERIFY(picker.open());
 
         emit bridge.profileManagerMessageReceived(QStringLiteral("Profile created"));
         QCOMPARE(picker.managerMessage(), QStringLiteral("Profile created"));
-        QVERIFY(picker.managerIsSuccess());
+        QVERIFY(!picker.managerIsSuccess());
 
         emit bridge.profileManagerMessageReceived(QStringLiteral("PIN is incorrect"));
         QCOMPARE(picker.managerMessage(), QStringLiteral("PIN is incorrect"));
@@ -1158,12 +1183,104 @@ private slots:
         picker.clearManagerMessage();
         QVERIFY(picker.managerMessage().isEmpty());
 
+        // PIN policy is enforced upstream: an invalid PIN is submitted
+        // without any local validation message.
+        picker.updateProfile(kids.id, kids.name, QStringLiteral("12a"), false, true, 0, QString());
+        QVERIFY(picker.managerMessage().isEmpty());
+        QVERIFY(!picker.loading());
+
+        // Logout closes the picker cleanly.
+        emit bridge.loggedOut();
+        QVERIFY(!picker.open());
+
         emit bridge.dataExportSynced(false, 3, QString());
         QVERIFY(!auth.dataExportLoading());
         QVERIFY(!auth.dataExportMessage().isEmpty());
 
         auth.clearDataExportMessage();
         QVERIFY(auth.dataExportMessage().isEmpty());
+    }
+
+    void profileManagerFailureClearsLoadingAndSurfacesError() {
+        // Successful dispatch without a live Rust session, so the
+        // pending-operation paths run deterministically. (The suite's
+        // one real-session boot test cannot be followed by a second
+        // in-process session start.)
+        stremio::qt::BridgeClient bridge;
+        bridge.setForcedDispatchResultForTest(true);
+        stremio::qt::ProfilePickerController picker(&bridge);
+
+        emit bridge.profilePickerStateUpdated(true, QString());
+        QVERIFY(picker.open());
+
+        // Dispatch succeeds: the operation stays pending (loading,
+        // nonzero submitted id) until its own completion or error
+        // arrives. An unrelated profile snapshot settles the spinner
+        // but not the pending ID.
+        picker.createProfile(QStringLiteral("Kids"), true, QString(), true, 0, QString());
+        QVERIFY(picker.loading());
+        const quint64 createOperationId = picker.lastSubmittedOperationId();
+        QVERIFY(createOperationId != 0);
+
+        stremio::qt::CloudProfilesState snapshot;
+        snapshot.isMasterAccount = true;
+        snapshot.canManageProfiles = true;
+        emit bridge.cloudProfilesUpdated(snapshot);
+        QCOMPARE(picker.lastSubmittedOperationId(), createOperationId);
+
+        // A failed create/update/delete arrives as a manager message: it
+        // must clear the loading state left by the submitted operation and
+        // show the error in the picker instead of spinning forever.
+        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not create profile: name too short"));
+        QVERIFY(!picker.loading());
+        QCOMPARE(picker.managerMessage(), QStringLiteral("Could not create profile: name too short"));
+        QVERIFY(!picker.managerIsSuccess());
+        QCOMPARE(picker.managerMessageOperationId(), createOperationId);
+
+        // The pending operation was settled, so a retry is accepted and
+        // stays pending until its failure surfaces the same way.
+        picker.updateProfile(QStringLiteral("sub-2"), QStringLiteral("Kids"), QString(), true, true, 0, QString());
+        QVERIFY(picker.loading());
+        const quint64 updateOperationId = picker.lastSubmittedOperationId();
+        QVERIFY(updateOperationId != 0);
+        QVERIFY(updateOperationId != createOperationId);
+        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not update profile: offline"));
+        QVERIFY(!picker.loading());
+        QCOMPARE(picker.managerMessage(), QStringLiteral("Could not update profile: offline"));
+        QCOMPARE(picker.managerMessageOperationId(), updateOperationId);
+
+        picker.deleteProfile(QStringLiteral("sub-2"));
+        QVERIFY(picker.loading());
+        const quint64 deleteOperationId = picker.lastSubmittedOperationId();
+        QVERIFY(deleteOperationId != 0);
+        QVERIFY(deleteOperationId != updateOperationId);
+        emit bridge.profileManagerMessageReceived(QStringLiteral("Could not delete profile: offline"));
+        QVERIFY(!picker.loading());
+        QCOMPARE(picker.managerMessage(), QStringLiteral("Could not delete profile: offline"));
+        QCOMPARE(picker.managerMessageOperationId(), deleteOperationId);
+
+        // The success acknowledgment also settles a pending operation
+        // and exposes the completed operation to QML.
+        QSignalSpy completedSpy(&picker, &stremio::qt::ProfilePickerController::managerOperationCompleted);
+        picker.deleteProfile(QStringLiteral("sub-2"));
+        QVERIFY(picker.loading());
+        const quint64 completedOperationId = picker.lastSubmittedOperationId();
+        QVERIFY(completedOperationId != 0);
+        emit bridge.profileManagerOperationCompleted();
+        QVERIFY(!picker.loading());
+        QCOMPARE(picker.lastSubmittedOperationId(), quint64 {0});
+        QCOMPARE(picker.completedOperationId(), completedOperationId);
+        QCOMPARE(completedSpy.count(), 1);
+        QCOMPARE(completedSpy.at(0).at(0).toULongLong(), static_cast<qulonglong>(completedOperationId));
+
+        // Closing the picker retires the pending operation too,
+        // mirroring the Rust claim consumed by close_profiles_manager.
+        picker.updateProfile(QStringLiteral("sub-2"), QStringLiteral("Kids"), QString(), false, true, 0, QString());
+        QVERIFY(picker.loading());
+        QVERIFY(picker.lastSubmittedOperationId() != 0);
+        picker.closePicker();
+        QVERIFY(!picker.loading());
+        QCOMPARE(picker.lastSubmittedOperationId(), quint64 {0});
     }
 };
 

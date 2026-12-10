@@ -19,17 +19,22 @@ QVariant ProfileListModel::data(const QModelIndex& index, int role) const {
             return profile.id;
         case NameRole:
             return profile.name;
-        case AvatarRole:
-            return profile.avatar;
         case AvatarLetterRole:
-            if (!profile.avatar.isEmpty()) {
-                return profile.avatar.left(1).toUpper();
-            }
             return profile.name.left(1).toUpper();
-        case RoleNameRole:
-            return profile.role;
         case HasPinRole:
             return profile.hasPin;
+        case CanManageAddonsRole:
+            return profile.canManageAddons;
+        case LockedRole:
+            return profile.locked;
+        case AvatarRole:
+            return profile.avatar;
+        case GravatarRole:
+            return profile.gravatar;
+        case IsMasterRole:
+            return profile.isMaster;
+        case SelectedRole:
+            return profile.selected;
         default:
             return {};
     }
@@ -37,8 +42,16 @@ QVariant ProfileListModel::data(const QModelIndex& index, int role) const {
 
 QHash<int, QByteArray> ProfileListModel::roleNames() const {
     return {
-        {ProfileIdRole, "profileId"},       {NameRole, "name"},     {AvatarRole, "avatar"},
-        {AvatarLetterRole, "avatarLetter"}, {RoleNameRole, "role"}, {HasPinRole, "hasPin"},
+        {ProfileIdRole, "profileId"},
+        {NameRole, "name"},
+        {AvatarLetterRole, "avatarLetter"},
+        {HasPinRole, "hasPin"},
+        {CanManageAddonsRole, "canManageAddons"},
+        {LockedRole, "locked"},
+        {AvatarRole, "avatar"},
+        {GravatarRole, "gravatar"},
+        {IsMasterRole, "isMaster"},
+        {SelectedRole, "selected"},
     };
 }
 

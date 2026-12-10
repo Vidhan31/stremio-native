@@ -2003,6 +2003,7 @@ mod tests {
                 stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
             addon_details: stremio_core::models::addon_details::AddonDetails::default(),
             streaming_server,
+            profiles_manager: stremio_core::models::profiles_manager::ProfilesManager::default(),
         };
         model.meta_details.meta_items.push(ResourceLoadable {
             request: ResourceRequest {
@@ -2217,6 +2218,7 @@ mod tests {
                     stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
                 addon_details: stremio_core::models::addon_details::AddonDetails::default(),
                 streaming_server,
+                profiles_manager: stremio_core::models::profiles_manager::ProfilesManager::default(),
             };
             let (runtime, rx) = Runtime::<DesktopEnv, _>::new(model, vec![], 16);
             // Keep the receiver open: the toggle's storage effects emit

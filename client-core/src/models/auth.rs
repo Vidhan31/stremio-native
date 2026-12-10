@@ -432,16 +432,9 @@ impl AuthController {
             self.ui.emit(UiEvent::LoggedOut);
             return;
         }
-        if self
-            .ui_state
-            .take_logout_dispatched_on_auth_settle(self.ui_state.profile_generation())
-        {
+        if self.ui_state.take_logout_dispatched_on_auth_settle() {
             // The attempt settled successfully in the meantime and
-            // its handler already dispatched the logout for the
-            // currently selected account. A logout dispatched for
-            // an earlier generation (e.g. while a cancelled login
-            // settled, before another saved profile was installed)
-            // never satisfies this sign-out.
+            // its handler already dispatched the logout.
             self.ui.emit(UiEvent::LoggedOut);
             return;
         }
@@ -565,6 +558,7 @@ mod tests {
                 stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
             addon_details: stremio_core::models::addon_details::AddonDetails::default(),
             streaming_server,
+            profiles_manager: stremio_core::models::profiles_manager::ProfilesManager::default(),
         };
         let (runtime, receiver) = Runtime::<DesktopEnv, _>::new(model, vec![], 16);
         let events = Arc::new(Mutex::new(Vec::new()));

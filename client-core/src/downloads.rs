@@ -73,7 +73,7 @@ pub struct DownloadSource {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DownloadJob {
     pub id: String,
-    pub profile_id: String,
+    pub scope_id: String,
     pub title: String,
     pub filename: String,
     pub destination: PathBuf,
@@ -133,7 +133,7 @@ pub struct DownloadManager {
 
 impl_opaque_debug!(DownloadManager);
 
-pub async fn list_jobs(profile_id: &str) -> Result<Vec<DownloadJob>, DownloadError> {
+pub async fn list_jobs(scope_id: &str) -> Result<Vec<DownloadJob>, DownloadError> {
     let conn = crate::db::get_conn()
         .await
         .map_err(|_| DownloadError::Database)?;
@@ -142,7 +142,7 @@ pub async fn list_jobs(profile_id: &str) -> Result<Vec<DownloadJob>, DownloadErr
             "SELECT id, profile_id, title, filename, destination, state, source_kind,
                     credential_ref, bytes_downloaded, bytes_total, error_code, created_at, updated_at
              FROM download_jobs WHERE profile_id = ? ORDER BY created_at DESC",
-            [profile_id],
+            [scope_id],
         )
         .await
         .map_err(|_| DownloadError::Database)?;
@@ -162,7 +162,7 @@ pub fn pause_job(manager: Arc<DownloadManager>, ui: UiHandle, job_id: String) {
         if let Err(error) = manager.pause(&job_id).await {
             ui.emit(UiEvent::DownloadsError(error.to_string()));
         }
-        project_active_profile(ui).await;
+        project_downloads(ui).await;
     });
 }
 
@@ -171,7 +171,7 @@ pub fn resume_job(manager: Arc<DownloadManager>, ui: UiHandle, job_id: String) {
         if let Err(error) = manager.resume(&job_id).await {
             ui.emit(UiEvent::DownloadsError(error.to_string()));
         }
-        project_active_profile(ui).await;
+        project_downloads(ui).await;
     });
 }
 
@@ -180,7 +180,7 @@ pub fn cancel_job(manager: Arc<DownloadManager>, ui: UiHandle, job_id: String) {
         if let Err(error) = manager.cancel(&job_id).await {
             ui.emit(UiEvent::DownloadsError(error.to_string()));
         }
-        project_active_profile(ui).await;
+        project_downloads(ui).await;
     });
 }
 
@@ -234,9 +234,8 @@ pub fn enqueue_player_source(
 ) {
     tokio::spawn(async move {
         let result = async {
-            let profile_id = crate::profiles::active_profile_id()
-                .await
-                .map_err(|_| DownloadError::Database)?;
+            // Downloads are device-wide, shared across accounts.
+            let scope_id = crate::profile_scope::DEFAULT_SCOPE;
             let extension = forced_extension
                 .map(ToOwned::to_owned)
                 .or_else(|| {
@@ -251,7 +250,7 @@ pub fn enqueue_player_source(
                 .unwrap_or_else(|| "mp4".to_owned());
             manager
                 .enqueue(
-                    profile_id.as_str(),
+                    scope_id,
                     &title,
                     &format!("{title}.{extension}"),
                     crate::paths::get().downloads(),
@@ -268,20 +267,14 @@ pub fn enqueue_player_source(
         if let Err(error) = result {
             ui.emit(UiEvent::ErrorMessage(error.to_string()));
         }
-        project_active_profile(ui).await;
+        project_downloads(ui).await;
     });
 }
 
-pub async fn project_active_profile(ui: UiHandle) {
-    let mut profile_id = core_env::active_profile_scope();
-    let result = async {
-        let active_id = crate::profiles::active_profile_id()
-            .await
-            .map_err(|_| DownloadError::Database)?;
-        active_id.as_str().clone_into(&mut profile_id);
-        list_jobs(active_id.as_str()).await
-    }
-    .await;
+pub async fn project_downloads(ui: UiHandle) {
+    // Downloads are device-wide, shared across accounts.
+    let scope_id = crate::profile_scope::DEFAULT_SCOPE;
+    let result = list_jobs(scope_id).await;
     let (items, error) = match result {
         Ok(jobs) => (
             jobs.into_iter()
@@ -350,7 +343,7 @@ pub async fn project_active_profile(ui: UiHandle) {
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
     ui.emit(UiEvent::DownloadsUpdated {
-        profile_id,
+        profile_id: scope_id.to_owned(),
         items,
         error,
         loading: false,
@@ -386,8 +379,8 @@ impl DownloadManager {
         self.progress.subscribe()
     }
 
-    pub async fn resume_profile(&self, profile_id: &str) -> Result<(), DownloadError> {
-        for mut job in list_jobs(profile_id).await? {
+    pub async fn resume_jobs(&self, scope_id: &str) -> Result<(), DownloadError> {
+        for mut job in list_jobs(scope_id).await? {
             if matches!(
                 job.state,
                 DownloadState::Queued | DownloadState::Resolving | DownloadState::Downloading
@@ -400,8 +393,8 @@ impl DownloadManager {
         Ok(())
     }
 
-    pub async fn pause_profile(&self, profile_id: &str) -> Result<(), DownloadError> {
-        for job in list_jobs(profile_id).await? {
+    pub async fn pause_jobs(&self, scope_id: &str) -> Result<(), DownloadError> {
+        for job in list_jobs(scope_id).await? {
             if matches!(
                 job.state,
                 DownloadState::Queued | DownloadState::Resolving | DownloadState::Downloading
@@ -414,7 +407,7 @@ impl DownloadManager {
 
     pub async fn enqueue(
         &self,
-        profile_id: &str,
+        scope_id: &str,
         title: &str,
         suggested_filename: &str,
         destination_dir: &Path,
@@ -445,7 +438,7 @@ impl DownloadManager {
         let now = chrono::Utc::now().timestamp();
         let job = DownloadJob {
             id,
-            profile_id: profile_id.to_owned(),
+            scope_id: scope_id.to_owned(),
             title: title.trim().chars().take(240).collect(),
             filename,
             destination,
@@ -646,7 +639,7 @@ async fn persist_new_job(job: &DownloadJob) -> Result<(), DownloadError> {
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             job.id.as_str(),
-            job.profile_id.as_str(),
+            job.scope_id.as_str(),
             job.title.as_str(),
             job.filename.as_str(),
             job.destination.to_string_lossy().as_ref(),
@@ -695,7 +688,7 @@ fn job_from_row(row: &turso::Row) -> Result<DownloadJob, DownloadError> {
         .map_err(|_| DownloadError::Database)?;
     Ok(DownloadJob {
         id: row.get(0).map_err(|_| DownloadError::Database)?,
-        profile_id: row.get(1).map_err(|_| DownloadError::Database)?,
+        scope_id: row.get(1).map_err(|_| DownloadError::Database)?,
         title: row.get(2).map_err(|_| DownloadError::Database)?,
         filename: row.get(3).map_err(|_| DownloadError::Database)?,
         destination: PathBuf::from(row.get::<String>(4).map_err(|_| DownloadError::Database)?),

@@ -50,6 +50,9 @@ AddonsController::AddonsController(BridgeClient* bridge, QObject* parent)
                 &AddonsController::handleCommunityAddonsUnavailable);
         connect(m_bridge, &BridgeClient::communityAdultUnlocked, this, &AddonsController::handleCommunityAdultUnlocked);
         connect(m_bridge, &BridgeClient::profileSwitchedCleanup, this, &AddonsController::handleProfileSwitchedCleanup);
+        connect(m_bridge, &BridgeClient::loggedOut, this, &AddonsController::handleLoggedOut);
+        connect(m_bridge, &BridgeClient::addonPermissionsUpdated, this,
+                &AddonsController::handleAddonPermissionsUpdated);
         m_bridge->replayAddonsState();
     }
 }
@@ -111,8 +114,20 @@ bool AddonsController::hasNextPage() const {
 }
 
 bool AddonsController::canReorder() const {
-    return m_activeSource == QStringLiteral("Installed") && m_activeType == QStringLiteral("All") &&
-           m_searchQuery.trimmed().isEmpty();
+    return canMutateAddons() && m_activeSource == QStringLiteral("Installed") &&
+           m_activeType == QStringLiteral("All") && m_searchQuery.trimmed().isEmpty();
+}
+
+bool AddonsController::addonsLocked() const {
+    return m_addonsLocked;
+}
+
+bool AddonsController::canManageAddons() const {
+    return m_canManageAddons;
+}
+
+bool AddonsController::canMutateAddons() const {
+    return !m_addonsLocked && m_canManageAddons;
 }
 
 bool AddonsController::communityLoading() const {
@@ -552,6 +567,15 @@ void AddonsController::handleCommunityAdultUnlocked() {
     emit communityStateChanged();
 }
 
+void AddonsController::handleAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons) {
+    if (m_addonsLocked == addonsLocked && m_canManageAddons == canManageAddons) {
+        return;
+    }
+    m_addonsLocked = addonsLocked;
+    m_canManageAddons = canManageAddons;
+    emit addonsChanged();
+}
+
 void AddonsController::handleProfileSwitchedCleanup() {
     m_syncedItems.clear();
     m_installedTransportUrls.clear();
@@ -582,6 +606,29 @@ void AddonsController::handleProfileSwitchedCleanup() {
     emit communityStateChanged();
     emit detailsChanged();
     emit addonsChanged();
+}
+
+void AddonsController::handleLoggedOut() {
+    // The session that unlocked adult listings has ended: drop its
+    // items, pending fetches, and visibility flag so the next user
+    // does not inherit them.
+    m_communityItems.clear();
+    m_communityHasNextPage = false;
+    m_communityLoading = false;
+    m_communityAvailable = true;
+    m_communityError.clear();
+    m_communityAdultUnlocked = false;
+    m_communityPage = 1;
+    m_communityRequestedPage = 1;
+    m_communityFetchedOnce = false;
+    m_communityRequestPending = false;
+    m_communityAppendPending = false;
+    m_communityFetchedFilters.clear();
+    m_communityRequestedFilters.clear();
+    emit communityStateChanged();
+    if (m_activeSource == QStringLiteral("Community")) {
+        rebuildVisibleItems();
+    }
 }
 
 void AddonsController::rebuildVisibleItems() {

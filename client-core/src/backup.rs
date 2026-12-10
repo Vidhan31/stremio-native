@@ -15,11 +15,28 @@ use serde::{Deserialize, Serialize};
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const BACKUP_VERSION: u32 = 1;
-const EXPORT_TABLES: [&str; 8] = [
+/// Tables written into new backups. The legacy `local_profiles` and
+/// `profile_core_storage` tables are not exported any more (cloud
+/// profiles are owned by the signed-in account); see [`RESTORE_TABLES`].
+const EXPORT_TABLES: [&str; 7] = [
+    "app_state",
+    "profile_settings",
+    "core_storage",
+    "profile_integrations",
+    "download_jobs",
+    "local_roots",
+    "local_media_items",
+];
+/// Every table a restore may read, including the legacy tables present
+/// in pre-migration backup archives. Order matters: deletes run in
+/// reverse so dependent rows (`profile_core_storage`) are cleared
+/// before the rows they reference (`local_profiles`).
+const RESTORE_TABLES: [&str; 9] = [
     "local_profiles",
     "app_state",
     "profile_settings",
     "profile_core_storage",
+    "core_storage",
     "profile_integrations",
     "download_jobs",
     "local_roots",
@@ -44,9 +61,18 @@ struct DatabasePayload {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RestorePreview {
     pub manifest: BackupManifestV1,
-    pub profile_count: usize,
     pub download_count: usize,
     pub local_media_count: usize,
+    /// Whether the archived signed-in profile row vaults its auth
+    /// key (sentinel placeholder instead of the secret itself).
+    pub session_auth_vaulted: bool,
+    /// Whether the archived signed-in profile row vaults a master
+    /// key. Master-account rows carry no master key, so this is
+    /// false for them and no master-key credential is required.
+    pub session_master_vaulted: bool,
+    /// The selected legacy profile id for legacy archives (whose
+    /// auth credential was exported under `stremio-auth/<id>`).
+    pub legacy_profile_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -157,7 +183,24 @@ pub async fn preview_restore(path: &Path) -> Result<RestorePreview, BackupError>
     .map_err(|_| BackupError::WorkerStopped)?
 }
 
-pub async fn restore(path: &Path, expected_checksum: &str) -> Result<RestorePreview, BackupError> {
+/// Restores a backup archive into the application database.
+///
+/// `restore_session_profile` must only be true when the vault
+/// credentials for the slots the archived profile actually uses
+/// (see [`RestorePreview::session_auth_vaulted`] /
+/// [`RestorePreview::session_master_vaulted`]) are being restored
+/// from the same archive; otherwise the archived signed-in profile
+/// row is excluded so the destination's current session stays bound
+/// to its own credentials. Non-session rows restore either way.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "restore_session_profile selects whether the archived signed-in row may replace the current one"
+)]
+pub async fn restore(
+    path: &Path,
+    expected_checksum: &str,
+    restore_session_profile: bool,
+) -> Result<RestorePreview, BackupError> {
     let path = path.to_path_buf();
     let expected_checksum = expected_checksum.to_owned();
     let (manifest, mut payload) = tokio::task::spawn_blocking(move || {
@@ -168,41 +211,218 @@ pub async fn restore(path: &Path, expected_checksum: &str) -> Result<RestorePrev
     .await
     .map_err(|_| BackupError::WorkerStopped)??;
     let result_preview = preview(manifest, &payload);
-    let _delete_guard = core_env::profile_delete_lock().lock().await;
     let mut conn = crate::db::get_conn()
         .await
         .map_err(|_| BackupError::Database)?;
-    restore_payload_into_conn(&mut conn, &mut payload).await?;
+    restore_payload_into_conn(&mut conn, &mut payload, restore_session_profile).await?;
     Ok(result_preview)
 }
 
+/// The legacy archive's recorded active profile id: the
+/// `active_profile_id` app-state row, falling back to the first
+/// legacy profile row.
+fn legacy_active_profile_id(payload: &DatabasePayload) -> Option<String> {
+    payload
+        .tables
+        .get("app_state")
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| {
+                    row.first().and_then(serde_json::Value::as_str) == Some("active_profile_id")
+                })
+                .and_then(|row| row.get(1))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            payload
+                .tables
+                .get("local_profiles")
+                .and_then(|rows| rows.first())
+                .and_then(|row| row.first())
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+}
+
+/// The archived `profile` bucket JSON for one legacy profile.
+fn legacy_profile_bucket_json(
+    payload: &DatabasePayload,
+    legacy_profile_id: &str,
+) -> Option<String> {
+    payload
+        .tables
+        .get("profile_core_storage")?
+        .iter()
+        .find(|row| {
+            row.first().and_then(serde_json::Value::as_str) == Some(legacy_profile_id)
+                && row.get(1).and_then(serde_json::Value::as_str) == Some("profile")
+        })
+        .and_then(|row| row.get(2))
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+/// The upstream scope a legacy profile's integrations belong to:
+/// its `auth.user._id` in the archived profile bucket, or the guest
+/// scope when the bucket carries no signed-in user.
+fn legacy_upstream_scope(payload: &DatabasePayload, legacy_profile_id: &str) -> String {
+    legacy_profile_bucket_json(payload, legacy_profile_id)
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .and_then(|value| value["auth"]["user"]["_id"].as_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| crate::profile_scope::DEFAULT_SCOPE.to_owned())
+}
+
+/// Re-keys a legacy archive's `profile_integrations` rows for its
+/// selected legacy profile to that profile's upstream user id,
+/// preserving each row's vault credential reference (column 3), so
+/// the account-scoped integration lookups can find them. Current-
+/// format archives (no legacy tables) are left unchanged.
+fn normalize_legacy_integration_rows(payload: &mut DatabasePayload) {
+    let is_legacy_archive = payload.tables.contains_key("profile_core_storage")
+        || payload.tables.contains_key("local_profiles");
+    if !is_legacy_archive {
+        return;
+    }
+    let Some(legacy_profile_id) = legacy_active_profile_id(payload) else {
+        return;
+    };
+    let destination = legacy_upstream_scope(payload, &legacy_profile_id);
+    if destination == legacy_profile_id {
+        return;
+    }
+    if let Some(rows) = payload.tables.get_mut("profile_integrations") {
+        for row in rows {
+            if row.first().and_then(serde_json::Value::as_str) == Some(legacy_profile_id.as_str())
+                && let Some(profile_id) = row.first_mut()
+            {
+                *profile_id = serde_json::Value::String(destination.clone());
+            }
+        }
+    }
+}
+
+/// Builds unscoped `core_storage` rows from a legacy archive's
+/// `profile_core_storage` buckets for its recorded active profile
+/// (falling back to the first legacy profile row). The `profile`
+/// bucket is the session row: its auth reference points at a vault
+/// entry, so it is only translated when the archive's matching vault
+/// credentials are being restored with it. Returns `None` when the
+/// archive has no usable legacy buckets, preserving current rows.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "restore_session_profile selects whether the profile bucket is translated with the others"
+)]
+fn legacy_core_storage_rows(
+    payload: &DatabasePayload,
+    restore_session_profile: bool,
+) -> Option<Vec<Vec<serde_json::Value>>> {
+    let active_profile_id = legacy_active_profile_id(payload)?;
+    let buckets = payload.tables.get("profile_core_storage")?;
+    let rows: Vec<Vec<serde_json::Value>> = buckets
+        .iter()
+        .filter(|row| row.first().and_then(serde_json::Value::as_str) == Some(&active_profile_id))
+        .filter(|row| {
+            restore_session_profile
+                || row.get(1).and_then(serde_json::Value::as_str) != Some("profile")
+        })
+        .filter_map(|row| {
+            Some(vec![
+                serde_json::Value::String(row.get(1)?.as_str()?.to_owned()),
+                row.get(2)?.clone(),
+            ])
+        })
+        .collect();
+    (!rows.is_empty()).then_some(rows)
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "restore_session_profile selects whether the archived signed-in row may replace the current one"
+)]
 async fn restore_payload_into_conn(
     conn: &mut turso::Connection,
     payload: &mut DatabasePayload,
+    restore_session_profile: bool,
 ) -> Result<(), BackupError> {
     let transaction = conn
         .transaction()
         .await
         .map_err(|_| BackupError::Database)?;
-    for table in EXPORT_TABLES.iter().rev() {
-        if *table == "app_state" {
-            transaction
-                .execute(
-                    "DELETE FROM app_state WHERE key != ?",
-                    [core_env::PENDING_CREDENTIAL_DELETES_KEY],
-                )
-                .await
-                .map_err(|_| BackupError::Database)?;
-        } else {
-            transaction
-                .execute(&format!("DELETE FROM {table}"), ())
-                .await
-                .map_err(|_| BackupError::Database)?;
-        }
+    // Legacy archives carry per-profile buckets instead of the
+    // unscoped core_storage the app reads now; translate the backed-up
+    // active profile's buckets so they are usable after the restore
+    // (the legacy rows themselves are still restored below).
+    if !payload.tables.contains_key("core_storage")
+        && let Some(rows) = legacy_core_storage_rows(payload, restore_session_profile)
+    {
+        payload.tables.insert("core_storage".to_owned(), rows);
     }
-    for table in EXPORT_TABLES {
-        let rows = payload.tables.remove(table).unwrap_or_default();
+    // Legacy archives key integration rows by the local profile;
+    // re-key the selected profile's rows to its upstream scope
+    // (vault references preserved) so they stay findable. Current-
+    // format rows are unchanged.
+    normalize_legacy_integration_rows(payload);
+    // Without the archive's matching vault credentials, the current
+    // signed-in profile row must survive the restore untouched.
+    let preserved_profile_row = if restore_session_profile {
+        None
+    } else {
+        let mut rows = transaction
+            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
+            .await
+            .map_err(|_| BackupError::Database)?;
+        let preserved = match rows.next().await.map_err(|_| BackupError::Database)? {
+            Some(row) => Some(row.get::<String>(0).map_err(|_| BackupError::Database)?),
+            None => None,
+        };
+        drop(rows);
+        preserved
+    };
+    for table in RESTORE_TABLES.iter().rev() {
+        // Archives that predate a table (no `core_storage` rows before
+        // the single account scope, no legacy tables in current backups)
+        // must not wipe the currently stored rows for it.
+        let absent_legacy_table = matches!(
+            *table,
+            "core_storage" | "local_profiles" | "profile_core_storage"
+        ) && !payload.tables.contains_key(*table);
+        if absent_legacy_table {
+            continue;
+        }
+        transaction
+            .execute(&format!("DELETE FROM {table}"), ())
+            .await
+            .map_err(|_| BackupError::Database)?;
+    }
+    for table in RESTORE_TABLES {
+        let mut rows = payload.tables.remove(table).unwrap_or_default();
+        if table == "download_jobs" {
+            // Legacy archives key jobs by the local profile that owned
+            // them; the current client reads device-wide jobs only.
+            // Keep each job id and credential reference, re-scope the
+            // row to the device scope so it stays visible.
+            for row in &mut rows {
+                if row.len() > 1 {
+                    row[1] =
+                        serde_json::Value::String(crate::profile_scope::DEFAULT_SCOPE.to_owned());
+                }
+            }
+        }
+        if table == "core_storage" && !restore_session_profile {
+            rows.retain(|row| row.first().and_then(serde_json::Value::as_str) != Some("profile"));
+        }
         restore_table(&transaction, table, rows).await?;
+    }
+    if let Some(preserved) = preserved_profile_row {
+        transaction
+            .execute(
+                "INSERT INTO core_storage (key, value) VALUES ('profile', ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [preserved],
+            )
+            .await
+            .map_err(|_| BackupError::Database)?;
     }
     transaction
         .commit()
@@ -319,12 +539,6 @@ async fn restore_table(
         columns.join(", ")
     );
     for row in rows {
-        if table == "app_state"
-            && row.first().and_then(serde_json::Value::as_str)
-                == Some(core_env::PENDING_CREDENTIAL_DELETES_KEY)
-        {
-            continue;
-        }
         let values = row.into_iter().map(json_to_sql).collect::<Vec<_>>();
         transaction
             .execute(&sql, values)
@@ -407,7 +621,7 @@ fn validate_payload(payload: &DatabasePayload) -> Result<(), BackupError> {
     if payload
         .tables
         .keys()
-        .any(|table| !EXPORT_TABLES.contains(&table.as_str()))
+        .any(|table| !RESTORE_TABLES.contains(&table.as_str()))
     {
         return Err(BackupError::InvalidArchive);
     }
@@ -420,11 +634,63 @@ fn validate_payload(payload: &DatabasePayload) -> Result<(), BackupError> {
     Ok(())
 }
 
+/// The selected legacy profile id, but only for legacy archives
+/// (those carrying the legacy tables); current-format archives
+/// export no legacy-scoped auth credential to translate.
+fn archived_legacy_profile_id(payload: &DatabasePayload) -> Option<String> {
+    let is_legacy_archive = payload.tables.contains_key("profile_core_storage")
+        || payload.tables.contains_key("local_profiles");
+    if is_legacy_archive {
+        legacy_active_profile_id(payload)
+    } else {
+        None
+    }
+}
+
+/// The archived signed-in profile row JSON: the unscoped
+/// `core_storage` row when present, otherwise the selected legacy
+/// profile's bucket.
+fn archived_profile_json(payload: &DatabasePayload) -> Option<String> {
+    if let Some(rows) = payload.tables.get("core_storage") {
+        let current = rows
+            .iter()
+            .find(|row| row.first().and_then(serde_json::Value::as_str) == Some("profile"))
+            .and_then(|row| row.get(1))
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        if current.is_some() {
+            return current;
+        }
+    }
+    let legacy_profile_id = archived_legacy_profile_id(payload)?;
+    legacy_profile_bucket_json(payload, &legacy_profile_id)
+}
+
+/// Which credential slots the archived profile row actually uses:
+/// a slot is vaulted when it holds the vault sentinel placeholder
+/// rather than the secret itself (master-account rows have no
+/// master key slot at all).
+fn archived_profile_slots(payload: &DatabasePayload) -> (bool, bool) {
+    let Some(json) = archived_profile_json(payload) else {
+        return (false, false);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return (false, false);
+    };
+    (
+        value["auth"]["key"].as_str() == Some(core_env::AUTH_VAULT_SENTINEL),
+        value["masterKey"].as_str() == Some(core_env::MASTER_KEY_VAULT_SENTINEL),
+    )
+}
+
 fn preview(manifest: BackupManifestV1, payload: &DatabasePayload) -> RestorePreview {
+    let (session_auth_vaulted, session_master_vaulted) = archived_profile_slots(payload);
     RestorePreview {
-        profile_count: payload.tables.get("local_profiles").map_or(0, Vec::len),
         download_count: payload.tables.get("download_jobs").map_or(0, Vec::len),
         local_media_count: payload.tables.get("local_media_items").map_or(0, Vec::len),
+        session_auth_vaulted,
+        session_master_vaulted,
+        legacy_profile_id: archived_legacy_profile_id(payload),
         manifest,
     }
 }
@@ -490,7 +756,7 @@ fn table_columns(table: &str) -> &'static [&'static str] {
             "created_at",
             "updated_at",
         ],
-        "app_state" => &["key", "value"],
+        "app_state" | "core_storage" => &["key", "value"],
         "profile_settings" | "profile_core_storage" => &["profile_id", "key", "value"],
         "profile_integrations" => &[
             "profile_id",
@@ -630,14 +896,14 @@ mod tests {
             "CREATE TABLE local_profiles (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
+                avatar TEXT,
                 role TEXT NOT NULL,
-                avatar TEXT NOT NULL,
                 pin_hash TEXT,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                last_used_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL
             );
             CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE core_storage (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE profile_settings (profile_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL);
             CREATE TABLE profile_core_storage (profile_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL);
             CREATE TABLE profile_integrations (profile_id TEXT NOT NULL, provider TEXT NOT NULL, enabled INTEGER NOT NULL, credential_ref TEXT, metadata_json TEXT NOT NULL);
@@ -651,58 +917,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restore_ignores_imported_pending_credential_deletes() {
+    async fn restore_without_core_storage_preserves_current_buckets() {
         let mut conn = open_test_restore_db().await;
-        let mut payload = DatabasePayload {
-            tables: BTreeMap::from([(
-                "app_state".to_owned(),
-                vec![
-                    vec![
-                        serde_json::json!("active_profile_id"),
-                        serde_json::json!("owner"),
-                    ],
-                    vec![
-                        serde_json::json!(core_env::PENDING_CREDENTIAL_DELETES_KEY),
-                        serde_json::json!(
-                            r#"[{"profile_id":"ghost","references":["stremio-auth/owner"]}]"#
-                        ),
-                    ],
-                ],
-            )]),
-        };
-
-        restore_payload_into_conn(&mut conn, &mut payload)
-            .await
-            .expect("restore payload");
-
-        let mut rows = conn
-            .query("SELECT key, value FROM app_state ORDER BY key", ())
-            .await
-            .expect("query app_state");
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next().await.expect("next row") {
-            entries.push((
-                row.get::<String>(0).expect("key"),
-                row.get::<String>(1).expect("value"),
-            ));
-        }
-        assert_eq!(
-            entries,
-            vec![("active_profile_id".to_owned(), "owner".to_owned())]
-        );
-    }
-
-    #[tokio::test]
-    async fn restore_preserves_local_pending_credential_deletes() {
-        let mut conn = open_test_restore_db().await;
-        let local_queue = r#"[{"profile_id":"deleted-1","references":["stremio-auth/deleted-1"]}]"#;
         conn.execute(
-            "INSERT INTO app_state (key, value) VALUES (?, ?)",
-            (core_env::PENDING_CREDENTIAL_DELETES_KEY, local_queue),
+            "INSERT INTO core_storage (key, value) VALUES ('profile', 'current')",
+            (),
         )
         .await
-        .expect("seed pending delete");
+        .expect("seed current bucket");
 
+        // A pre-single-scope backup has no core_storage table payload.
         let mut payload = DatabasePayload {
             tables: BTreeMap::from([(
                 "app_state".to_owned(),
@@ -713,30 +937,588 @@ mod tests {
             )]),
         };
 
-        restore_payload_into_conn(&mut conn, &mut payload)
+        restore_payload_into_conn(&mut conn, &mut payload, false)
             .await
             .expect("restore payload");
 
         let mut rows = conn
-            .query("SELECT key, value FROM app_state ORDER BY key", ())
+            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
             .await
-            .expect("query app_state");
-        let mut entries = Vec::new();
+            .expect("query core_storage");
+        let value = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("bucket value"));
+        assert_eq!(
+            value.as_deref(),
+            Some("current"),
+            "legacy backups must not wipe the stored profile buckets"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_with_core_storage_replaces_current_buckets() {
+        let mut conn = open_test_restore_db().await;
+        conn.execute(
+            "INSERT INTO core_storage (key, value) VALUES ('profile', 'current')",
+            (),
+        )
+        .await
+        .expect("seed current bucket");
+
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![vec![
+                    serde_json::json!("profile"),
+                    serde_json::json!("restored"),
+                ]],
+            )]),
+        };
+
+        restore_payload_into_conn(&mut conn, &mut payload, true)
+            .await
+            .expect("restore payload");
+
+        let mut rows = conn
+            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
+            .await
+            .expect("query core_storage");
+        let value = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("bucket value"));
+        assert_eq!(value.as_deref(), Some("restored"));
+    }
+
+    #[tokio::test]
+    async fn restore_legacy_archive_restores_legacy_tables() {
+        let mut conn = open_test_restore_db().await;
+        conn.execute(
+            "INSERT INTO local_profiles (id, name, avatar, role, created_at, updated_at) \
+             VALUES ('current', 'Current', 'default', 'owner', 1, 1)",
+            (),
+        )
+        .await
+        .expect("seed current legacy profile");
+        conn.execute(
+            "INSERT INTO profile_core_storage (profile_id, key, value) VALUES ('current', 'profile', 'current')",
+            (),
+        )
+        .await
+        .expect("seed current legacy bucket");
+
+        // A pre-migration archive still carries the legacy tables (row
+        // values follow `table_columns` order for each table).
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([
+                (
+                    "local_profiles".to_owned(),
+                    vec![vec![
+                        serde_json::json!("legacy-1"),
+                        serde_json::json!("Legacy"),
+                        serde_json::json!("default"),
+                        serde_json::json!("owner"),
+                        serde_json::json!(null),
+                        serde_json::json!(2),
+                        serde_json::json!(2),
+                    ]],
+                ),
+                (
+                    "profile_core_storage".to_owned(),
+                    vec![vec![
+                        serde_json::json!("legacy-1"),
+                        serde_json::json!("profile"),
+                        serde_json::json!("legacy-bucket"),
+                    ]],
+                ),
+            ]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore legacy payload");
+
+        let mut rows = conn
+            .query("SELECT name FROM local_profiles WHERE id = 'legacy-1'", ())
+            .await
+            .expect("query legacy profiles");
+        let name = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("profile name"));
+        assert_eq!(
+            name.as_deref(),
+            Some("Legacy"),
+            "legacy archives restore their local profile rows"
+        );
+        drop(rows);
+        let mut rows = conn
+            .query(
+                "SELECT value FROM profile_core_storage WHERE key = 'profile'",
+                (),
+            )
+            .await
+            .expect("query legacy buckets");
+        let value = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("bucket value"));
+        assert_eq!(
+            value.as_deref(),
+            Some("legacy-bucket"),
+            "legacy archives restore their profile core storage rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_legacy_download_jobs_are_rescoped_to_device_scope() {
+        let mut conn = open_test_restore_db().await;
+
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "download_jobs".to_owned(),
+                vec![vec![
+                    serde_json::json!("job-1"),
+                    serde_json::json!("legacy-profile-1"),
+                    serde_json::json!("Title"),
+                    serde_json::json!("title.mkv"),
+                    serde_json::json!("/tmp/title.mkv"),
+                    serde_json::json!("queued"),
+                    serde_json::json!("direct-http"),
+                    serde_json::json!("download/legacy-profile-1/job-1"),
+                    serde_json::json!(0),
+                    serde_json::json!(null),
+                    serde_json::json!(null),
+                    serde_json::json!(1),
+                    serde_json::json!(1),
+                    serde_json::json!(null),
+                ]],
+            )]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore legacy download payload");
+
+        let mut rows = conn
+            .query(
+                "SELECT profile_id, credential_ref FROM download_jobs WHERE id = 'job-1'",
+                (),
+            )
+            .await
+            .expect("query restored job");
+        let restored = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| {
+                (
+                    row.get::<String>(0).expect("job scope"),
+                    row.get::<String>(1).expect("credential ref"),
+                )
+            })
+            .expect("job row present");
+        assert_eq!(
+            restored,
+            (
+                crate::profile_scope::DEFAULT_SCOPE.to_owned(),
+                "download/legacy-profile-1/job-1".to_owned()
+            ),
+            "legacy jobs land in the device scope keeping id and credential reference"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_without_session_credentials_preserves_current_profile_row() {
+        let mut conn = open_test_restore_db().await;
+        conn.execute_batch(
+            "INSERT INTO core_storage (key, value) VALUES ('profile', 'current-profile');
+             INSERT INTO core_storage (key, value) VALUES ('other', 'current-other');",
+        )
+        .await
+        .expect("seed current buckets");
+
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![
+                    vec![
+                        serde_json::json!("profile"),
+                        serde_json::json!("archived-profile"),
+                    ],
+                    vec![
+                        serde_json::json!("other"),
+                        serde_json::json!("archived-other"),
+                    ],
+                ],
+            )]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore credential-free payload");
+
+        let mut rows = conn
+            .query("SELECT key, value FROM core_storage ORDER BY key", ())
+            .await
+            .expect("query restored buckets");
+        let mut restored = Vec::new();
         while let Some(row) = rows.next().await.expect("next row") {
-            entries.push((
-                row.get::<String>(0).expect("key"),
-                row.get::<String>(1).expect("value"),
+            restored.push((
+                row.get::<String>(0).expect("bucket key"),
+                row.get::<String>(1).expect("bucket value"),
             ));
         }
         assert_eq!(
-            entries,
+            restored,
             vec![
-                ("active_profile_id".to_owned(), "owner".to_owned()),
+                ("other".to_owned(), "archived-other".to_owned()),
+                ("profile".to_owned(), "current-profile".to_owned()),
+            ],
+            "non-session buckets restore while the signed-in profile row is preserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_without_session_credentials_drops_archived_profile_without_current() {
+        let mut conn = open_test_restore_db().await;
+
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![vec![
+                    serde_json::json!("profile"),
+                    serde_json::json!("archived-profile"),
+                ]],
+            )]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore credential-free payload");
+
+        let mut rows = conn
+            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
+            .await
+            .expect("query profile bucket");
+        assert!(
+            rows.next().await.expect("next row").is_none(),
+            "an archived signed-in row without matching credentials is not installed"
+        );
+    }
+
+    fn legacy_archive_payload() -> DatabasePayload {
+        DatabasePayload {
+            tables: BTreeMap::from([
                 (
-                    core_env::PENDING_CREDENTIAL_DELETES_KEY.to_owned(),
-                    local_queue.to_owned(),
+                    "app_state".to_owned(),
+                    vec![vec![
+                        serde_json::json!("active_profile_id"),
+                        serde_json::json!("legacy-1"),
+                    ]],
                 ),
-            ]
+                (
+                    "local_profiles".to_owned(),
+                    vec![vec![
+                        serde_json::json!("legacy-1"),
+                        serde_json::json!("Legacy"),
+                        serde_json::json!("default"),
+                        serde_json::json!("owner"),
+                        serde_json::json!(null),
+                        serde_json::json!(2),
+                        serde_json::json!(2),
+                    ]],
+                ),
+                (
+                    "profile_core_storage".to_owned(),
+                    vec![
+                        vec![
+                            serde_json::json!("legacy-1"),
+                            serde_json::json!("profile"),
+                            serde_json::json!("legacy-profile-json"),
+                        ],
+                        vec![
+                            serde_json::json!("legacy-1"),
+                            serde_json::json!("library"),
+                            serde_json::json!("legacy-library"),
+                        ],
+                        vec![
+                            serde_json::json!("legacy-2"),
+                            serde_json::json!("library"),
+                            serde_json::json!("other-library"),
+                        ],
+                    ],
+                ),
+            ]),
+        }
+    }
+
+    async fn query_core_storage_rows(conn: &turso::Connection) -> Vec<(String, String)> {
+        let mut rows = conn
+            .query("SELECT key, value FROM core_storage ORDER BY key", ())
+            .await
+            .expect("query core_storage");
+        let mut restored = Vec::new();
+        while let Some(row) = rows.next().await.expect("next row") {
+            restored.push((
+                row.get::<String>(0).expect("bucket key"),
+                row.get::<String>(1).expect("bucket value"),
+            ));
+        }
+        restored
+    }
+
+    #[tokio::test]
+    async fn restore_legacy_archive_translates_active_buckets_without_session() {
+        let mut conn = open_test_restore_db().await;
+        let mut payload = legacy_archive_payload();
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore legacy payload without session credentials");
+
+        assert_eq!(
+            query_core_storage_rows(&conn).await,
+            vec![("library".to_owned(), "legacy-library".to_owned())],
+            "the active legacy profile's non-session buckets land in the storage the app reads"
+        );
+        let mut rows = conn
+            .query(
+                "SELECT value FROM profile_core_storage \
+                 WHERE profile_id = 'legacy-1' AND key = 'profile'",
+                (),
+            )
+            .await
+            .expect("query retained legacy bucket");
+        let retained = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("bucket value"));
+        assert_eq!(
+            retained.as_deref(),
+            Some("legacy-profile-json"),
+            "the legacy rows themselves are retained"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_legacy_archive_translates_profile_bucket_with_session() {
+        let mut conn = open_test_restore_db().await;
+        let mut payload = legacy_archive_payload();
+        restore_payload_into_conn(&mut conn, &mut payload, true)
+            .await
+            .expect("restore legacy payload with session credentials");
+
+        assert_eq!(
+            query_core_storage_rows(&conn).await,
+            vec![
+                ("library".to_owned(), "legacy-library".to_owned()),
+                ("profile".to_owned(), "legacy-profile-json".to_owned()),
+            ],
+            "with matching credentials the profile bucket translates too"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_current_archive_preserves_legacy_tables() {
+        let mut conn = open_test_restore_db().await;
+        conn.execute(
+            "INSERT INTO local_profiles (id, name, avatar, role, created_at, updated_at) \
+             VALUES ('current', 'Current', 'default', 'owner', 1, 1)",
+            (),
+        )
+        .await
+        .expect("seed current legacy profile");
+
+        // Current backups no longer export the legacy tables; restoring
+        // one must leave the stored legacy rows untouched.
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "app_state".to_owned(),
+                vec![vec![serde_json::json!("key"), serde_json::json!("value")]],
+            )]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore current payload");
+
+        let mut rows = conn
+            .query("SELECT name FROM local_profiles WHERE id = 'current'", ())
+            .await
+            .expect("query legacy profiles");
+        let name = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("profile name"));
+        assert_eq!(
+            name.as_deref(),
+            Some("Current"),
+            "current archives must not wipe the legacy tables they no longer export"
+        );
+    }
+
+    async fn query_integration_rows(conn: &turso::Connection) -> Vec<(String, String, String)> {
+        let mut rows = conn
+            .query(
+                "SELECT profile_id, provider, credential_ref FROM profile_integrations \
+                 ORDER BY profile_id, provider",
+                (),
+            )
+            .await
+            .expect("query restored integrations");
+        let mut restored = Vec::new();
+        while let Some(row) = rows.next().await.expect("next row") {
+            restored.push((
+                row.get::<String>(0).expect("scope"),
+                row.get::<String>(1).expect("provider"),
+                row.get::<String>(2).expect("credential ref"),
+            ));
+        }
+        restored
+    }
+
+    #[tokio::test]
+    async fn restore_legacy_archive_normalizes_selected_profile_integrations() {
+        let mut conn = open_test_restore_db().await;
+        let mut payload = legacy_archive_payload();
+        // Give the selected legacy profile a signed-in upstream id.
+        if let Some(rows) = payload.tables.get_mut("profile_core_storage") {
+            for row in rows {
+                if row.first().and_then(serde_json::Value::as_str) == Some("legacy-1")
+                    && row.get(1).and_then(serde_json::Value::as_str) == Some("profile")
+                {
+                    row[2] = serde_json::json!(
+                        r#"{"auth":{"user":{"_id":"upstream-1"},"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#
+                    );
+                }
+            }
+        }
+        payload.tables.insert(
+            "profile_integrations".to_owned(),
+            vec![
+                vec![
+                    serde_json::json!("legacy-1"),
+                    serde_json::json!("debrid:real-debrid"),
+                    serde_json::json!(1),
+                    serde_json::json!("debrid/legacy-1/real-debrid"),
+                    serde_json::json!("{}"),
+                ],
+                vec![
+                    serde_json::json!("legacy-2"),
+                    serde_json::json!("metadata:tmdb"),
+                    serde_json::json!(1),
+                    serde_json::json!("metadata/legacy-2/tmdb"),
+                    serde_json::json!("{}"),
+                ],
+            ],
+        );
+
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore legacy payload with integrations");
+
+        assert_eq!(
+            query_integration_rows(&conn).await,
+            vec![
+                (
+                    "legacy-2".to_owned(),
+                    "metadata:tmdb".to_owned(),
+                    "metadata/legacy-2/tmdb".to_owned()
+                ),
+                (
+                    "upstream-1".to_owned(),
+                    "debrid:real-debrid".to_owned(),
+                    "debrid/legacy-1/real-debrid".to_owned()
+                ),
+            ],
+            "only the selected legacy profile's rows move to the upstream scope, references preserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_current_archive_leaves_integration_scopes_unchanged() {
+        let mut conn = open_test_restore_db().await;
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "profile_integrations".to_owned(),
+                vec![vec![
+                    serde_json::json!("upstream-1"),
+                    serde_json::json!("debrid:real-debrid"),
+                    serde_json::json!(1),
+                    serde_json::json!("debrid/upstream-1/real-debrid"),
+                    serde_json::json!("{}"),
+                ]],
+            )]),
+        };
+
+        restore_payload_into_conn(&mut conn, &mut payload, false)
+            .await
+            .expect("restore current payload with integrations");
+
+        assert_eq!(
+            query_integration_rows(&conn).await,
+            vec![(
+                "upstream-1".to_owned(),
+                "debrid:real-debrid".to_owned(),
+                "debrid/upstream-1/real-debrid".to_owned()
+            )],
+            "current-format integration rows restore unchanged"
+        );
+    }
+
+    #[test]
+    fn archived_profile_slots_reflect_vaulted_credentials() {
+        let current = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![vec![
+                    serde_json::json!("profile"),
+                    serde_json::json!(r#"{"auth":{"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#),
+                ]],
+            )]),
+        };
+        assert_eq!(
+            archived_profile_slots(&current),
+            (true, false),
+            "a master-account row vaults only its auth key"
+        );
+        assert_eq!(archived_legacy_profile_id(&current), None);
+
+        let sub_profile = DatabasePayload {
+            tables: BTreeMap::from([(
+                "core_storage".to_owned(),
+                vec![vec![
+                    serde_json::json!("profile"),
+                    serde_json::json!(
+                        r#"{"auth":{"key":"__STREMIO_NATIVE_OS_VAULT__"},"masterKey":"__STREMIO_NATIVE_OS_VAULT_MASTER__"}"#
+                    ),
+                ]],
+            )]),
+        };
+        assert_eq!(
+            archived_profile_slots(&sub_profile),
+            (true, true),
+            "a sub-profile row vaults auth and master keys"
+        );
+
+        let mut legacy = legacy_archive_payload();
+        if let Some(rows) = legacy.tables.get_mut("profile_core_storage") {
+            for row in rows {
+                if row.first().and_then(serde_json::Value::as_str) == Some("legacy-1")
+                    && row.get(1).and_then(serde_json::Value::as_str) == Some("profile")
+                {
+                    row[2] = serde_json::json!(
+                        r#"{"auth":{"key":"__STREMIO_NATIVE_OS_VAULT__"},"masterKey":"plaintext"}"#
+                    );
+                }
+            }
+        }
+        assert_eq!(archived_profile_slots(&legacy), (true, false));
+        assert_eq!(
+            archived_legacy_profile_id(&legacy).as_deref(),
+            Some("legacy-1")
         );
     }
 }

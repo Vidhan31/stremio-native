@@ -14,6 +14,7 @@ use stremio_core::{
         local_search::LocalSearch,
         meta_details::MetaDetails,
         player::Player,
+        profiles_manager::ProfilesManager,
         streaming_server::StreamingServer,
     },
     types::{addon::Descriptor, api::LinkAuthKey, resource::MetaItemPreview},
@@ -41,6 +42,7 @@ pub struct AppModel {
     pub installed_addons: InstalledAddonsWithFilters,
     pub addon_details: AddonDetails,
     pub streaming_server: StreamingServer,
+    pub profiles_manager: ProfilesManager,
 }
 
 impl_opaque_debug!(AppModel);

@@ -14,6 +14,10 @@ mod convert;
     clippy::fn_params_excessive_bools,
     reason = "CXX FFI callbacks mirror C++ bool parameters"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CXX FFI callbacks mirror the multi-field C++ and upstream API signatures"
+)]
 #[cfg_attr(
     test,
     expect(
@@ -29,16 +33,14 @@ mod bridge_impl {
     };
 
     use client_core::{
-        app_session::{
-            AppSession, ProfileController, SessionStartOptions, StreamActionController,
-            WindowController,
-        },
+        app_session::{AppSession, SessionStartOptions, StreamActionController, WindowController},
         community_addons::CommunityAddonsController,
         media_session::MediaSession,
         models::{
             addons::AddonsController, auth::AuthController, board::BoardController,
             calendar::CalendarController, details::DetailsController, discover::DiscoverController,
-            library::LibraryController, search::SearchController, settings::SettingsController,
+            library::LibraryController, profiles_manager::ProfilesManagerController,
+            search::SearchController, settings::SettingsController,
         },
         navigation::NavigationController,
         paths,
@@ -47,11 +49,7 @@ mod bridge_impl {
         ui_state::AppUiState,
         updater,
     };
-    use tokio::{
-        runtime::Runtime,
-        sync::mpsc::{self, UnboundedSender},
-        task::JoinHandle,
-    };
+    use tokio::{runtime::Runtime, task::JoinHandle};
 
     use crate::convert::{dispatch_initial_state, dispatch_ui_event};
 
@@ -68,14 +66,30 @@ mod bridge_impl {
             greeting: String,
         }
 
-        /// Local profile item sent to the Qt startup/account profile picker.
+        /// Upstream cloud profile item sent to the Qt profile switcher/manager.
         #[derive(Debug, Clone, PartialEq, Eq)]
-        struct ProfileItem {
+        struct CloudProfileItem {
             id: String,
             name: String,
-            avatar: String,
-            role: String,
             has_pin: bool,
+            can_manage_addons: bool,
+            locked: bool,
+            avatar: i32,
+            gravatar: String,
+            is_master: bool,
+            selected: bool,
+        }
+
+        /// Cloud profile directory plus account capability flags payload.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct CloudProfilesData {
+            profiles: Vec<CloudProfileItem>,
+            is_master_account: bool,
+            can_manage_profiles: bool,
+            max_profiles: u32,
+            active_profile_id: String,
+            addons_locked: bool,
+            can_manage_addons: bool,
         }
 
         /// Authentication status and avatar metadata for Qt UI.
@@ -405,13 +419,15 @@ mod bridge_impl {
             fn on_images_refreshed(receiver: usize, urls: &[String]);
             fn on_select_tab(receiver: usize, tab: i32);
 
-            fn on_local_profiles_updated(
+            fn on_cloud_profiles_updated(receiver: usize, data: &CloudProfilesData);
+            fn on_addon_permissions_changed(
                 receiver: usize,
-                profiles: &[ProfileItem],
-                selected_id: &str,
+                addons_locked: bool,
+                can_manage_addons: bool,
             );
             fn on_profile_picker_state(receiver: usize, open: bool, error: &str);
             fn on_profile_manager_message(receiver: usize, message: &str);
+            fn on_profile_manager_completed(receiver: usize);
 
             fn on_auth_updated(receiver: usize, state: &AuthStateData);
             fn on_auth_loading(receiver: usize, loading: bool);
@@ -493,27 +509,31 @@ mod bridge_impl {
             /// Boots `AppSession` on a dedicated Tokio runtime owned by the returned handle.
             fn start_session(receiver: usize) -> Result<Box<SessionHandle>>;
 
-            /// Submits a profile selection and optional PIN for startup or live profile switching.
+            /// Switches the active upstream cloud profile (empty id = master).
             fn select_profile(&self, profile_id: &str, pin: &str) -> Result<()>;
-            fn open_profile_picker(&self) -> Result<()>;
-            fn close_profile_picker(&self) -> Result<()>;
+            fn open_profiles_manager(&self) -> Result<()>;
+            fn close_profiles_manager(&self) -> Result<()>;
+            fn select_profile_for_edit(&self, profile_id: &str) -> Result<()>;
             fn create_profile(
                 &self,
                 name: &str,
-                role: &str,
-                profile_pin: &str,
-                owner_pin: &str,
+                clone_addons: bool,
+                pin: &str,
+                can_manage_addons: bool,
+                avatar: i32,
+                gravatar_hash: &str,
             ) -> Result<()>;
             fn update_profile(
                 &self,
                 profile_id: &str,
                 name: &str,
-                role: &str,
-                new_pin: &str,
-                clear_pin: bool,
-                owner_pin: &str,
+                pin: &str,
+                remove_pin: bool,
+                can_manage_addons: bool,
+                avatar: i32,
+                gravatar_hash: &str,
             ) -> Result<()>;
-            fn delete_profile(&self, profile_id: &str, owner_pin: &str) -> Result<()>;
+            fn delete_profile(&self, profile_id: &str) -> Result<()>;
 
             /// Fetches an image asynchronously through `client-core`'s image cache.
             ///
@@ -709,7 +729,7 @@ mod bridge_impl {
         pub(crate) details: DetailsController,
         pub(crate) search: SearchController,
         pub(crate) settings: SettingsController,
-        pub(crate) profiles: ProfileController,
+        pub(crate) profiles: ProfilesManagerController,
         pub(crate) streams: StreamActionController,
         pub(crate) window: WindowController,
     }
@@ -742,7 +762,6 @@ mod bridge_impl {
     pub(crate) struct SessionHandle {
         runtime: Option<Runtime>,
         startup_task: Option<JoinHandle<Result<AppSession, String>>>,
-        profile_selection_tx: Option<UnboundedSender<(String, String)>>,
         ui_state: Option<Arc<AppUiState>>,
         controllers: Arc<Mutex<Option<ActiveControllers>>>,
         /// In-flight image fetches by request id, so Qt can cancel them.
@@ -780,10 +799,6 @@ mod bridge_impl {
                 .controllers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-
-            // Drop input channels before awaiting startup so an active startup
-            // profile prompt exits cleanly instead of blocking shutdown.
-            drop(self.profile_selection_tx.take());
 
             let Some(runtime) = self.runtime.take() else {
                 return Ok(());
@@ -839,43 +854,39 @@ mod bridge_impl {
         }
 
         fn select_profile(&self, profile_id: &str, pin: &str) -> Result<(), String> {
-            let active = self
-                .controllers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(active) = active {
-                let _enter = active.runtime_handle.enter();
-                active.profiles.select_profile(profile_id, pin);
-                return Ok(());
-            }
-            let sender = self
-                .profile_selection_tx
-                .as_ref()
-                .ok_or_else(|| "profile selection channel is unavailable".to_owned())?;
-            sender
-                .send((profile_id.to_owned(), pin.to_owned()))
-                .map_err(|_| "profile selection channel is closed".to_owned())
+            self.with_controllers(|c| c.profiles.switch_profile(profile_id, pin))
         }
 
-        fn open_profile_picker(&self) -> Result<(), String> {
-            self.with_controllers(|c| c.profiles.open_picker())
+        fn select_profile_for_edit(&self, profile_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.select_for_edit(profile_id))
         }
 
-        fn close_profile_picker(&self) -> Result<(), String> {
-            self.with_controllers(|c| c.profiles.close_picker())
+        fn open_profiles_manager(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.open_profiles_manager())
+        }
+
+        fn close_profiles_manager(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.close_profiles_manager())
         }
 
         fn create_profile(
             &self,
             name: &str,
-            role: &str,
-            profile_pin: &str,
-            owner_pin: &str,
+            clone_addons: bool,
+            pin: &str,
+            can_manage_addons: bool,
+            avatar: i32,
+            gravatar_hash: &str,
         ) -> Result<(), String> {
             self.with_controllers(|c| {
-                c.profiles
-                    .create_profile(name, role, profile_pin, owner_pin);
+                c.profiles.create_profile(
+                    name,
+                    clone_addons,
+                    pin,
+                    can_manage_addons,
+                    avatar,
+                    gravatar_hash,
+                );
             })
         }
 
@@ -883,19 +894,27 @@ mod bridge_impl {
             &self,
             profile_id: &str,
             name: &str,
-            role: &str,
-            new_pin: &str,
-            clear_pin: bool,
-            owner_pin: &str,
+            pin: &str,
+            remove_pin: bool,
+            can_manage_addons: bool,
+            avatar: i32,
+            gravatar_hash: &str,
         ) -> Result<(), String> {
             self.with_controllers(|c| {
-                c.profiles
-                    .update_profile(profile_id, name, role, new_pin, clear_pin, owner_pin);
+                c.profiles.update_profile(
+                    profile_id,
+                    name,
+                    pin,
+                    remove_pin,
+                    can_manage_addons,
+                    avatar,
+                    gravatar_hash,
+                );
             })
         }
 
-        fn delete_profile(&self, profile_id: &str, owner_pin: &str) -> Result<(), String> {
-            self.with_controllers(|c| c.profiles.delete_profile(profile_id, owner_pin))
+        fn delete_profile(&self, profile_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.delete_profile(profile_id))
         }
 
         fn fetch_image(
@@ -1646,7 +1665,6 @@ mod bridge_impl {
                 return Ok(Box::new(SessionHandle {
                     runtime: None,
                     startup_task: None,
-                    profile_selection_tx: None,
                     ui_state: None,
                     controllers: Arc::new(Mutex::new(None)),
                     image_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -1684,8 +1702,6 @@ mod bridge_impl {
         ));
         ui.emit(UiEvent::Loading(true));
 
-        let (profile_selection_tx, profile_selection_rx) =
-            mpsc::unbounded_channel::<(String, String)>();
         let (installer_request, _installer_launcher) = updater::installer_handoff();
 
         let runtime_handle = runtime.handle().clone();
@@ -1699,7 +1715,6 @@ mod bridge_impl {
                 ui_state,
                 initial_command,
                 commands,
-                profile_selection_rx,
                 media_session,
                 updater_installer_request: installer_request,
             })
@@ -1732,7 +1747,6 @@ mod bridge_impl {
         Ok(Box::new(SessionHandle {
             runtime: Some(runtime),
             startup_task: Some(startup_task),
-            profile_selection_tx: Some(profile_selection_tx),
             ui_state: Some(handle_ui_state),
             controllers,
             image_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -1780,7 +1794,6 @@ mod bridge_impl {
             let handle = SessionHandle {
                 runtime: None,
                 startup_task: None,
-                profile_selection_tx: None,
                 ui_state: Some(Arc::clone(&ui_state)),
                 controllers: Arc::new(Mutex::new(None)),
                 image_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -1792,7 +1805,6 @@ mod bridge_impl {
             let forwarded = SessionHandle {
                 runtime: None,
                 startup_task: None,
-                profile_selection_tx: None,
                 ui_state: None,
                 controllers: Arc::new(Mutex::new(None)),
                 image_tasks: Arc::new(Mutex::new(HashMap::new())),

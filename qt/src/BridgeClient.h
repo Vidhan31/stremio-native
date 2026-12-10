@@ -79,6 +79,10 @@ public:
     void cancelImageAsync(std::uint64_t requestId);
     bool withSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
     bool withActiveSession(const std::function<void(const stremio::bridge::SessionHandle&)>& action) const;
+    // Test seam: makes withActiveSession report success without a
+    // live Rust session, so dispatch-success paths can be exercised
+    // deterministically in unit tests.
+    void setForcedDispatchResultForTest(bool result);
     bool copyTextToClipboard(const QString& text) const;
 
     void replayProfilesState() const;
@@ -102,9 +106,11 @@ signals:
     void showWindowRequested();
 
     // Forwarded Rust events consumed by focused controllers/models.
-    void localProfilesUpdated(const QVector<stremio::qt::ProfileEntry>& profiles, const QString& selectedId);
+    void cloudProfilesUpdated(const stremio::qt::CloudProfilesState& state);
+    void addonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
     void profilePickerStateUpdated(bool open, const QString& error);
     void profileManagerMessageReceived(const QString& message);
+    void profileManagerOperationCompleted();
     void profileSwitchedCleanup();
 
     void authUpdated(const stremio::qt::AuthState& state);
@@ -166,9 +172,11 @@ private:
     void handleRustServerStatus(const QString& url, const QString& status);
     void handleRustProfileSwitchedCleanup();
     void handleRustSelectTab(int tab);
-    void handleRustLocalProfilesUpdated(const QVector<ProfileEntry>& profiles, const QString& selectedId);
+    void handleRustCloudProfilesUpdated(const CloudProfilesState& state);
+    void handleRustAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
     void handleRustProfilePickerState(bool open, const QString& error);
     void handleRustProfileManagerMessage(const QString& message);
+    void handleRustProfileManagerCompleted();
     void handleRustAuthUpdated(const AuthState& state);
     void handleRustAuthLoading(bool loading);
     void handleRustAuthError(const QString& error);
@@ -222,6 +230,7 @@ private:
     bool m_loading = true;
     bool m_loadingUiThreadVerified = false;
     bool m_sessionReady = false;
+    bool m_forcedDispatchResultForTest = false;
     bool m_sessionShutDown = false;
     // Guarded by m_impl->sessionMutex: set before startSession emits
     // state signals, so a direct-connected reentrant start/shutdown

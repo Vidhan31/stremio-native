@@ -12,13 +12,20 @@ Rectangle {
     property string mode: "pick" // "pick" | "pin" | "create" | "edit"
     property string pendingProfileId: ""
     property string pendingProfileName: ""
-    property string pendingProfileRole: "Standard"
+    property int pendingProfileAvatar: 0
     property bool pendingProfileHasPin: false
+    property bool pendingProfileCanManageAddons: true
+    property bool pendingProfileIsMaster: false
+    property int createAvatarIndex: 0
+    property int editAvatarIndex: 0
     property double activeManagerOperationId: 0
     property Item previouslyFocusedItem: null
-    readonly property list<string> roleOptions: ["Standard", "Kids", "Owner"]
+    // Display colors for the upstream avatar presets (indices 0..7); the
+    // presets themselves are server-defined, these only label the choices.
+    readonly property list<string> avatarColors: ["#7b5bf5", "#e5484d", "#f5a623", "#22b365", "#3b82f6", "#ec5fa8",
+        "#14b8a6", "#f5c518"]
 
-    visible: ProfilePickerController.open
+    visible: ProfilePickerController.open && AuthController.authenticated
     color: Theme.scrim
     z: 90
 
@@ -33,16 +40,6 @@ Rectangle {
         } else if (profilePickerViewRoot.previouslyFocusedItem !== null) {
             restoreFocusTimer.restart();
         }
-    }
-
-    function roleIndex(roleName: string): int {
-        if (roleName === "Kids") {
-            return 1;
-        }
-        if (roleName === "Owner") {
-            return 2;
-        }
-        return 0;
     }
 
     function capturePreviousFocus(): void {
@@ -76,11 +73,14 @@ Rectangle {
         pinInput.clearInput();
         createNameInput.clearInput();
         createPinInput.clearInput();
-        createOwnerPinInput.clearInput();
+        createCloneAddonsCheck.checked = true;
+        createCanManageCheck.checked = true;
+        profilePickerViewRoot.createAvatarIndex = 0;
         editNameInput.clearInput();
         editNewPinInput.clearInput();
-        editOwnerPinInput.clearInput();
-        editClearPinCheck.checked = false;
+        editRemovePinCheck.checked = false;
+        profilePickerViewRoot.editAvatarIndex = 0;
+        editCanManageCheck.checked = true;
         ProfilePickerController.clearError();
         initialFocusTimer.restart();
     }
@@ -91,8 +91,13 @@ Rectangle {
     }
 
     function submitCreateProfile(): void {
-        ProfilePickerController.createProfile(createNameInput.text, createRoleCombo.currentText, createPinInput.text,
-                                              createOwnerPinInput.text);
+        // No gravatar_hash is collected: the server returns a full gravatar
+        // URL, but creation takes a hash, and the raw field encouraged
+        // pasting the URL. An empty hash leaves the new profile gravatar-free
+        // until proper avatar support is built.
+        ProfilePickerController.createProfile(createNameInput.text, createCloneAddonsCheck.checked, createPinInput.text,
+                                              createCanManageCheck.checked, profilePickerViewRoot.createAvatarIndex,
+                                              "");
         const operationId = ProfilePickerController.lastSubmittedOperationId;
         if (operationId !== 0) {
             profilePickerViewRoot.activeManagerOperationId = operationId;
@@ -100,9 +105,11 @@ Rectangle {
     }
 
     function submitUpdateProfile(): void {
+        // As in create, no gravatar_hash is sent (empty keeps the existing
+        // gravatar), so editing never overwrites it with its own URL.
         ProfilePickerController.updateProfile(profilePickerViewRoot.pendingProfileId, editNameInput.text,
-                                              editRoleCombo.currentText, editNewPinInput.text, editClearPinCheck.checked,
-                                              editOwnerPinInput.text);
+                                              editNewPinInput.text, editRemovePinCheck.checked,
+                                              editCanManageCheck.checked, profilePickerViewRoot.editAvatarIndex, "");
         const operationId = ProfilePickerController.lastSubmittedOperationId;
         if (operationId !== 0) {
             profilePickerViewRoot.activeManagerOperationId = operationId;
@@ -110,7 +117,7 @@ Rectangle {
     }
 
     function submitDeleteProfile(): void {
-        ProfilePickerController.deleteProfile(profilePickerViewRoot.pendingProfileId, editOwnerPinInput.text);
+        ProfilePickerController.deleteProfile(profilePickerViewRoot.pendingProfileId);
         const operationId = ProfilePickerController.lastSubmittedOperationId;
         if (operationId !== 0) {
             profilePickerViewRoot.activeManagerOperationId = operationId;
@@ -147,12 +154,12 @@ Rectangle {
             }
         }
 
-        function onManagerMessageChanged(): void {
-            if (ProfilePickerController.managerIsSuccess && (profilePickerViewRoot.mode === "create"
-                                                             || profilePickerViewRoot.mode === "edit")
-                    && profilePickerViewRoot.activeManagerOperationId !== 0
-                    && ProfilePickerController.managerMessageOperationId
-                    === profilePickerViewRoot.activeManagerOperationId) {
+        function onManagerOperationCompleted(operationId: double): void {
+            // The submitted operation's own success acknowledgment
+            // resets the matching form; a profiles snapshot alone
+            // (which arrives for many reasons) never signals success.
+            if (operationId !== 0 && operationId === profilePickerViewRoot.activeManagerOperationId && (
+                        profilePickerViewRoot.mode === "create" || profilePickerViewRoot.mode === "edit")) {
                 profilePickerViewRoot.resetToPick();
             }
         }
@@ -207,7 +214,7 @@ Rectangle {
                                 return qsTr("Enter PIN for %1").arg(profilePickerViewRoot.pendingProfileName);
                             }
                             if (profilePickerViewRoot.mode === "create") {
-                                return qsTr("Create Local Profile");
+                                return qsTr("Create Profile");
                             }
                             if (profilePickerViewRoot.mode === "edit") {
                                 return qsTr("Edit %1").arg(profilePickerViewRoot.pendingProfileName);
@@ -227,12 +234,12 @@ Rectangle {
                                 return qsTr("Enter this profile's PIN to continue");
                             }
                             if (profilePickerViewRoot.mode === "create") {
-                                return qsTr("Add a new local profile with optional parental controls");
+                                return qsTr("Add a profile to your Stremio account");
                             }
                             if (profilePickerViewRoot.mode === "edit") {
                                 return qsTr("Update profile details, PIN, or remove this profile");
                             }
-                            return qsTr("Choose a local profile to launch your session");
+                            return qsTr("Choose a profile on this account");
                         }
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
@@ -293,19 +300,26 @@ Rectangle {
                         required property string profileId
                         required property string name
                         required property string avatarLetter
-                        required property string role
                         required property bool hasPin
+                        required property bool canManageAddons
+                        required property bool locked
+                        required property int avatar
+                        required property string gravatar
+                        required property bool isMaster
+                        required property bool selected
 
                         width: 156
                         height: 126
                         focusPolicy: Qt.StrongFocus
                         Accessible.role: Accessible.Button
                         Accessible.name: profileTile.name
-                        Accessible.description: profileTile.hasPin ? qsTr("PIN protected") : profileTile.role
+                        Accessible.description: profileTile.hasPin ? qsTr("PIN protected") : profileTile.name
                         onClicked: {
                             ProfilePickerController.clearError();
                             ProfilePickerController.clearManagerMessage();
-                            if (profileTile.hasPin) {
+                            if (profileTile.selected) {
+                                ProfilePickerController.closePicker();
+                            } else if (profileTile.hasPin) {
                                 profilePickerViewRoot.pendingProfileId = profileTile.profileId;
                                 profilePickerViewRoot.pendingProfileName = profileTile.name;
                                 profilePickerViewRoot.enterMode("pin");
@@ -319,8 +333,7 @@ Rectangle {
                         background: Rectangle {
                             radius: Theme.radiusMd
                             color: profileTile.hovered ? Theme.surfaceHover : Theme.surface
-                            border.color: profileTile.visualFocus ? Theme.focusRingColor : (profileTile.profileId
-                                                                                            === ProfilePickerController.selectedProfileId
+                            border.color: profileTile.visualFocus ? Theme.focusRingColor : (profileTile.selected
                                                                                             ? Theme.accent :
                                                                                               Theme.border)
                             border.width: profileTile.visualFocus ? Theme.focusRingWidth : Theme.borderWidth
@@ -334,6 +347,7 @@ Rectangle {
 
                                 AppAvatar {
                                     Layout.alignment: Qt.AlignHCenter
+                                    avatarSource: profileTile.gravatar
                                     avatarLetter: profileTile.avatarLetter
                                     avatarSize: 52
                                 }
@@ -350,18 +364,40 @@ Rectangle {
                                     elide: Text.ElideRight
                                 }
 
-                                Text {
+                                RowLayout {
                                     Layout.alignment: Qt.AlignHCenter
-                                    text: profileTile.hasPin ? (profileTile.role + " • PIN") : profileTile.role
-                                    textFormat: Text.PlainText
-                                    color: Theme.textMuted
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontMicro
+                                    spacing: Theme.spaceXs
+
+                                    AppIcon {
+                                        visible: profileTile.hasPin && !profileTile.isMaster
+                                        iconName: "lock"
+                                        iconSize: 12
+                                        tintColor: Theme.textMuted
+                                    }
+
+                                    Text {
+                                        text: {
+                                            if (profileTile.isMaster) {
+                                                return qsTr("Master");
+                                            }
+                                            if (profileTile.locked) {
+                                                return qsTr("Locked");
+                                            }
+                                            if (profileTile.hasPin) {
+                                                return qsTr("PIN protected");
+                                            }
+                                            return profileTile.canManageAddons ? "" : qsTr("Add-ons locked");
+                                        }
+                                        textFormat: Text.PlainText
+                                        color: Theme.textMuted
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
+                                    }
                                 }
                             }
 
                             AppIconButton {
-                                visible: profilePickerViewRoot.canDismiss
+                                visible: ProfilePickerController.canManageProfiles
                                 anchors.top: parent.top
                                 anchors.right: parent.right
                                 iconName: "settings-outline"
@@ -372,15 +408,21 @@ Rectangle {
                                 onClicked: {
                                     ProfilePickerController.clearError();
                                     ProfilePickerController.clearManagerMessage();
+                                    ProfilePickerController.selectProfileForEdit(profileTile.profileId);
                                     profilePickerViewRoot.pendingProfileId = profileTile.profileId;
                                     profilePickerViewRoot.pendingProfileName = profileTile.name;
-                                    profilePickerViewRoot.pendingProfileRole = profileTile.role;
+                                    profilePickerViewRoot.pendingProfileAvatar = profileTile.avatar;
                                     profilePickerViewRoot.pendingProfileHasPin = profileTile.hasPin;
+                                    profilePickerViewRoot.pendingProfileCanManageAddons = profileTile.canManageAddons;
+                                    profilePickerViewRoot.pendingProfileIsMaster = profileTile.isMaster;
                                     editNameInput.text = profileTile.name;
-                                    editRoleCombo.currentIndex = profilePickerViewRoot.roleIndex(profileTile.role);
+                                    profilePickerViewRoot.editAvatarIndex = Math.max(0, Math.min(7,
+                                                                                                 profileTile.avatar));
+
+
+                                    editCanManageCheck.checked = profileTile.canManageAddons;
                                     editNewPinInput.clearInput();
-                                    editOwnerPinInput.clearInput();
-                                    editClearPinCheck.checked = false;
+                                    editRemovePinCheck.checked = false;
                                     profilePickerViewRoot.enterMode("edit");
                                     editNameInput.forceInputFocus();
                                 }
@@ -390,7 +432,9 @@ Rectangle {
                 }
 
                 AppButton {
-                    visible: profilePickerViewRoot.canDismiss
+                    visible: ProfilePickerController.canManageProfiles && (ProfilePickerController.maxProfiles === 0
+                                                                           || ProfilePickerController.profiles.count
+                                                                           < ProfilePickerController.maxProfiles)
                     Layout.fillWidth: true
                     variant: "secondary"
                     iconName: "add-to-library"
@@ -400,8 +444,9 @@ Rectangle {
                         ProfilePickerController.clearManagerMessage();
                         createNameInput.clearInput();
                         createPinInput.clearInput();
-                        createOwnerPinInput.clearInput();
-                        createRoleCombo.currentIndex = 0;
+                        createCloneAddonsCheck.checked = true;
+                        createCanManageCheck.checked = true;
+                        profilePickerViewRoot.createAvatarIndex = 0;
                         profilePickerViewRoot.enterMode("create");
                         createNameInput.forceInputFocus();
                     }
@@ -462,46 +507,88 @@ Rectangle {
                     placeholderText: qsTr("e.g. Kids, Guest, Living Room")
                 }
 
+                AppTextField {
+                    id: createPinInput
+
+                    Layout.fillWidth: true
+                    label: qsTr("Profile PIN (optional)")
+                    placeholderText: qsTr("Leave blank for no PIN")
+                    isPassword: true
+                }
+
+                AppCheckBox {
+                    id: createCanManageCheck
+
+                    Layout.fillWidth: true
+                    text: qsTr("Can manage add-ons")
+                    checked: true
+                }
+
+                AppCheckBox {
+                    id: createCloneAddonsCheck
+
+                    Layout.fillWidth: true
+                    text: qsTr("Start with a copy of my add-ons")
+                    checked: true
+                }
+
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: Theme.spaceXs
 
                     Text {
-                        id: createRoleLabel
-
-                        text: qsTr("Role")
+                        text: qsTr("Avatar")
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontCaption
                         font.weight: Font.Medium
                     }
 
-                    AppComboBox {
-                        id: createRoleCombo
-
+                    RowLayout {
                         Layout.fillWidth: true
-                        model: profilePickerViewRoot.roleOptions
-                        Accessible.labelledBy: createRoleLabel
+                        spacing: Theme.spaceSm
+
+                        Repeater {
+                            model: profilePickerViewRoot.avatarColors.length
+
+                            delegate: T.Button {
+                                id: createAvatarSwatch
+
+                                required property int index
+
+                                implicitWidth: 36
+                                implicitHeight: 36
+                                padding: 0
+                                checkable: true
+                                checked: index === profilePickerViewRoot.createAvatarIndex
+                                focusPolicy: Qt.StrongFocus
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Avatar preset %1").arg(index + 1)
+                                onClicked: profilePickerViewRoot.createAvatarIndex = index
+
+                                background: Rectangle {
+                                    radius: createAvatarSwatch.height / 2
+                                    color: profilePickerViewRoot.avatarColors[createAvatarSwatch.index]
+                                    border.color: createAvatarSwatch.visualFocus ? Theme.focusRingColor : (
+                                                                                       createAvatarSwatch.checked
+                                                                                       ? Theme.textPrimary :
+                                                                                         "transparent")
+                                    border.width: createAvatarSwatch.visualFocus ? Theme.focusRingWidth :
+                                                                                   Theme.borderWidth
+                                }
+
+                                contentItem: Item {
+                                    AppIcon {
+                                        anchors.centerIn: parent
+                                        visible: createAvatarSwatch.checked
+                                        iconName: "checkmark"
+                                        iconSize: 16
+                                        tintColor: Theme.textOnAccent
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-
-                AppTextField {
-                    id: createPinInput
-
-                    Layout.fillWidth: true
-                    label: qsTr("Profile PIN (optional, 4-12 digits)")
-                    placeholderText: qsTr("Leave blank for no PIN")
-                    isPassword: true
-                }
-
-                AppTextField {
-                    id: createOwnerPinInput
-
-                    Layout.fillWidth: true
-                    label: qsTr("Owner PIN (required to authorize)")
-                    placeholderText: qsTr("Enter Owner PIN")
-                    isPassword: true
-                    onSubmitted: profilePickerViewRoot.submitCreateProfile()
                 }
 
                 RowLayout {
@@ -541,55 +628,88 @@ Rectangle {
                     placeholderText: qsTr("Profile name")
                 }
 
+                AppTextField {
+                    id: editNewPinInput
+
+                    Layout.fillWidth: true
+                    label: qsTr("New PIN (optional)")
+                    placeholderText: qsTr("Leave blank to keep existing PIN")
+                    isPassword: true
+                    enabled: !editRemovePinCheck.checked
+                }
+
+                AppCheckBox {
+                    id: editRemovePinCheck
+
+                    visible: profilePickerViewRoot.pendingProfileHasPin && !profilePickerViewRoot.pendingProfileIsMaster
+                    Layout.fillWidth: true
+                    text: qsTr("Remove PIN")
+                }
+
+                AppCheckBox {
+                    id: editCanManageCheck
+
+                    Layout.fillWidth: true
+                    text: qsTr("Can manage add-ons")
+                }
+
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: Theme.spaceXs
 
                     Text {
-                        id: editRoleLabel
-
-                        text: qsTr("Role")
+                        text: qsTr("Avatar")
                         color: Theme.textSecondary
                         font.family: Theme.fontFamily
                         font.pixelSize: Theme.fontCaption
                         font.weight: Font.Medium
                     }
 
-                    AppComboBox {
-                        id: editRoleCombo
-
+                    RowLayout {
                         Layout.fillWidth: true
-                        model: profilePickerViewRoot.roleOptions
-                        Accessible.labelledBy: editRoleLabel
+                        spacing: Theme.spaceSm
+
+                        Repeater {
+                            model: profilePickerViewRoot.avatarColors.length
+
+                            delegate: T.Button {
+                                id: editAvatarSwatch
+
+                                required property int index
+
+                                implicitWidth: 36
+                                implicitHeight: 36
+                                padding: 0
+                                checkable: true
+                                checked: index === profilePickerViewRoot.editAvatarIndex
+                                focusPolicy: Qt.StrongFocus
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Avatar preset %1").arg(index + 1)
+                                onClicked: profilePickerViewRoot.editAvatarIndex = index
+
+                                background: Rectangle {
+                                    radius: editAvatarSwatch.height / 2
+                                    color: profilePickerViewRoot.avatarColors[editAvatarSwatch.index]
+                                    border.color: editAvatarSwatch.visualFocus ? Theme.focusRingColor : (
+                                                                                     editAvatarSwatch.checked
+                                                                                     ? Theme.textPrimary :
+                                                                                       "transparent")
+                                    border.width: editAvatarSwatch.visualFocus ? Theme.focusRingWidth :
+                                                                                 Theme.borderWidth
+                                }
+
+                                contentItem: Item {
+                                    AppIcon {
+                                        anchors.centerIn: parent
+                                        visible: editAvatarSwatch.checked
+                                        iconName: "checkmark"
+                                        iconSize: 16
+                                        tintColor: Theme.textOnAccent
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-
-                AppTextField {
-                    id: editNewPinInput
-
-                    Layout.fillWidth: true
-                    label: qsTr("New PIN (optional, 4-12 digits)")
-                    placeholderText: qsTr("Leave blank to keep existing PIN")
-                    isPassword: true
-                    inputEnabled: !editClearPinCheck.checked
-                }
-
-                AppCheckBox {
-                    id: editClearPinCheck
-
-                    visible: profilePickerViewRoot.pendingProfileHasPin
-                    Layout.fillWidth: true
-                    text: qsTr("Remove existing profile PIN")
-                }
-
-                AppTextField {
-                    id: editOwnerPinInput
-
-                    Layout.fillWidth: true
-                    label: qsTr("Owner PIN (required to save or delete)")
-                    placeholderText: qsTr("Enter Owner PIN")
-                    isPassword: true
-                    onSubmitted: profilePickerViewRoot.submitUpdateProfile()
                 }
 
                 RowLayout {
@@ -607,7 +727,8 @@ Rectangle {
                     }
 
                     AppButton {
-                        visible: profilePickerViewRoot.pendingProfileId !== ProfilePickerController.selectedProfileId
+                        visible: !profilePickerViewRoot.pendingProfileIsMaster
+                                 && profilePickerViewRoot.pendingProfileId !== ProfilePickerController.selectedProfileId
                         Layout.fillWidth: true
                         variant: "danger"
                         text: qsTr("Delete")

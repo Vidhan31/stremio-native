@@ -34,6 +34,9 @@ class AddonsController final : public QObject {
     Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchQueryChanged FINAL)
     Q_PROPERTY(bool hasNextPage READ hasNextPage NOTIFY addonsChanged FINAL)
     Q_PROPERTY(bool canReorder READ canReorder NOTIFY addonsChanged FINAL)
+    Q_PROPERTY(bool addonsLocked READ addonsLocked NOTIFY addonsChanged FINAL)
+    Q_PROPERTY(bool canManageAddons READ canManageAddons NOTIFY addonsChanged FINAL)
+    Q_PROPERTY(bool canMutateAddons READ canMutateAddons NOTIFY addonsChanged FINAL)
     Q_PROPERTY(bool communityLoading READ communityLoading NOTIFY communityStateChanged FINAL)
     Q_PROPERTY(bool communityAvailable READ communityAvailable NOTIFY communityStateChanged FINAL)
     Q_PROPERTY(QString communityError READ communityError NOTIFY communityStateChanged FINAL)
@@ -71,6 +74,9 @@ public:
     QString searchQuery() const;
     bool hasNextPage() const;
     bool canReorder() const;
+    bool addonsLocked() const;
+    bool canManageAddons() const;
+    bool canMutateAddons() const;
     bool communityLoading() const;
     bool communityAvailable() const;
     QString communityError() const;
@@ -132,6 +138,8 @@ private:
     void handleCommunityAddonsUnavailable(const QString& message, std::uint64_t revision);
     void handleCommunityAdultUnlocked();
     void handleProfileSwitchedCleanup();
+    void handleLoggedOut();
+    void handleAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
 
     void rebuildVisibleItems();
     void triggerCommunityFetch();
@@ -146,6 +154,9 @@ private:
     QString m_activeType = QStringLiteral("All");
     QString m_activeCommunitySort = QStringLiteral("Rising");
     QString m_searchQuery;
+
+    bool m_addonsLocked = false;
+    bool m_canManageAddons = true;
 
     QVector<AddonItemEntry> m_syncedItems;
     QSet<QString> m_installedTransportUrls;

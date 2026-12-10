@@ -53,7 +53,6 @@ use crate::{
     local_library::LocalLibraryController,
     lock_handler,
     media_session::MediaSession,
-    metadata_enrichment,
     models::{
         self,
         addons::AddonsController,
@@ -69,12 +68,9 @@ use crate::{
     navigation::{NavigationController, NavigationIntent, Tab},
     network_tools, paths,
     playback::PlaybackSelections,
-    profiles, secure_settings,
+    profile_scope, secure_settings,
     single_instance::AppCommand,
-    ui::{
-        PlayerOpeningView, ProfileItemView, StartupConfigView, ThemeAppearanceUpdate, UiEvent,
-        UiHandle,
-    },
+    ui::{PlayerOpeningView, StartupConfigView, ThemeAppearanceUpdate, UiEvent, UiHandle},
     ui_state::AppUiState,
     updater::{self, InstallerRequest, UpdaterHandle},
 };
@@ -99,13 +95,9 @@ pub struct SessionStartOptions {
     pub ui_state: Arc<AppUiState>,
     pub initial_command: Option<AppCommand>,
     pub commands: tokio::sync::mpsc::UnboundedReceiver<AppCommand>,
-    pub profile_selection_rx: tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
     pub media_session: Arc<MediaSession>,
     pub updater_installer_request: InstallerRequest,
 }
-
-static PENDING_CREDENTIAL_RETRY_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 #[expect(
     clippy::as_conversions,
@@ -126,611 +118,6 @@ fn format_bandwidth_mbps(bytes_per_second: u64) -> String {
     format!("{:.1}", bytes_per_second as f64 * 8.0 / 1_000_000.0)
 }
 
-async fn run_pending_credential_delete_retry_loop() {
-    for delay_secs in [15_u64, 30, 60, 120] {
-        tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-        if !core_env::flush_pending_credential_deletes().await {
-            return;
-        }
-    }
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-        if !core_env::flush_pending_credential_deletes().await {
-            return;
-        }
-    }
-}
-
-fn schedule_pending_credential_delete_retry() {
-    if PENDING_CREDENTIAL_RETRY_ACTIVE
-        .compare_exchange(
-            false,
-            true,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-        )
-        .is_err()
-    {
-        return;
-    }
-    tokio::spawn(async {
-        struct ResetGuard;
-        impl Drop for ResetGuard {
-            fn drop(&mut self) {
-                PENDING_CREDENTIAL_RETRY_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-        let reset = ResetGuard;
-        run_pending_credential_delete_retry_loop().await;
-        drop(reset);
-        if core_env::has_pending_credential_deletes().await {
-            schedule_pending_credential_delete_retry();
-        }
-    });
-}
-
-fn maybe_flush_pending_credential_deletes() {
-    if PENDING_CREDENTIAL_RETRY_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
-        tokio::spawn(async {
-            let _ = core_env::flush_pending_credential_deletes().await;
-        });
-    }
-}
-
-/// Controller for creating, deleting, and live-switching local profiles.
-#[derive(Clone)]
-pub struct ProfileController {
-    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-    playback_selections: Arc<PlaybackSelections>,
-    navigation: NavigationController,
-    download_manager: Arc<DownloadManager>,
-    community_addons: CommunityAddonsController,
-    ui: UiHandle,
-    ui_state: Arc<AppUiState>,
-    limiter: Arc<profiles::PinAttemptLimiter>,
-    pending_confirmation: Arc<Mutex<Option<String>>>,
-    switch_lock: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl ProfileController {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "profile switching is one ordered workflow spanning authorization, persistence, runtime replacement, and UI projection"
-    )]
-    #[expect(
-        clippy::single_match_else,
-        reason = "the token and tokenless arms dispatch different core actions in one ordered workflow"
-    )]
-    pub fn select_profile(&self, profile_id: &str, pin: &str) {
-        let Ok(target_id) = profiles::ProfileId::parse(profile_id.to_owned()) else {
-            return;
-        };
-        let target_id_string = target_id.as_str().to_owned();
-        if self.navigation.is_player_visible() {
-            let mut pending = self
-                .pending_confirmation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if pending.as_deref() != Some(target_id.as_str()) {
-                *pending = Some(target_id_string);
-                self.ui.emit(UiEvent::ProfilePickerState {
-                    open: true,
-                    error: "Playback will stop. Select this profile again to confirm.".to_owned(),
-                });
-                return;
-            }
-            *pending = None;
-        }
-
-        let runtime = Arc::clone(&self.runtime);
-        let playback_selections = Arc::clone(&self.playback_selections);
-        let navigation = self.navigation.clone();
-        let download_manager = Arc::clone(&self.download_manager);
-        let community_addons = self.community_addons.clone();
-        let limiter = Arc::clone(&self.limiter);
-        let ui = self.ui.clone();
-        let ui_state = Arc::clone(&self.ui_state);
-        let switch_lock = Arc::clone(&self.switch_lock);
-        let pin = pin.to_owned();
-
-        tokio::spawn(async move {
-            let _switch_guard = switch_lock.lock().await;
-            // Generation this selection armed (if it got that far):
-            // the failure path below may only release its own barrier,
-            // never a still-running earlier switch's.
-            let mut armed_generation: Option<u64> = None;
-            let result = async {
-                let previous_id = profiles::active_profile_id().await?;
-                if previous_id == target_id
-                    && !ui_state.failed_profile_restore_matches(
-                        target_id.as_str(),
-                        ui_state.profile_generation(),
-                    )
-                {
-                    return Ok::<_, anyhow::Error>((previous_id, None, None, 0, false));
-                }
-                // (When a failed restore for this already-persisted
-                // profile is still owed, fall through: the normal
-                // switch path re-prepares its secrets/scope and
-                // reconciles instead of no-oping.)
-                let all_profiles = profiles::list_profiles().await?;
-                let target = all_profiles
-                    .iter()
-                    .find(|profile| profile.id == target_id)
-                    .ok_or(profiles::ProfileError::NotFound)?;
-                if target.has_pin {
-                    profiles::verify_pin(&target_id, &pin, &limiter).await?;
-                }
-                let target_core_profile = core_env::load_profile_scope(target_id.as_str())
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?
-                    .unwrap_or_default();
-                let prepared_secure = secure_settings::prepare_profile(target_id.as_str(), None)
-                    .await
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                // Arm the refresh barrier before the persisted
-                // selection and storage scope change: from here until
-                // the target account is installed (or rollback
-                // finishes) a manual refresh must not dispatch against
-                // the still-installed outgoing account, because its
-                // storage writes would resolve under the target scope.
-                let generation = ui_state.arm_switch_barrier();
-                armed_generation = Some(generation);
-                profiles::set_active_profile(&target_id).await?;
-                // The persisted selection committed: this successor
-                // now owns the switch barrier and the predecessor
-                // arm snapshot is no longer restorable.
-                ui_state.commit_switch_arm(generation);
-                // Secrets commit + scope write under the transition
-                // lock, serialized against failed-switch rollback.
-                ui_state.commit_prepared_profile_scope(prepared_secure, target_id.as_str());
-                if let Err(error) = download_manager.pause_profile(previous_id.as_str()).await {
-                    tracing::warn!(%error, "could not pause every previous-profile download");
-                }
-                let token = target_core_profile.auth_key().cloned();
-                let switch_uid = target_core_profile.uid();
-                Ok((previous_id, token, switch_uid, generation, true))
-            }
-            .await;
-
-            match result {
-                Ok((_previous_id, _token, _target_uid, _generation, false)) => {
-                    ui.emit(UiEvent::ProfilePickerState {
-                        open: false,
-                        error: String::new(),
-                    });
-                }
-                Ok((previous_id, token, switch_uid, generation, true)) => {
-                    playback_selections.clear();
-                    metadata_enrichment::clear();
-                    community_addons.reset_for_profile_switch();
-                    crate::models::addons::clear_pending_order();
-                    let ranking_mode_str = profiles::setting(&target_id, "stream-ranking-mode")
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| "Smart".to_owned());
-                    let ranking_mode = match ranking_mode_str.as_str() {
-                        "Quality" => stream_ranking::RankingMode::Quality,
-                        "Smallest" => stream_ranking::RankingMode::Smallest,
-                        "Seeders" => stream_ranking::RankingMode::Seeders,
-                        "Original" => stream_ranking::RankingMode::Original,
-                        _ => stream_ranking::RankingMode::Smart,
-                    };
-                    playback_selections.set_ranking_mode(ranking_mode);
-                    let show_filtered = matches!(
-                        profiles::setting(&target_id, "stream-show-filtered").await,
-                        Ok(Some(value)) if value == "true"
-                    );
-                    playback_selections.set_show_filtered(show_filtered);
-                    ui.emit(UiEvent::RankingSettings {
-                        mode: ranking_mode_str,
-                        show_filtered,
-                    });
-                    models::calendar::clear_sync_state();
-                    models::board::clear_sync_state();
-                    ui_state.set_guest_mode(false);
-                    // The generation was already advanced and the
-                    // projection barrier armed before the persisted
-                    // selection/scope change (see `arm_switch_barrier`
-                    // above), so a queued pre-switch model update in
-                    // between cannot cache the old profile's auth under
-                    // the new generation. Cancelling the auth attempt
-                    // now keeps its barrier held until it settles.
-                    let cancelled_auth = ui_state.cancel_auth_attempt();
-                    ui_state.begin_profile_addons_sync();
-                    ui.emit(UiEvent::ProfileSwitchedCleanup);
-                    let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
-                    ui.emit(UiEvent::NavigationChanged(transition.after));
-
-                    ui.emit(UiEvent::ProfilePickerState {
-                        open: false,
-                        error: String::new(),
-                    });
-                    let has_token = token.is_some();
-                    if has_token {
-                        // The previous account is still installed until the pull
-                        // finishes; defer library/notification sync and the
-                        // add-on pull until then (see the UserPulledFromAPI
-                        // handling in the event loop), so neither reads the
-                        // outgoing account's key under the new local scope.
-                        ui_state.begin_post_user_pull_sync(
-                            generation,
-                            switch_uid,
-                            Some(previous_id.as_str().to_owned()),
-                        );
-                    }
-                    let mut tokenless_addon_ready = false;
-                    match token {
-                        Some(token) => {
-                            // Serialize behind any in-flight user pull (e.g. a
-                            // refresh started before the switch): core reports
-                            // no request identity on completion, so the queued
-                            // pull is dispatched by the event loop only once
-                            // the in-flight completion has been consumed.
-                            let dispatch_runtime = Arc::clone(&runtime);
-                            let dispatch_token = token.clone();
-                            ui_state.claim_switch_user_pull_and_dispatch(
-                                token,
-                                generation,
-                                target_id.as_str(),
-                                move || {
-                                    dispatch_runtime.dispatch(RuntimeAction {
-                                        field: None,
-                                        action: Action::Ctx(ActionCtx::PullUserFromAPI {
-                                            token: Some(dispatch_token),
-                                        }),
-                                    });
-                                },
-                            );
-                        }
-                        None => {
-                            // Retire the superseded switch ticket as this
-                            // tokenless selection starts: no token pull
-                            // will resolve it, and the generation check
-                            // inside keeps a newer switch's ticket safe.
-                            ui_state.begin_tokenless_profile_selection(target_id.as_str());
-                            // A cancelled login still running in core must
-                            // settle before the logout: dispatching Logout
-                            // now would suppress its completion and let a
-                            // later identical retry be completed by the old
-                            // attempt. Registration is atomic against the
-                            // attempt's settlement — if it already settled
-                            // after the cancel above, deferring would strand
-                            // a flag no completion consumes, so dispatch the
-                            // guest logout immediately instead, unless the
-                            // settle handler already dispatched one.
-                            // The guest logout is owned as pending
-                            // state, dispatched only when no switch
-                            // pull is in flight and no cancelled login
-                            // is running: core would otherwise accept
-                            // a superseded explicit-token pull's result
-                            // after the logout and install that account
-                            // under the guest scope. The pull-completion
-                            // and auth-settle handlers dispatch it (and
-                            // the add-on pull below) when it becomes
-                            // ready.
-                            ui_state.store_pending_guest_logout(generation);
-                            let tokenless_logout_deferred = cancelled_auth.is_some()
-                                && ui_state.defer_logout_until_auth_settles();
-                            if tokenless_logout_deferred {
-                                // The settle handler dispatches the
-                                // (local-only) guest logout and then
-                                // claims/dispatches the add-on pull.
-                            } else if ui_state.take_logout_dispatched_on_auth_settle(generation) {
-                                // Only a logout dispatched for this
-                                // selection's generation satisfies it.
-                                ui_state.clear_pending_guest_logout_for(generation);
-                                tokenless_addon_ready = true;
-                            } else {
-                                let dispatch_runtime = Arc::clone(&runtime);
-                                let dispatch_ui_state = Arc::clone(&ui_state);
-                                tokenless_addon_ready = ui_state
-                                    .dispatch_pending_guest_logout_if_ready(move || {
-                                        crate::event_loop::dispatch_local_guest_logout(
-                                            &dispatch_runtime,
-                                        );
-                                        dispatch_ui_state
-                                            .note_logout_dispatched_on_auth_settle(generation);
-                                    });
-                            }
-                        }
-                    }
-                    if !has_token && tokenless_addon_ready {
-                        // The guest logout was dispatched first (here
-                        // or by the cancelled attempt's settle
-                        // handler), so core installs the default
-                        // profile before processing this pull; its
-                        // completion settles the add-on loading state.
-                        // When the logout is not ready yet, the pull
-                        // is neither claimed nor queued here: the
-                        // obligation stays with the pending guest
-                        // logout, whose dispatch sites claim/dispatch
-                        // it once the guest profile is installed.
-                        if ui_state.arm_profile_addons_pull(None) {
-                            runtime.dispatch(RuntimeAction {
-                                field: Some(AppModelField::Ctx),
-                                action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
-                            });
-                        }
-                    }
-                    trigger_initial_load(&runtime);
-                    ui_state.set_addon_details_open(false);
-                    refresh_profile_projection(&ui, None).await;
-
-                    let _ = download_manager.resume_profile(target_id.as_str()).await;
-                    downloads::project_active_profile(ui.clone()).await;
-                    refresh_integration_projection(&ui, &target_id, None).await;
-                    load_profile_customization(&ui, &target_id).await;
-                    maybe_flush_pending_credential_deletes();
-                }
-                Err(error) => {
-                    // Release only the barrier this selection armed,
-                    // and only if it armed one: failing before arming
-                    // (e.g. a wrong PIN for a later profile) must not
-                    // clear an earlier switch's still-active barrier.
-                    if let Some(generation) = armed_generation
-                        && !ui_state.rollback_failed_switch_arm(generation)
-                    {
-                        // Already committed (or superseded): fall back
-                        // to releasing only this generation's marker.
-                        ui_state.release_switch_pending_for(generation);
-                        ui_state.end_auth_projection_barrier_for(generation);
-                    }
-                    ui.emit(UiEvent::ProfilePickerState {
-                        open: true,
-                        error: error.to_string(),
-                    });
-                }
-            }
-        });
-    }
-
-    pub fn open_picker(&self) {
-        let ui = self.ui.clone();
-        tokio::spawn(async move {
-            refresh_profile_projection(&ui, None).await;
-            ui.emit(UiEvent::ProfilePickerState {
-                open: true,
-                error: String::new(),
-            });
-        });
-    }
-
-    pub fn close_picker(&self) {
-        self.ui.emit(UiEvent::ProfilePickerState {
-            open: false,
-            error: String::new(),
-        });
-    }
-
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "clear_pin mirrors a distinct checkbox in the legacy profile editor API"
-    )]
-    pub fn update_profile(
-        &self,
-        profile_id: &str,
-        name: &str,
-        role: &str,
-        new_pin: &str,
-        clear_pin: bool,
-        owner_pin: &str,
-    ) {
-        let limiter = Arc::clone(&self.limiter);
-        let ui = self.ui.clone();
-        let profile_id = profile_id.to_owned();
-        let name = name.to_owned();
-        let new_pin = new_pin.to_owned();
-        let owner_pin = owner_pin.to_owned();
-        let role = role.to_owned();
-        tokio::spawn(async move {
-            let result: Result<(), profiles::ProfileError> = async {
-                let profile_id = profiles::ProfileId::parse(profile_id)?;
-                let role = match role.as_str() {
-                    "Owner" => profiles::ProfileRole::Owner,
-                    "Kids" => profiles::ProfileRole::Kids,
-                    "Standard" => profiles::ProfileRole::Standard,
-                    _ => return Err(profiles::ProfileError::InvalidRole),
-                };
-                let pin_update = if clear_pin {
-                    profiles::ProfilePinUpdate::Clear
-                } else if !new_pin.is_empty() {
-                    profiles::ProfilePinUpdate::Set(&new_pin)
-                } else {
-                    profiles::ProfilePinUpdate::Keep
-                };
-                profiles::validate_profile_edit(&name, pin_update)?;
-                // Deferred enrollment: if no owner has a PIN yet, the
-                // supplied PIN becomes the enrollment candidate, but
-                // it is committed only after the edit succeeds — a
-                // rejected edit (e.g. demoting the last owner) must
-                // not leave a newly enrolled PIN behind.
-                let authorization =
-                    profiles::authorize_owner_pin_deferred(&owner_pin, &limiter).await?;
-                // The edit and any first-time owner PIN enrollment
-                // commit in one transaction: success is reported only
-                // after both writes commit, and a failure of either
-                // leaves both unchanged.
-                let enroll_pin = match &authorization {
-                    profiles::OwnerPinAuthorization::Enroll(_) => Some(owner_pin.as_str()),
-                    profiles::OwnerPinAuthorization::Verified(_) => None,
-                };
-                profiles::update_profile_with_pin_and_owner_enrollment(
-                    &profile_id,
-                    &name,
-                    role,
-                    None,
-                    pin_update,
-                    enroll_pin,
-                )
-                .await?;
-                Ok(())
-            }
-            .await;
-            match result {
-                Ok(()) => refresh_profile_projection(&ui, Some("Profile updated".to_owned())).await,
-                Err(error) => ui.emit(UiEvent::ProfileManagerError(error.to_string())),
-            }
-        });
-    }
-
-    pub fn create_profile(&self, name: &str, role: &str, profile_pin: &str, owner_pin: &str) {
-        let limiter = Arc::clone(&self.limiter);
-        let ui = self.ui.clone();
-        let name = name.to_owned();
-        let profile_pin = profile_pin.to_owned();
-        let owner_pin = owner_pin.to_owned();
-        let role = match role {
-            "Owner" => profiles::ProfileRole::Owner,
-            "Kids" => profiles::ProfileRole::Kids,
-            _ => profiles::ProfileRole::Standard,
-        };
-        tokio::spawn(async move {
-            let result: Result<(), profiles::ProfileError> = async {
-                profiles::authorize_owner_pin(&owner_pin, &limiter).await?;
-                let profile = profiles::create_profile(&name, role, None).await?;
-                if !profile_pin.is_empty()
-                    && let Err(error) = profiles::set_pin(&profile.id, &profile_pin).await
-                {
-                    let _ = profiles::delete_profile(&profile.id).await;
-                    return Err(error);
-                }
-                Ok(())
-            }
-            .await;
-            match result {
-                Ok(()) => refresh_profile_projection(&ui, Some("Profile created".to_owned())).await,
-                Err(error) => ui.emit(UiEvent::ProfileManagerError(error.to_string())),
-            }
-        });
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "profile deletion coordinates authorization, cleanup, runtime state, and UI projection"
-    )]
-    pub fn delete_profile(&self, profile_id: &str, owner_pin: &str) {
-        let limiter = Arc::clone(&self.limiter);
-        let ui = self.ui.clone();
-        let profile_id = profile_id.to_owned();
-        let owner_pin = owner_pin.to_owned();
-        tokio::spawn(async move {
-            let result: Result<bool, profiles::ProfileError> = async {
-                profiles::authorize_owner_pin(&owner_pin, &limiter).await?;
-                let profile_id = profiles::ProfileId::parse(profile_id)?;
-                if profiles::active_profile_id().await? == profile_id {
-                    return Err(profiles::ProfileError::ActiveProfile);
-                }
-                let all_profiles = profiles::list_profiles().await?;
-                let target = all_profiles
-                    .iter()
-                    .find(|profile| profile.id == profile_id)
-                    .ok_or(profiles::ProfileError::NotFound)?;
-                if target.role == profiles::ProfileRole::Owner
-                    && all_profiles
-                        .iter()
-                        .filter(|profile| profile.role == profiles::ProfileRole::Owner)
-                        .count()
-                        <= 1
-                {
-                    return Err(profiles::ProfileError::LastOwner);
-                }
-                let _delete_guard = core_env::profile_delete_lock().lock().await;
-                let integration_refs = integrations::profile_credential_refs(profile_id.as_str())
-                    .await
-                    .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                let tidb_ref = secure_settings::tidb_reference(profile_id.as_str())
-                    .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                let mut extra_refs = integration_refs.clone();
-                extra_refs.push(tidb_ref.clone());
-                let newly_queued =
-                    core_env::queue_profile_credential_delete(profile_id.as_str(), &extra_refs)
-                        .await
-                        .map_err(|error| profiles::ProfileError::Database(error.to_string()))?;
-                if let Err(error) = profiles::delete_profile(&profile_id).await {
-                    if newly_queued {
-                        let _ =
-                            core_env::dequeue_profile_credential_delete(profile_id.as_str()).await;
-                    }
-                    return Err(error);
-                }
-                let mut cleanup_incomplete = false;
-                if let Err(error) =
-                    secure_settings::delete_profile_credentials(profile_id.as_str()).await
-                {
-                    tracing::warn!(
-                        %error,
-                        profile_id = profile_id.as_str(),
-                        "failed to remove secure settings credentials after deleting profile"
-                    );
-                    cleanup_incomplete = true;
-                } else if let Err(error) = core_env::resolve_pending_credential_refs(
-                    profile_id.as_str(),
-                    std::slice::from_ref(&tidb_ref),
-                )
-                .await
-                {
-                    tracing::warn!(
-                        %error,
-                        profile_id = profile_id.as_str(),
-                        "failed to clear pending secure settings credential cleanup record after deleting profile"
-                    );
-                    cleanup_incomplete = true;
-                }
-                if let Err(error) = integrations::delete_credential_refs(&integration_refs).await {
-                    tracing::warn!(
-                        %error,
-                        profile_id = profile_id.as_str(),
-                        "failed to remove integration credentials after deleting profile"
-                    );
-                    cleanup_incomplete = true;
-                } else if !integration_refs.is_empty()
-                    && let Err(error) = core_env::resolve_pending_credential_refs(
-                        profile_id.as_str(),
-                        &integration_refs,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            %error,
-                            profile_id = profile_id.as_str(),
-                            "failed to clear pending integration credential cleanup records after deleting profile"
-                        );
-                        cleanup_incomplete = true;
-                    }
-                if let Err(error) = core_env::delete_profile_credential(profile_id.as_str()).await {
-                    tracing::warn!(
-                        %error,
-                        profile_id = profile_id.as_str(),
-                        "failed to remove account credential after deleting profile"
-                    );
-                    cleanup_incomplete = true;
-                }
-                Ok(cleanup_incomplete)
-            }
-            .await;
-            match result {
-                Ok(false) => {
-                    refresh_profile_projection(&ui, Some("Profile deleted".to_owned())).await;
-                }
-                Ok(true) => {
-                    schedule_pending_credential_delete_retry();
-                    refresh_profile_projection(
-                        &ui,
-                        Some(
-                            "Profile deleted, but account and integration credential cleanup is pending until the credential vault is available."
-                                .to_owned(),
-                        ),
-                    )
-                    .await;
-                }
-                Err(error) => ui.emit(UiEvent::ProfileManagerError(error.to_string())),
-            }
-        });
-    }
-}
-
 /// Controller for configuring and disconnecting debrid, metadata, and webhook providers.
 #[derive(Clone)]
 pub struct IntegrationController {
@@ -746,7 +133,7 @@ impl IntegrationController {
         let chat_id = chat_id.to_owned();
         tokio::spawn(async move {
             let result = async {
-                let profile = profiles::active_profile_id().await?;
+                let profile = profile_scope::active_scope().await?;
                 let status = match provider.as_str() {
                     "Real-Debrid" => format_debrid_status(
                         integrations::configure_debrid(
@@ -833,7 +220,6 @@ impl IntegrationController {
             .await;
             match result {
                 Ok((profile, status)) => {
-                    maybe_flush_pending_credential_deletes();
                     refresh_integration_projection(&ui, &profile, Some(status)).await;
                 }
                 Err(error) => ui.emit(UiEvent::IntegrationsStatus(error.to_string())),
@@ -846,7 +232,7 @@ impl IntegrationController {
         let provider = provider.to_owned();
         tokio::spawn(async move {
             let result = async {
-                let profile = profiles::active_profile_id().await?;
+                let profile = profile_scope::active_scope().await?;
                 match provider.as_str() {
                     "Real-Debrid" => {
                         integrations::disconnect_debrid(
@@ -911,7 +297,6 @@ impl IntegrationController {
             .await;
             match result {
                 Ok(profile) => {
-                    maybe_flush_pending_credential_deletes();
                     refresh_integration_projection(
                         &ui,
                         &profile,
@@ -1002,10 +387,8 @@ impl OperationsController {
                     emit_operations_status(
                         &ui,
                         format!(
-                            "Validated restore preview · {} profiles · {} downloads · {} local items",
-                            preview.profile_count,
-                            preview.download_count,
-                            preview.local_media_count
+                            "Validated restore preview · {} downloads · {} local items",
+                            preview.download_count, preview.local_media_count
                         ),
                         true,
                     );
@@ -1047,32 +430,74 @@ impl OperationsController {
                 } else {
                     None
                 };
+                // The archived signed-in profile row may only replace
+                // the current one together with the vault credentials
+                // for the slots it actually uses (a master-account
+                // row needs no master-key credential); session
+                // credentials are restored only together with it.
+                let legacy_profile_id = preview.legacy_profile_id.clone();
+                let restore_session_profile = secrets.as_ref().is_some_and(|entries| {
+                    integrations::secret_entries_satisfy_archived_profile(
+                        entries,
+                        preview.session_auth_vaulted,
+                        preview.session_master_vaulted,
+                        legacy_profile_id.as_deref(),
+                    )
+                });
                 let safety = paths::get().root().join("backups").join(format!(
                     "pre-restore-{}.zip",
                     chrono::Utc::now().format("%Y%m%d-%H%M%S")
                 ));
-                backup::create_backup(&safety, None).await?;
-                let restored = backup::restore(&path, &expected_checksum).await?;
-                if let Some(secrets) = secrets
-                    && let Err(error) = integrations::restore_secrets(secrets).await
-                {
+                let safety_manifest = backup::create_backup(&safety, None).await?;
+                // Snapshot the current vault entries before touching
+                // anything, so a credential restore failure can roll
+                // both the database and the vault back to the
+                // pre-restore binding (the safety archive carries no
+                // secrets, so it cannot undo vault writes alone).
+                let rollback_secrets: Vec<backup::SecretExportEntry> =
+                    integrations::exportable_secrets()
+                        .await?
+                        .into_iter()
+                        .map(|(credential_ref, kind, value)| backup::SecretExportEntry {
+                            credential_ref,
+                            kind,
+                            value,
+                        })
+                        .collect();
+                let restored = backup::restore(
+                    &path,
+                    &expected_checksum,
+                    restore_session_profile,
+                )
+                .await?;
+                if let Some(mut secrets) = secrets {
+                    integrations::prepare_restored_session_credentials(
+                        &mut secrets,
+                        restore_session_profile,
+                        legacy_profile_id.as_deref(),
+                    );
+                    if let Err(error) = integrations::restore_secrets(secrets).await {
+                    let db_rollback = backup::restore(
+                        &safety,
+                        &safety_manifest.payload_checksum,
+                        true,
+                    )
+                    .await;
+                    let vault_rollback =
+                        integrations::restore_secrets(rollback_secrets).await;
                     return Err(anyhow::anyhow!(
-                        "Database restore applied for {} profiles, but restoring encrypted credentials failed: {error}. Restart the app to rebuild runtime state.",
-                        restored.profile_count
+                        "Restoring encrypted credentials failed after the database restore ({error}); rollback: database {db_rollback:?}, credentials {vault_rollback:?}. Restart the app to rebuild runtime state."
                     ));
+                    }
                 }
                 Ok::<_, anyhow::Error>(restored)
             }
             .await;
             match result {
-                Ok(preview) => {
-                    refresh_profile_projection(&ui, None).await;
+                Ok(_) => {
                     emit_operations_status(
                         &ui,
-                        format!(
-                            "Restore applied for {} profiles. Restart the app to rebuild every runtime.",
-                            preview.profile_count
-                        ),
+                        "Restore applied. Restart the app to rebuild every runtime.".to_owned(),
                         false,
                     );
                 }
@@ -1156,8 +581,8 @@ impl OperationsController {
         let preset = preset.to_owned();
         tokio::spawn(async move {
             let result = async {
-                let profile = profiles::active_profile_id().await?;
-                profiles::set_setting(&profile, "home-layout-preset", &preset).await
+                let scope_id = profile_scope::active_scope().await?;
+                db::set_profile_setting(&scope_id, "home-layout-preset", &preset).await
             }
             .await;
             match result {
@@ -1175,11 +600,11 @@ impl OperationsController {
         let path = PathBuf::from(path);
         tokio::spawn(async move {
             let result = async {
-                let profile = profiles::active_profile_id().await?;
-                let managed = paths::get().root().join("themes").join(profile.as_str());
+                let scope_id = profile_scope::active_scope().await?;
+                let managed = paths::get().root().join("themes").join(scope_id.as_str());
                 let manifest = customization::import_theme_manifest(&path, &managed)?;
-                profiles::set_setting(
-                    &profile,
+                db::set_profile_setting(
+                    &scope_id,
                     "theme-manifest-v1",
                     &serde_json::to_string(&manifest)?,
                 )
@@ -1204,11 +629,11 @@ impl OperationsController {
         let path = PathBuf::from(path);
         tokio::spawn(async move {
             let result = async {
-                let profile = profiles::active_profile_id().await?;
-                let preset = profiles::setting(&profile, "home-layout-preset")
+                let scope_id = profile_scope::active_scope().await?;
+                let preset = db::get_profile_setting(&scope_id, "home-layout-preset")
                     .await?
                     .unwrap_or_else(|| "Side Rail".to_owned());
-                let manifest = profiles::setting(&profile, "theme-manifest-v1")
+                let manifest = db::get_profile_setting(&scope_id, "theme-manifest-v1")
                     .await?
                     .and_then(|value| serde_json::from_str(&value).ok())
                     .unwrap_or_else(|| customization::default_theme(layout_preset(&preset)));
@@ -1228,10 +653,10 @@ impl OperationsController {
         let path = PathBuf::from(path);
         tokio::spawn(async move {
             let result = async {
-                let profile = profiles::active_profile_id().await?;
+                let scope_id = profile_scope::active_scope().await?;
                 let layout = customization::import_player_layout(&path)?;
-                profiles::set_setting(
-                    &profile,
+                db::set_profile_setting(
+                    &scope_id,
                     "player-layout-v1",
                     &serde_json::to_string(&layout)?,
                 )
@@ -1251,8 +676,8 @@ impl OperationsController {
         let path = PathBuf::from(path);
         tokio::spawn(async move {
             let result = async {
-                let profile = profiles::active_profile_id().await?;
-                let layout = profiles::setting(&profile, "player-layout-v1")
+                let scope_id = profile_scope::active_scope().await?;
+                let layout = db::get_profile_setting(&scope_id, "player-layout-v1")
                     .await?
                     .and_then(|value| serde_json::from_str(&value).ok())
                     .unwrap_or_else(customization::default_player_layout);
@@ -1271,11 +696,11 @@ impl OperationsController {
         let ui = self.ui.clone();
         tokio::spawn(async move {
             let result = async {
-                let profile = profiles::active_profile_id().await?;
-                profiles::delete_setting(&profile, "theme-manifest-v1").await?;
-                profiles::delete_setting(&profile, "player-layout-v1").await?;
-                profiles::delete_setting(&profile, "home-layout-preset").await?;
-                Ok::<_, profiles::ProfileError>(())
+                let scope_id = profile_scope::active_scope().await?;
+                db::delete_profile_setting(&scope_id, "theme-manifest-v1").await?;
+                db::delete_profile_setting(&scope_id, "player-layout-v1").await?;
+                db::delete_profile_setting(&scope_id, "home-layout-preset").await?;
+                Ok::<_, anyhow::Error>(())
             }
             .await;
             match result {
@@ -1607,13 +1032,7 @@ impl StreamActionController {
                     &settings,
                 ));
                 if let Some(link) = sdl.external_player.download {
-                    let profile_id = match profiles::active_profile_id().await {
-                        Ok(profile_id) => profile_id,
-                        Err(error) => {
-                            ui.emit(UiEvent::ErrorMessage(error.to_string()));
-                            return;
-                        }
-                    };
+                    let scope_id = profile_scope::DEFAULT_SCOPE;
                     let filename = download_filename(&title, &link);
                     let source = DownloadSource {
                         url: link,
@@ -1622,7 +1041,7 @@ impl StreamActionController {
                     };
                     match download_manager
                         .enqueue(
-                            profile_id.as_str(),
+                            scope_id,
                             &stream_name,
                             &filename,
                             paths::get().downloads(),
@@ -1630,7 +1049,7 @@ impl StreamActionController {
                         )
                         .await
                     {
-                        Ok(_) => downloads::project_active_profile(ui).await,
+                        Ok(_) => downloads::project_downloads(ui).await,
                         Err(error) => ui.emit(UiEvent::ErrorMessage(error.to_string())),
                     }
                 } else {
@@ -1731,7 +1150,6 @@ const FOCUS_SYNC_DEBOUNCE: Duration = Duration::from_secs(5);
 pub struct WindowController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: Arc<AppUiState>,
-    ui: UiHandle,
 }
 
 impl WindowController {
@@ -1745,54 +1163,8 @@ impl WindowController {
 
     /// Immediately synchronizes library, addons, profile, and notifications with the Stremio API.
     pub fn sync_now(&self) {
-        // A failed-switch rollback that could not finish reconciling
-        // (persisted selection/cached secrets still disagree with
-        // the restored scope) gates all account work: Refresh
-        // retries the restoration itself first — reloading the
-        // previous profile's cached secrets and persisted-selection
-        // write — and only replays the retained sync once it
-        // succeeds. It must never dispatch API sync actions against
-        // the mismatched state.
-        if let Some((profile_id, generation)) = self.ui_state.take_failed_profile_restore() {
-            self.ui_state.request_pending_sync();
-            if crate::event_loop::restore_previous_profile_scope(
-                &self.runtime,
-                &self.ui,
-                &self.ui_state,
-                profile_id,
-                generation,
-            ) {
-                return;
-            }
-            // Superseded meanwhile: fall through to the retained
-            // request handling below.
-        }
-        // Serialize refresh pulls behind a pending profile-switch pull: core
-        // reports only an account UID on completion, which cannot separate a
-        // refresh (tokenless) pull from the switch pull when local profiles
-        // share an account. Retain the request instead of dropping it; the
-        // event loop runs it against the current profile once the switch
-        // resolves. The barrier also covers a failed switch's scope
-        // restoration, so the refresh cannot dispatch against the target
-        // profile's scope while the outgoing account is installed. The
-        // focus-sync debounce only advances when a refresh actually starts
-        // (see `dispatch_sync_now_actions`).
-        if self.ui_state.switch_barrier_active() {
-            self.ui_state.request_pending_sync();
-            // The switch may have resolved between the check above and
-            // retaining the request, in which case the event loop's
-            // deferred-refresh handling already ran and will not see this
-            // flag. Re-check: if the barrier is gone, take the retained flag
-            // and dispatch now; otherwise leave it for the event loop (or
-            // the restoration completion) to replay.
-            if !self.ui_state.switch_barrier_active() && self.ui_state.take_pending_sync() {
-                dispatch_sync_now_actions(&self.runtime, &self.ui_state);
-            }
-            return;
-        }
-        // Consume any retained flag this direct dispatch satisfies
-        // (e.g. retained through a failed rollback); a failed claim
-        // inside the dispatch re-retains it.
+        // Consume any retained flag this direct dispatch satisfies;
+        // a failed claim inside the dispatch re-retains it.
         let _ = self.ui_state.take_pending_sync();
         dispatch_sync_now_actions(&self.runtime, &self.ui_state);
     }
@@ -1843,13 +1215,6 @@ pub(crate) fn dispatch_sync_now_actions(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: &AppUiState,
 ) {
-    // Serialize admission + dispatch against profile scope/secrets
-    // commits (which take the same transition lock): a switch that
-    // wins the lock first makes the refresh claim below fail its
-    // barrier check and retain the request; a refresh that wins
-    // dispatches while the outgoing scope is still the one its
-    // actions were admitted under.
-    let _transition_guard = ui_state.profile_transition_lock();
     let (has_auth, auth_key) = runtime.model().map_or((false, None), |model| {
         (
             model.ctx.profile.auth.is_some(),
@@ -1906,7 +1271,7 @@ pub struct AppSession {
     pub settings_bootstrap: SettingsBootstrapView,
     pub hover_preview: HoverPreviewController,
     pub local_library: LocalLibraryController,
-    pub profiles: ProfileController,
+    pub profiles: crate::models::profiles_manager::ProfilesManagerController,
     pub integrations: IntegrationController,
     pub operations: OperationsController,
     pub streams: StreamActionController,
@@ -1921,7 +1286,6 @@ pub struct AppSession {
 impl_opaque_debug!(
     StartupStorage,
     SessionStartOptions,
-    ProfileController,
     IntegrationController,
     OperationsController,
     StreamActionController,
@@ -1943,7 +1307,6 @@ impl AppSession {
             ui_state,
             initial_command,
             commands,
-            profile_selection_rx,
             media_session: _,
             updater_installer_request,
         } = options;
@@ -1957,21 +1320,6 @@ impl AppSession {
         integrations::install(Arc::clone(&credential_store));
         let download_manager = Arc::new(DownloadManager::new(credential_store, 2));
 
-        let active_profile_id = profiles::active_profile_id()
-            .await
-            .context("could not load the active local profile")?;
-        let local_profiles = profiles::list_profiles()
-            .await
-            .context("could not load local profiles")?;
-        let active_profile_id =
-            select_startup_profile(&ui, local_profiles, active_profile_id, profile_selection_rx)
-                .await?;
-
-        core_env::set_active_profile_scope(active_profile_id.as_str());
-        // Core loads this profile's account at startup: seed the
-        // last-installed tracker used as a failed switch's rollback
-        // target.
-        ui_state.note_profile_installed(active_profile_id.as_str());
         config::init_config().await;
         let mut config = config::load_config();
         download_manager.set_bandwidth_limit(
@@ -1980,7 +1328,7 @@ impl AppSession {
         );
         let legacy_tidb_key =
             (!config.tidb_api_key.is_empty()).then(|| config.tidb_api_key.clone());
-        secure_settings::activate_profile(active_profile_id.as_str(), legacy_tidb_key)
+        secure_settings::activate_scope(&profile_scope::active_scope().await?, legacy_tidb_key)
             .await
             .context("could not load the profile credential settings")?;
         if !config.tidb_api_key.is_empty() {
@@ -2021,7 +1369,7 @@ impl AppSession {
                 .to_string_lossy()
                 .into_owned(),
         }));
-        load_profile_customization(&ui, &active_profile_id).await;
+        load_profile_customization(&ui).await;
         if let Ok(active_tab) = Tab::try_from(config.active_tab) {
             let transition = navigation.dispatch(NavigationIntent::SelectTab(active_tab));
             if transition.changed {
@@ -2042,6 +1390,12 @@ impl AppSession {
         let storage_task = tokio::spawn(load_startup_storage());
         let _playback_files_task = tokio::task::spawn(async {});
 
+        // Bring upstream storage schema to SCHEMA_VERSION (v31)
+        // before any bucket is read, without wiping data written by
+        // desktop builds that never stamped a schema version.
+        core_env::ensure_storage_schema_current()
+            .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let server_handle = server_task
             .await
             .map_err(|error| anyhow::anyhow!("stream-server startup task failed: {error}"))?
@@ -2084,6 +1438,8 @@ impl AppSession {
             StreamingServer::new::<DesktopEnv>(&profile);
         let (local_search, local_search_effects) = LocalSearch::new::<DesktopEnv>();
 
+        let (profiles_manager, profiles_manager_effects) =
+            stremio_core::models::profiles_manager::ProfilesManager::new();
         let model = AppModel {
             ctx: Ctx::new(
                 profile,
@@ -2115,6 +1471,7 @@ impl AppSession {
             installed_addons,
             addon_details: stremio_core::models::addon_details::AddonDetails::default(),
             streaming_server,
+            profiles_manager,
         };
 
         let mut all_effects = Vec::new();
@@ -2126,6 +1483,7 @@ impl AppSession {
         all_effects.extend(installed_addons_effects);
         all_effects.extend(streaming_server_effects);
         all_effects.extend(local_search_effects);
+        all_effects.extend(profiles_manager_effects);
 
         let (runtime, rx) = Runtime::<DesktopEnv, _>::new(model, all_effects, 1000);
         let runtime = Arc::new(runtime);
@@ -2133,11 +1491,24 @@ impl AppSession {
 
         let discord_rpc = Arc::new(discord::DiscordRpc::new());
         let playback_selections = Arc::new(PlaybackSelections::default());
-        let ranking_mode_str = profiles::setting(&active_profile_id, "stream-ranking-mode")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "Smart".to_owned());
+        let ranking_scope = match profile_scope::active_scope().await {
+            Ok(scope_id) => Some(scope_id),
+            Err(error) => {
+                tracing::warn!(%error, "could not read the active profile identity for ranking preferences");
+                None
+            }
+        };
+        if let Some(scope_id) = &ranking_scope {
+            migrate_legacy_startup_preferences(scope_id).await;
+        }
+        let ranking_mode_str = match &ranking_scope {
+            Some(scope_id) => db::get_profile_setting(scope_id, "stream-ranking-mode")
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "Smart".to_owned()),
+            None => "Smart".to_owned(),
+        };
         let ranking_mode = match ranking_mode_str.as_str() {
             "Quality" => stream_ranking::RankingMode::Quality,
             "Smallest" => stream_ranking::RankingMode::Smallest,
@@ -2146,10 +1517,13 @@ impl AppSession {
             _ => stream_ranking::RankingMode::Smart,
         };
         playback_selections.set_ranking_mode(ranking_mode);
-        let show_filtered = matches!(
-            profiles::setting(&active_profile_id, "stream-show-filtered").await,
-            Ok(Some(value)) if value == "true"
-        );
+        let show_filtered = match &ranking_scope {
+            Some(scope_id) => matches!(
+                db::get_profile_setting(scope_id, "stream-show-filtered").await,
+                Ok(Some(value)) if value == "true"
+            ),
+            None => false,
+        };
         playback_selections.set_show_filtered(show_filtered);
         ui.emit(UiEvent::RankingSettings {
             mode: ranking_mode_str,
@@ -2170,6 +1544,7 @@ impl AppSession {
             ui.clone(),
         );
 
+        let community_addons = CommunityAddonsController::new();
         let event_loop_task = event_loop::start_event_loop(
             rx,
             Arc::clone(&runtime),
@@ -2178,6 +1553,7 @@ impl AppSession {
             Arc::clone(&playback_selections),
             navigation.clone(),
             Arc::clone(&discord_rpc),
+            community_addons.clone(),
         );
 
         let auth = AuthController::new(Arc::clone(&runtime), ui.clone(), Arc::clone(&ui_state));
@@ -2207,15 +1583,12 @@ impl AppSession {
             ui.clone(),
             Arc::clone(&ui_state),
         );
-        let switch_lock = ui_state.profile_switch_lock();
         let addons = AddonsController::new(
             Arc::clone(&runtime),
             navigation.clone(),
             ui.clone(),
             Arc::clone(&ui_state),
-            Arc::clone(&switch_lock),
         );
-        let community_addons = CommunityAddonsController::new();
         let details = DetailsController::new(Arc::clone(&runtime), navigation.clone(), ui.clone());
         let playback_port: Option<Arc<dyn crate::models::settings::PlaybackSettingsPort>> = None;
         let (settings, settings_bootstrap) = SettingsController::new(
@@ -2228,27 +1601,22 @@ impl AppSession {
         let updater = updater::setup(ui.clone(), updater_installer_request);
         let local_library = LocalLibraryController::start(ui.clone());
 
-        let profiles_controller = ProfileController {
-            runtime: Arc::clone(&runtime),
-            playback_selections: Arc::clone(&playback_selections),
-            navigation: navigation.clone(),
-            download_manager: Arc::clone(&download_manager),
-            community_addons: community_addons.clone(),
-            ui: ui.clone(),
-            ui_state: Arc::clone(&ui_state),
-            limiter: Arc::new(profiles::PinAttemptLimiter::default()),
-            pending_confirmation: Arc::new(Mutex::new(None)),
-            switch_lock,
-        };
+        let profiles_controller = crate::models::profiles_manager::ProfilesManagerController::new(
+            Arc::clone(&runtime),
+            ui.clone(),
+            Arc::clone(&ui_state),
+        );
         let integrations_controller = IntegrationController { ui: ui.clone() };
         {
             let startup_ui = ui.clone();
             tokio::spawn(async move {
-                if core_env::flush_pending_credential_deletes().await {
-                    schedule_pending_credential_delete_retry();
-                }
-                if let Ok(profile) = profiles::active_profile_id().await {
-                    refresh_integration_projection(&startup_ui, &profile, None).await;
+                match profile_scope::active_scope().await {
+                    Ok(scope_id) => {
+                        refresh_integration_projection(&startup_ui, &scope_id, None).await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read the active profile identity for the integration projection");
+                    }
                 }
             });
         }
@@ -2272,7 +1640,6 @@ impl AppSession {
         let window_controller = WindowController {
             runtime: Arc::clone(&runtime),
             ui_state: Arc::clone(&ui_state),
-            ui: ui.clone(),
         };
 
         let mut download_progress = download_manager.subscribe();
@@ -2280,14 +1647,16 @@ impl AppSession {
         let download_ui_task = tokio::spawn(async move {
             while download_progress.changed().await.is_ok() {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                downloads::project_active_profile(download_ui.clone()).await;
+                downloads::project_downloads(download_ui.clone()).await;
             }
         });
         {
             let download_manager = Arc::clone(&download_manager);
-            let profile_id = active_profile_id;
             tokio::spawn(async move {
-                if let Err(error) = download_manager.resume_profile(profile_id.as_str()).await {
+                if let Err(error) = download_manager
+                    .resume_jobs(profile_scope::DEFAULT_SCOPE)
+                    .await
+                {
                     tracing::warn!(%error, "could not resume persisted downloads");
                 }
             });
@@ -2741,125 +2110,12 @@ fn storage_value<T>(
     }
 }
 
-async fn select_startup_profile(
+pub(crate) async fn refresh_integration_projection(
     ui: &UiHandle,
-    all_profiles: Vec<profiles::LocalProfile>,
-    active_profile: profiles::ProfileId,
-    mut selection_rx: tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
-) -> anyhow::Result<profiles::ProfileId> {
-    let initial_preflight = preflight_profile(&active_profile).await;
-    let items = profile_items(&all_profiles);
-    ui.emit(UiEvent::LocalProfilesUpdated {
-        profiles: items,
-        selected_id: Some(active_profile.as_str().to_owned()),
-    });
-    if all_profiles.len() <= 1 && initial_preflight.is_ok() {
-        return Ok(active_profile);
-    }
-
-    ui.emit(UiEvent::ProfilePickerState {
-        open: true,
-        error: initial_preflight
-            .err()
-            .map(|error| error.to_string())
-            .unwrap_or_default(),
-    });
-
-    let limiter = profiles::PinAttemptLimiter::default();
-    while let Some((profile_id, pin)) = selection_rx.recv().await {
-        let Some(profile) = all_profiles
-            .iter()
-            .find(|profile| profile.id.as_str() == profile_id)
-        else {
-            ui.emit(UiEvent::ProfilePickerState {
-                open: true,
-                error: "That profile no longer exists".to_owned(),
-            });
-            continue;
-        };
-        if profile.has_pin
-            && let Err(error) = profiles::verify_pin(&profile.id, &pin, &limiter).await
-        {
-            ui.emit(UiEvent::ProfilePickerState {
-                open: true,
-                error: error.to_string(),
-            });
-            continue;
-        }
-        match preflight_profile(&profile.id).await {
-            Ok(()) => {
-                profiles::set_active_profile(&profile.id)
-                    .await
-                    .context("could not persist the active local profile")?;
-                ui.emit(UiEvent::ProfilePickerState {
-                    open: false,
-                    error: String::new(),
-                });
-                return Ok(profile.id.clone());
-            }
-            Err(error) => {
-                core_env::set_active_profile_scope(active_profile.as_str());
-                ui.emit(UiEvent::ProfilePickerState {
-                    open: true,
-                    error: format!("{error}. Retry or select another profile."),
-                });
-            }
-        }
-    }
-    Err(anyhow::anyhow!(
-        "profile picker closed before a profile was selected"
-    ))
-}
-
-async fn preflight_profile(profile_id: &profiles::ProfileId) -> anyhow::Result<()> {
-    core_env::set_active_profile_scope(profile_id.as_str());
-    DesktopEnv::get_storage::<stremio_core::types::profile::Profile>(PROFILE_STORAGE_KEY)
-        .await
-        .map(|_| ())
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
-}
-
-fn profile_items(profiles: &[profiles::LocalProfile]) -> Vec<ProfileItemView> {
-    profiles
-        .iter()
-        .map(|profile| ProfileItemView {
-            id: profile.id.as_str().to_owned(),
-            name: profile.name.clone(),
-            avatar: profile.avatar.clone().unwrap_or_default(),
-            role: match profile.role {
-                profiles::ProfileRole::Owner => "Owner",
-                profiles::ProfileRole::Standard => "Standard",
-                profiles::ProfileRole::Kids => "Kids",
-            }
-            .to_owned(),
-            has_pin: profile.has_pin,
-        })
-        .collect()
-}
-
-async fn refresh_profile_projection(ui: &UiHandle, status: Option<String>) {
-    let selected_id = profiles::active_profile_id()
-        .await
-        .ok()
-        .map(|id| id.as_str().to_owned());
-    match profiles::list_profiles().await {
-        Ok(list) => {
-            ui.emit(UiEvent::LocalProfilesUpdated {
-                profiles: profile_items(&list),
-                selected_id,
-            });
-            ui.emit(UiEvent::ProfileManagerError(status.unwrap_or_default()));
-        }
-        Err(error) => ui.emit(UiEvent::ProfileManagerError(error.to_string())),
-    }
-}
-
-async fn refresh_integration_projection(
-    ui: &UiHandle,
-    profile: &profiles::ProfileId,
+    scope_id: &str,
     status: Option<String>,
 ) {
-    match integrations::configured_integration_names(profile.as_str()).await {
+    match integrations::configured_integration_names(scope_id).await {
         Ok(names) => ui.emit(UiEvent::ConfiguredIntegrationsUpdated {
             names,
             status: status.unwrap_or_default(),
@@ -2868,18 +2124,53 @@ async fn refresh_integration_projection(
     }
 }
 
-async fn load_profile_customization(ui: &UiHandle, profile: &profiles::ProfileId) {
-    let preset = profiles::setting(profile, "home-layout-preset")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "Side Rail".to_owned());
-    let manifest = profiles::setting(profile, "theme-manifest-v1")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_str::<customization::ThemeManifestV1>(&value).ok())
-        .filter(|manifest| manifest.validate().is_ok());
+/// Migrates the active legacy local profile's home-layout and
+/// stream-ranking preferences into the resolved destination scope,
+/// preserving values already saved there.
+async fn migrate_legacy_startup_preferences(scope_id: &str) {
+    for key in ["home-layout-preset", "stream-ranking-mode"] {
+        if let Err(error) = db::migrate_legacy_profile_setting(scope_id, key).await {
+            tracing::warn!(%error, key, "could not migrate legacy profile preference");
+        }
+    }
+}
+
+async fn load_profile_customization(ui: &UiHandle) {
+    let scope_id = match profile_scope::active_scope().await {
+        Ok(scope_id) => Some(scope_id),
+        Err(error) => {
+            tracing::warn!(%error, "could not read the active profile identity for profile customization");
+            None
+        }
+    };
+    if let Some(scope_id) = &scope_id {
+        migrate_legacy_startup_preferences(scope_id).await;
+    }
+    load_profile_customization_for_scope(ui, scope_id.as_deref()).await;
+}
+
+/// Reloads the theme and home layout saved for `scope_id` (the
+/// switch event's scope on a profile switch, so the stored profile
+/// cannot race the reload). A profile with no saved customization
+/// gets the default appearance config and layout preset.
+pub(crate) async fn load_profile_customization_for_scope(ui: &UiHandle, scope_id: Option<&str>) {
+    let preset = match scope_id {
+        Some(scope_id) => db::get_profile_setting(scope_id, "home-layout-preset")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "Side Rail".to_owned()),
+        None => "Side Rail".to_owned(),
+    };
+    let manifest = match scope_id {
+        Some(scope_id) => db::get_profile_setting(scope_id, "theme-manifest-v1")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str::<customization::ThemeManifestV1>(&value).ok())
+            .filter(|manifest| manifest.validate().is_ok()),
+        None => None,
+    };
 
     if let Some(manifest) = manifest {
         ui.emit(UiEvent::ThemeAppearance(ThemeAppearanceUpdate::Manifest(
@@ -2945,19 +2236,18 @@ fn ranking_mode_name(mode: stream_ranking::RankingMode) -> &'static str {
 
 fn persist_profile_setting(key: &'static str, value: &'static str) {
     tokio::spawn(async move {
-        match profiles::active_profile_id().await {
-            Ok(profile_id) => {
-                if let Err(error) = profiles::set_setting(&profile_id, key, value).await {
-                    tracing::warn!(%error, setting = key, "failed to save profile setting");
-                }
-            }
+        let scope_id = match profile_scope::active_scope().await {
+            Ok(scope_id) => scope_id,
             Err(error) => {
-                tracing::warn!(%error, setting = key, "active profile is unavailable");
+                tracing::warn!(%error, key, "could not persist profile setting without the active identity");
+                return;
             }
+        };
+        if let Err(error) = db::set_profile_setting(&scope_id, key, value).await {
+            tracing::warn!(%error, key, "could not persist profile setting");
         }
     });
 }
-
 fn download_filename(title: &str, link: &str) -> String {
     let extension = url::Url::parse(link)
         .ok()

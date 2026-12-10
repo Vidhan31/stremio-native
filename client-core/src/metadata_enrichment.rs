@@ -43,13 +43,17 @@ pub fn request(ui: UiHandle, external_id: String) {
         if !is_token_current(token) {
             return;
         }
-        let Ok(profile_id) = crate::profiles::active_profile_id().await else {
-            return;
+        let scope_id = match crate::profile_scope::active_scope().await {
+            Ok(scope_id) => scope_id,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the active profile identity for metadata enrichment");
+                return;
+            }
         };
         if !is_token_current(token) {
             return;
         }
-        let request_key = (profile_id.as_str().to_owned(), external_id.clone());
+        let request_key = (scope_id.clone(), external_id.clone());
         {
             let mut last = LAST_REQUEST
                 .get_or_init(|| Mutex::new(None))
@@ -64,9 +68,7 @@ pub fn request(ui: UiHandle, external_id: String) {
             external_id: external_id.clone(),
             token,
         });
-        let Ok(providers) =
-            crate::integrations::enabled_metadata_providers(profile_id.as_str()).await
-        else {
+        let Ok(providers) = crate::integrations::enabled_metadata_providers(&scope_id).await else {
             return;
         };
         let region = crate::config::load_config().region;
