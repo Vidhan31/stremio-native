@@ -803,14 +803,19 @@ async fn rehydrate_profile_from_vault_with(
             .await
             .map_err(|error| credential_error("migrate profile master key", &error))?;
     }
-    if let Some(key) = profile_auth_key(raw) {
+    // Redact a copy for the stored row; `raw` keeps the original
+    // hydrated plaintext values for the caller. Mutating `raw` here
+    // would also clobber a slot that was only hydrated from the vault
+    // (its plaintext was never captured above) with its sentinel.
+    let mut redacted_value = raw.clone();
+    if let Some(key) = profile_auth_key(&mut redacted_value) {
         *key = serde_json::Value::String(AUTH_VAULT_SENTINEL.to_owned());
     }
-    if let Some(key) = profile_master_key(raw) {
+    if let Some(key) = profile_master_key(&mut redacted_value) {
         *key = serde_json::Value::String(MASTER_KEY_VAULT_SENTINEL.to_owned());
     }
-    let redacted =
-        serde_json::to_string(raw).map_err(|error| EnvError::Serde(error.to_string()))?;
+    let redacted = serde_json::to_string(&redacted_value)
+        .map_err(|error| EnvError::Serde(error.to_string()))?;
     let mut conn = get_db_conn().await?;
     let transaction = conn
         .transaction()
@@ -827,12 +832,6 @@ async fn rehydrate_profile_from_vault_with(
         .commit()
         .await
         .map_err(|error| EnvError::StorageWriteError(error.to_string()))?;
-    if let (Some(plaintext), Some(key)) = (&auth_plaintext, profile_auth_key(raw)) {
-        *key = plaintext.clone();
-    }
-    if let (Some(plaintext), Some(key)) = (&master_plaintext, profile_master_key(raw)) {
-        *key = plaintext.clone();
-    }
     Ok(())
 }
 
@@ -1595,6 +1594,164 @@ mod tests {
             serde_json::json!("kept"),
             "inactive settings must survive the vault round trip"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_sentinel_auth_with_plaintext_master_key_redacts_only_the_stored_copy() {
+        use credential_store::{
+            CredentialStore as _, MemoryCredentialStore, SecretKind, SecretValue,
+        };
+
+        let _test_guard = DATABASE_TEST_LOCK.lock().await;
+        let db = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("build db");
+        let _ = super::install_database(db);
+        let store = MemoryCredentialStore::default();
+        store
+            .put(
+                &super::auth_vault_reference(),
+                SecretKind::StremioAuth,
+                SecretValue::new(
+                    serde_json::to_vec(&serde_json::json!("auth-secret-token"))
+                        .expect("serialize auth secret"),
+                ),
+            )
+            .await
+            .expect("seed auth vault entry");
+
+        let legacy_row = serde_json::json!({
+            "auth": {"key": super::AUTH_VAULT_SENTINEL},
+            "masterKey": "master-plaintext",
+        });
+        {
+            let conn = super::get_db_conn().await.expect("db guard");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS core_storage (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );",
+            )
+            .await
+            .expect("create core_storage");
+            conn.execute(
+                "INSERT OR REPLACE INTO core_storage (key, value) VALUES (?, ?)",
+                (
+                    stremio_core::constants::PROFILE_STORAGE_KEY,
+                    legacy_row.to_string(),
+                ),
+            )
+            .await
+            .expect("seed legacy profile row");
+        }
+
+        let returned = super::read_profile_storage_json_with(
+            stremio_core::constants::PROFILE_STORAGE_KEY,
+            &store,
+        )
+        .await
+        .expect("read legacy profile")
+        .expect("profile value");
+        assert_eq!(
+            returned["auth"]["key"],
+            serde_json::json!("auth-secret-token"),
+            "the hydrated auth key must survive in the returned value"
+        );
+        assert_eq!(
+            returned["masterKey"],
+            serde_json::json!("master-plaintext"),
+            "the plaintext master key must survive in the returned value"
+        );
+
+        let stored_raw = super::query_storage_value(stremio_core::constants::PROFILE_STORAGE_KEY)
+            .await
+            .expect("read stored row")
+            .expect("stored profile row");
+        let stored: serde_json::Value =
+            serde_json::from_str(&stored_raw).expect("parse stored row");
+        assert_eq!(stored["auth"]["key"], super::AUTH_VAULT_SENTINEL);
+        assert_eq!(stored["masterKey"], super::MASTER_KEY_VAULT_SENTINEL);
+        assert!(
+            store
+                .get(&super::master_key_vault_reference())
+                .await
+                .is_ok(),
+            "the plaintext master key is migrated into the vault"
+        );
+
+        super::shutdown_database().await;
+    }
+
+    #[tokio::test]
+    async fn two_sentinel_profile_round_trips_through_storage() {
+        use credential_store::MemoryCredentialStore;
+
+        let _test_guard = DATABASE_TEST_LOCK.lock().await;
+        let db = turso::Builder::new_local(":memory:")
+            .build()
+            .await
+            .expect("build db");
+        let _ = super::install_database(db);
+        {
+            let conn = super::get_db_conn().await.expect("db guard");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS core_storage (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );",
+            )
+            .await
+            .expect("create core_storage");
+        }
+
+        let store = MemoryCredentialStore::default();
+        let mut value = serde_json::json!({
+            "auth": {"key": "round-trip-auth"},
+            "masterKey": "round-trip-master",
+        });
+        super::prepare_profile_for_storage(&store, &mut value)
+            .await
+            .expect("prepare profile for storage");
+        {
+            let conn = super::get_db_conn().await.expect("db guard");
+            conn.execute(
+                "INSERT OR REPLACE INTO core_storage (key, value) VALUES (?, ?)",
+                (
+                    stremio_core::constants::PROFILE_STORAGE_KEY,
+                    value.to_string(),
+                ),
+            )
+            .await
+            .expect("store redacted profile row");
+        }
+
+        let returned = super::read_profile_storage_json_with(
+            stremio_core::constants::PROFILE_STORAGE_KEY,
+            &store,
+        )
+        .await
+        .expect("read redacted profile")
+        .expect("profile value");
+        assert_eq!(
+            returned["auth"]["key"],
+            serde_json::json!("round-trip-auth")
+        );
+        assert_eq!(
+            returned["masterKey"],
+            serde_json::json!("round-trip-master")
+        );
+
+        let stored_raw = super::query_storage_value(stremio_core::constants::PROFILE_STORAGE_KEY)
+            .await
+            .expect("read stored row")
+            .expect("stored profile row");
+        let stored: serde_json::Value =
+            serde_json::from_str(&stored_raw).expect("parse stored row");
+        assert_eq!(stored["auth"]["key"], super::AUTH_VAULT_SENTINEL);
+        assert_eq!(stored["masterKey"], super::MASTER_KEY_VAULT_SENTINEL);
+
+        super::shutdown_database().await;
     }
 
     #[tokio::test]
