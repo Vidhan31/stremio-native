@@ -261,6 +261,7 @@ Item {
                         Accessible.ignored: dayCellRoot.blank
                         Accessible.expandable: !dayCellRoot.blank
                         Accessible.expanded: dayCellRoot.selected
+                        Accessible.selectable: !dayCellRoot.blank
                         Accessible.selected: dayCellRoot.selected
                         Accessible.name: {
                             if (dayCellRoot.blank) {

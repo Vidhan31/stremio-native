@@ -15,11 +15,25 @@ Rectangle {
     property string pendingProfileRole: "Standard"
     property bool pendingProfileHasPin: false
     property double activeManagerOperationId: 0
+    property Item previouslyFocusedItem: null
     readonly property list<string> roleOptions: ["Standard", "Kids", "Owner"]
 
     visible: ProfilePickerController.open
     color: Theme.scrim
     z: 90
+
+    // Main disables the splash/auth/workspace/player/banner layers while
+    // the picker is open, so the tab chain cannot escape behind the
+    // scrim; capture runs before those bindings settle and restore is
+    // deferred until they have re-enabled.
+    onVisibleChanged: {
+        if (visible) {
+            profilePickerViewRoot.capturePreviousFocus();
+            initialFocusTimer.restart();
+        } else if (profilePickerViewRoot.previouslyFocusedItem !== null) {
+            restoreFocusTimer.restart();
+        }
+    }
 
     function roleIndex(roleName: string): int {
         if (roleName === "Kids") {
@@ -29,6 +43,31 @@ Rectangle {
             return 2;
         }
         return 0;
+    }
+
+    function capturePreviousFocus(): void {
+        const focused = Window.window.activeFocusItem;
+        profilePickerViewRoot.previouslyFocusedItem = (focused !== null && focused !== profilePickerViewRoot) ? focused :
+                                                                                                                null;
+    }
+
+    function restorePreviousFocus(): void {
+        if (profilePickerViewRoot.previouslyFocusedItem !== null) {
+            profilePickerViewRoot.previouslyFocusedItem.forceActiveFocus();
+            profilePickerViewRoot.previouslyFocusedItem = null;
+        }
+    }
+
+    function focusFirstProfileTile(): void {
+        if (!profilePickerViewRoot.visible || profilePickerViewRoot.mode !== "pick") {
+            return;
+        }
+        const tile = profileGrid.itemAtIndex(0);
+        if (tile !== null) {
+            tile.forceActiveFocus();
+        } else if (pickerCloseButton.visible) {
+            pickerCloseButton.forceActiveFocus();
+        }
     }
 
     function resetToPick(): void {
@@ -43,6 +82,7 @@ Rectangle {
         editOwnerPinInput.clearInput();
         editClearPinCheck.checked = false;
         ProfilePickerController.clearError();
+        initialFocusTimer.restart();
     }
 
     function enterMode(nextMode: string): void {
@@ -74,6 +114,26 @@ Rectangle {
         const operationId = ProfilePickerController.lastSubmittedOperationId;
         if (operationId !== 0) {
             profilePickerViewRoot.activeManagerOperationId = operationId;
+        }
+    }
+
+    Timer {
+        id: initialFocusTimer
+
+        interval: 0
+        repeat: false
+        onTriggered: profilePickerViewRoot.focusFirstProfileTile()
+    }
+
+    Timer {
+        id: restoreFocusTimer
+
+        interval: 0
+        repeat: false
+        onTriggered: {
+            if (!profilePickerViewRoot.visible) {
+                profilePickerViewRoot.restorePreviousFocus();
+            }
         }
     }
 
@@ -181,6 +241,8 @@ Rectangle {
                 }
 
                 AppIconButton {
+                    id: pickerCloseButton
+
                     visible: profilePickerViewRoot.canDismiss
                     iconName: "close"
                     iconSize: 16

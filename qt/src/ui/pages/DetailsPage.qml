@@ -469,7 +469,7 @@ Item {
             Layout.fillHeight: true
             Layout.preferredWidth: Theme.detailsStreamsWidth
             radius: Theme.radiusLg
-            color: "#d9161423"
+            color: Theme.panelScrim
             border.color: Theme.border
             border.width: Theme.borderWidth
             clip: true
@@ -640,6 +640,7 @@ Item {
                             Accessible.role: Accessible.Button
                             Accessible.name: qsTr("Episode %1: %2").arg(epItem.episodeNum).arg(epItem.title)
                             Accessible.description: epItem.accessibleDescription
+                            Accessible.selectable: true
                             Accessible.selected: DetailsController.activeEpisodeId === epItem.episodeId
                             onClicked: {
                                 DetailsController.selectEpisode(epItem.episodeId);

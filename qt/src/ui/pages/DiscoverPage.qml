@@ -254,6 +254,7 @@ Item {
                         landscape: discoverGrid.isLandscape
                         square: discoverGrid.isSquare
                         selected: NavigationState.discoverPreviewId === mediaId
+                        Accessible.selectable: true
                         Accessible.selected: NavigationState.discoverPreviewId === mediaId
                         onActiveFocusChanged: {
                             if (activeFocus) {

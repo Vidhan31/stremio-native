@@ -96,12 +96,14 @@ T.ApplicationWindow {
         objectName: "startupSplashPage"
         anchors.fill: parent
         visible: window.startupPending
+        enabled: !ProfilePickerController.open
     }
 
     AuthPage {
         objectName: "authPage"
         anchors.fill: parent
         visible: !window.startupPending && !AuthController.authenticated && !AuthController.guest
+        enabled: !ProfilePickerController.open
     }
 
     // Main authenticated shell (Board, Discover, Search, Details, unported tabs)
@@ -110,6 +112,7 @@ T.ApplicationWindow {
         anchors.fill: parent
         spacing: 0
         visible: window.workspaceActive && !window.inPlayerRoute
+        enabled: !ProfilePickerController.open
 
         NavRail {
             Layout.fillHeight: true
@@ -191,6 +194,7 @@ T.ApplicationWindow {
     PlayerPlaceholderPage {
         anchors.fill: parent
         visible: window.inPlayerRoute
+        enabled: !ProfilePickerController.open
     }
 
     // Startup / in-session local profile selection gate
@@ -209,6 +213,7 @@ T.ApplicationWindow {
 
         anchors.fill: parent
         z: 100
+        enabled: !ProfilePickerController.open
 
         AppBanner {
             x: Theme.spaceXl

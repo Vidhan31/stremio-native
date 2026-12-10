@@ -27,6 +27,7 @@ QtObject {
     readonly property color overlayHover: theme.highContrast ? "#ff221f34" : "#1cffffff"
     readonly property color overlayPressed: theme.highContrast ? "#ff2c2844" : "#28ffffff"
     readonly property color scrim: theme.highContrast ? "#ff000000" : "#b3000000"
+    readonly property color panelScrim: theme.highContrast ? "#ff13111c" : "#d9161423"
     readonly property color border: theme.highContrast ? "#ff7d8199" : "#2a2640"
     readonly property color borderSubtle: theme.highContrast ? "#ff555a70" : "#16ffffff"
     readonly property color borderStrong: theme.highContrast ? "#ffa2a7bd" : "#38ffffff"
@@ -43,7 +44,7 @@ QtObject {
     // Text colors (muted tokens boosted to high contrast against surfaces)
     readonly property color textPrimary: "#f4f5f8"
     readonly property color textSecondary: theme.highContrast ? "#d9dce8" : "#a8abbe"
-    readonly property color textMuted: theme.highContrast ? "#b6bacd" : "#72768e"
+    readonly property color textMuted: theme.highContrast ? "#b6bacd" : "#8a8ea3"
     readonly property color textOnAccent: "#ffffff"
     readonly property color textOnLight: "#0c0b11"
 

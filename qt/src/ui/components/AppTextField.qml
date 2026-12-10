@@ -18,6 +18,7 @@ ColumnLayout {
     property string leadingIcon: ""
     property alias inputEnabled: input.enabled
     property alias textInputItem: input
+    property alias clearButtonItem: clearButton
     property alias labelItem: fieldLabel
     property bool searchEdit: false
 
@@ -110,6 +111,8 @@ ColumnLayout {
             }
 
             AppIconButton {
+                id: clearButton
+
                 visible: appTextFieldRoot.clearable && input.text.length > 0
                 iconName: "close"
                 iconSize: 13

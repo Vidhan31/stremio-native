@@ -26,14 +26,19 @@ T.Popup {
                                                                                                              null;
     }
 
-    // Forward Tab from the manifest input goes to the first enabled
-    // action (Load, then Install), or Close when both are disabled,
-    // instead of relying on the implicit focus chain.
+    // Forward Tab from the manifest input goes to the visible Clear
+    // button when the field has text, then to the first enabled action
+    // (Load, then Install), or Close when both are disabled, instead of
+    // relying on the implicit focus chain. An empty field goes straight
+    // to Close, since Clear is not visible then.
     function updateManifestInputTab(): void {
-        manifestUrlField.setInputKeyNavigationTab(loadManifestButton.enabled ? loadManifestButton : (
-                                                                                   installManifestButton.enabled
-                                                                                   ? installManifestButton :
-                                                                                     closeAddonButton));
+        const nextAction = loadManifestButton.enabled ? loadManifestButton : (installManifestButton.enabled
+                                                                              ? installManifestButton :
+                                                                                closeAddonButton);
+        manifestUrlField.setInputKeyNavigationTab(manifestUrlField.text.length > 0 ? manifestUrlField.clearButtonItem :
+                                                                                     nextAction);
+        manifestUrlField.clearButtonItem.KeyNavigation.tab = nextAction;
+        manifestUrlField.clearButtonItem.KeyNavigation.backtab = manifestUrlField.textInputItem;
     }
 
     function restorePreviousFocus(): void {
@@ -138,6 +143,8 @@ T.Popup {
 
                 variant: "secondary"
                 text: qsTr("Load")
+                KeyNavigation.backtab: manifestUrlField.text.length > 0 ? manifestUrlField.clearButtonItem :
+                                                                          manifestUrlField.textInputItem
                 KeyNavigation.tab: installManifestButton.enabled ? installManifestButton : closeAddonButton
                 enabled: manifestUrlField.text.length > 0 && !AddonsController.detailsLoading
                 onClicked: AddonsController.previewManifestUrl(manifestUrlField.text)
