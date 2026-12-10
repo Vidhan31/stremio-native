@@ -748,6 +748,14 @@ pub async fn set_profile_setting(scope_id: &str, key: &str, value: &str) -> anyh
 /// destination scope, preserving any value already saved there.
 /// No-ops when there is no legacy profile, it is the destination
 /// itself, or neither side has the key.
+///
+/// Completion is recorded separately from the destination setting
+/// (in `app_state`, keyed by legacy profile and setting, with the
+/// scope selected for the migration as its value): an intentional
+/// deletion of the destination setting (customization reset) is not
+/// treated as an unmigrated preference on the next startup, and a
+/// startup migration running for another profile cannot copy the
+/// legacy preference into that other profile's scope.
 pub async fn migrate_legacy_profile_setting(scope_id: &str, key: &str) -> anyhow::Result<()> {
     let conn = get_conn().await?;
     migrate_legacy_profile_setting_on(&conn, scope_id, key).await
@@ -776,6 +784,19 @@ async fn migrate_legacy_profile_setting_on(
         return Ok(());
     }
 
+    let marker_key = format!("legacy_profile_setting_migrated:{legacy_id}:{key}");
+    let mut rows = conn
+        .query(
+            "SELECT value FROM app_state WHERE key = ?",
+            [marker_key.as_str()],
+        )
+        .await?;
+    let already_migrated = rows.next().await?.is_some();
+    drop(rows);
+    if already_migrated {
+        return Ok(());
+    }
+
     let mut rows = conn
         .query(
             "SELECT value FROM profile_settings WHERE profile_id = ? AND key = ?",
@@ -785,6 +806,12 @@ async fn migrate_legacy_profile_setting_on(
     let destination_exists = rows.next().await?.is_some();
     drop(rows);
     if destination_exists {
+        conn.execute(
+            "INSERT INTO app_state (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO NOTHING",
+            (marker_key.as_str(), scope_id),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -806,6 +833,12 @@ async fn migrate_legacy_profile_setting_on(
         "INSERT INTO profile_settings(profile_id, key, value) VALUES (?, ?, ?)
          ON CONFLICT(profile_id, key) DO NOTHING",
         (scope_id, key, legacy_value),
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO app_state (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO NOTHING",
+        (marker_key.as_str(), scope_id),
     )
     .await?;
     Ok(())
@@ -1405,6 +1438,51 @@ mod tests {
                 ("stream-ranking-mode".to_owned(), "Quality".to_owned()),
             ],
             "legacy Top Bar/Quality preferences migrate only where the destination has no saved value"
+        );
+        drop(rows);
+
+        // Completion is recorded separately from the destination
+        // setting: deleting it (customization reset) must not make
+        // the next startup copy the legacy value again, and the
+        // completed migration must not copy into another profile.
+        conn.execute(
+            "DELETE FROM profile_settings \
+             WHERE profile_id = 'upstream-1' AND key = 'home-layout-preset'",
+            (),
+        )
+        .await
+        .expect("reset destination layout preset");
+        migrate_legacy_profile_setting_on(&conn, "upstream-1", "home-layout-preset")
+            .await
+            .expect("rerun layout migration after reset");
+        migrate_legacy_profile_setting_on(&conn, "upstream-2", "stream-ranking-mode")
+            .await
+            .expect("run ranking migration for another profile");
+
+        let mut rows = conn
+            .query(
+                "SELECT profile_id, key, value FROM profile_settings \
+                 WHERE profile_id IN ('upstream-1', 'upstream-2') ORDER BY profile_id, key",
+                (),
+            )
+            .await
+            .expect("query settings after rerun");
+        let mut after_rerun = Vec::new();
+        while let Some(row) = rows.next().await.expect("next row") {
+            after_rerun.push((
+                row.get::<String>(0).expect("setting scope"),
+                row.get::<String>(1).expect("setting key"),
+                row.get::<String>(2).expect("setting value"),
+            ));
+        }
+        assert_eq!(
+            after_rerun,
+            vec![(
+                "upstream-1".to_owned(),
+                "stream-ranking-mode".to_owned(),
+                "Quality".to_owned()
+            )],
+            "a completed migration neither recopies after reset nor copies into another profile"
         );
     }
 }
