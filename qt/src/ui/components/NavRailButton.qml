@@ -21,6 +21,7 @@ T.Button {
     Accessible.name: label
     Accessible.checkable: true
     Accessible.checked: isCurrent
+    Accessible.onPressAction: navRailButtonRoot.click()
     onClicked: NavigationState.selectTab(tabIndex)
 
     background: Rectangle {

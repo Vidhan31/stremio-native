@@ -26,6 +26,16 @@ T.Popup {
                                                                                                              null;
     }
 
+    // Forward Tab from the manifest input goes to the first enabled
+    // action (Load, then Install), or Close when both are disabled,
+    // instead of relying on the implicit focus chain.
+    function updateManifestInputTab(): void {
+        manifestUrlField.setInputKeyNavigationTab(loadManifestButton.enabled ? loadManifestButton : (
+                                                                                   installManifestButton.enabled
+                                                                                   ? installManifestButton :
+                                                                                     closeAddonButton));
+    }
+
     function restorePreviousFocus(): void {
         if (addonDetailsDialogRoot.previouslyFocusedItem !== null) {
             addonDetailsDialogRoot.previouslyFocusedItem.forceActiveFocus();
@@ -33,10 +43,13 @@ T.Popup {
         }
     }
 
+    Component.onCompleted: addonDetailsDialogRoot.updateManifestInputTab()
+
     onOpened: {
         addonDetailsDialogRoot.capturePreviousFocus();
         if (AddonsController.addMode) {
             manifestUrlField.clearInput();
+            addonDetailsDialogRoot.updateManifestInputTab();
             manifestUrlField.forceInputFocus();
         } else if (AddonsController.detailsHasAddon) {
             primaryActionButton.forceActiveFocus();
@@ -54,6 +67,8 @@ T.Popup {
         target: AddonsController
 
         function onDetailsChanged(): void {
+            // detailsLoading toggles the Load button's enabled state.
+            addonDetailsDialogRoot.updateManifestInputTab();
             if (AddonsController.detailsOpen && !addonDetailsDialogRoot.opened) {
                 addonDetailsDialogRoot.open();
             } else if (!AddonsController.detailsOpen && addonDetailsDialogRoot.opened) {
@@ -114,12 +129,16 @@ T.Popup {
                 leadingIcon: "link"
                 clearable: true
                 placeholderText: qsTr("https://example.com/manifest.json or stremio://...")
+                onTextChanged: addonDetailsDialogRoot.updateManifestInputTab()
                 onSubmitted: AddonsController.previewManifestUrl(manifestUrlField.text)
             }
 
             AppButton {
+                id: loadManifestButton
+
                 variant: "secondary"
                 text: qsTr("Load")
+                KeyNavigation.tab: installManifestButton.enabled ? installManifestButton : closeAddonButton
                 enabled: manifestUrlField.text.length > 0 && !AddonsController.detailsLoading
                 onClicked: AddonsController.previewManifestUrl(manifestUrlField.text)
             }

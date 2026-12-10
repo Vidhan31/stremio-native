@@ -273,6 +273,8 @@ Item {
                             const movedIndex = addonCard.index;
                             addonsPageRoot.pendingReorderTransportUrl = "";
                             addonsPageRoot.pendingReorderName = "";
+                            addonsListView.currentIndex = movedIndex;
+                            addonsListView.positionViewAtIndex(movedIndex, ListView.Contain);
                             addonCard.forceActiveFocus();
                             ThemeHelper.announce(addonCard, qsTr("%1 moved to position %2 of %3").arg(movedName).arg(
                                                      movedIndex + 1).arg(AddonsController.itemsModel.count), false);
