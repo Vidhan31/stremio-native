@@ -924,10 +924,23 @@ mod tests {
         )
         .await
         .expect("create legacy schema");
+        // Seed schema version 2 so the test exercises the v3/v4 upgrade
+        // path rather than creating the legacy schema from scratch.
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );
+             INSERT INTO schema_migrations (version, applied_at) VALUES (2, 0);",
+        )
+        .await
+        .expect("seed schema version 2");
 
         let active = "11111111-1111-4111-8111-111111111111";
         let other = "22222222-2222-4222-8222-222222222222";
-        for (id, created) in [(active, 1_i64), (other, 2_i64)] {
+        // `other` is the oldest profile: only selecting by the recorded
+        // active profile (not by age) copies `active`'s rows below.
+        for (id, created) in [(active, 2_i64), (other, 1_i64)] {
             conn.execute(
                 "INSERT INTO local_profiles (id, name, role, created_at, updated_at)
                  VALUES (?, 'P', 'owner', ?, ?)",
