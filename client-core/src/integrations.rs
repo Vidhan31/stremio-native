@@ -601,19 +601,35 @@ pub async fn disconnect_debrid(
     // row can point at a legacy-scoped entry) as well as the computed
     // scope entry, so disconnect cannot orphan the migrated secret.
     let stored = stored_credential_ref(scope_id, provider).await?;
-    if let Some(stored) = stored.as_ref()
+    // Disable the integration before vault cleanup, retaining the
+    // stored reference on the row: a failed deletion must not leave
+    // the provider enabled without its credential, and the retained
+    // reference (the computed one is deterministic) lets a retry
+    // find every entry still to delete.
+    let retained_reference = stored.clone().unwrap_or_else(|| reference.clone());
+    persist_integration(scope_id, provider, false, Some(&retained_reference), "{}").await?;
+    debrid::invalidate_availability_cache();
+    let mut references = Vec::new();
+    if let Some(stored) = &stored
         && stored != &reference
     {
-        match store.delete(stored).await {
+        references.push(stored.clone());
+    }
+    references.push(reference.clone());
+    let mut first_error: Option<IntegrationError> = None;
+    for reference_to_delete in &references {
+        match store.delete(reference_to_delete).await {
             Ok(()) | Err(CredentialError::Missing) => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.into());
+            }
         }
     }
-    match store.delete(&reference).await {
-        Ok(()) | Err(CredentialError::Missing) => {}
-        Err(error) => return Err(error.into()),
+    if let Some(error) = first_error {
+        return Err(error);
     }
-    debrid::invalidate_availability_cache();
+    // Vault entries are gone; settle the row on the computed
+    // reference as before. A failure here is retryable the same way.
     persist_integration(scope_id, provider, false, Some(&reference), "{}").await?;
     Ok(())
 }
