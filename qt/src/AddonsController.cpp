@@ -50,6 +50,7 @@ AddonsController::AddonsController(BridgeClient* bridge, QObject* parent)
                 &AddonsController::handleCommunityAddonsUnavailable);
         connect(m_bridge, &BridgeClient::communityAdultUnlocked, this, &AddonsController::handleCommunityAdultUnlocked);
         connect(m_bridge, &BridgeClient::profileSwitchedCleanup, this, &AddonsController::handleProfileSwitchedCleanup);
+        connect(m_bridge, &BridgeClient::loggedOut, this, &AddonsController::handleLoggedOut);
         connect(m_bridge, &BridgeClient::addonPermissionsUpdated, this,
                 &AddonsController::handleAddonPermissionsUpdated);
         m_bridge->replayAddonsState();
@@ -605,6 +606,29 @@ void AddonsController::handleProfileSwitchedCleanup() {
     emit communityStateChanged();
     emit detailsChanged();
     emit addonsChanged();
+}
+
+void AddonsController::handleLoggedOut() {
+    // The session that unlocked adult listings has ended: drop its
+    // items, pending fetches, and visibility flag so the next user
+    // does not inherit them.
+    m_communityItems.clear();
+    m_communityHasNextPage = false;
+    m_communityLoading = false;
+    m_communityAvailable = true;
+    m_communityError.clear();
+    m_communityAdultUnlocked = false;
+    m_communityPage = 1;
+    m_communityRequestedPage = 1;
+    m_communityFetchedOnce = false;
+    m_communityRequestPending = false;
+    m_communityAppendPending = false;
+    m_communityFetchedFilters.clear();
+    m_communityRequestedFilters.clear();
+    emit communityStateChanged();
+    if (m_activeSource == QStringLiteral("Community")) {
+        rebuildVisibleItems();
+    }
 }
 
 void AddonsController::rebuildVisibleItems() {

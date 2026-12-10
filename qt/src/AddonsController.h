@@ -138,6 +138,7 @@ private:
     void handleCommunityAddonsUnavailable(const QString& message, std::uint64_t revision);
     void handleCommunityAdultUnlocked();
     void handleProfileSwitchedCleanup();
+    void handleLoggedOut();
     void handleAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
 
     void rebuildVisibleItems();

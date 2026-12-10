@@ -1235,6 +1235,7 @@ fn handle_core_event(
             // A refresh pull under the outgoing account will be discarded
             // by core without a completion; release its claim.
             ui_state.invalidate_inflight_refresh_user_pull();
+            community_addons.reset_for_logout();
             // Desktop credential settings follow the now-signed-out
             // (guest) scope from the live identity on every transition.
             spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
@@ -1285,6 +1286,7 @@ fn handle_core_event(
             }
         }
         Event::UserAccountDeleted { .. } => {
+            community_addons.reset_for_logout();
             spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
             ui.emit(UiEvent::Loading(false));
             ui.emit(UiEvent::LoggedOut);

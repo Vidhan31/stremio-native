@@ -440,6 +440,10 @@ pub fn is_revision_current(revision: u64) -> bool {
 #[derive(Clone)]
 pub struct CommunityAddonsController {
     adult_unlocked: Arc<AtomicBool>,
+    /// Bumped on every profile switch / sign-out so work queued for
+    /// the previous session (notably a pending adult unlock) cannot
+    /// re-enable visibility for the next user.
+    session_generation: Arc<AtomicU64>,
     latest_filters: Arc<std::sync::Mutex<(String, String, String, String)>>,
 }
 
@@ -456,6 +460,7 @@ impl CommunityAddonsController {
     pub fn new() -> Self {
         Self {
             adult_unlocked: Arc::new(AtomicBool::new(false)),
+            session_generation: Arc::new(AtomicU64::new(0)),
             latest_filters: Arc::new(std::sync::Mutex::new((
                 String::new(),
                 String::new(),
@@ -467,7 +472,14 @@ impl CommunityAddonsController {
 
     pub fn reset_for_profile_switch(&self) {
         self.adult_unlocked.store(false, Ordering::Release);
+        self.session_generation.fetch_add(1, Ordering::AcqRel);
         LATEST_REQUEST_REVISION.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Sign-out ends the session that may have unlocked adult
+    /// listings; the next user must not inherit that visibility.
+    pub fn reset_for_logout(&self) {
+        self.reset_for_profile_switch();
     }
 
     pub fn filters_changed(
@@ -568,9 +580,21 @@ impl CommunityAddonsController {
         // session-only toggle that resets on profile switch/logout.
         let ui = ui.clone();
         let adult_unlocked = Arc::clone(&self.adult_unlocked);
+        let session_generation = Arc::clone(&self.session_generation);
+        let generation = self.session_generation.load(Ordering::Acquire);
         let latest_filters = Arc::clone(&self.latest_filters);
         tokio::spawn(async move {
+            if session_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
             adult_unlocked.store(true, Ordering::Release);
+            // A switch/logout may have landed between the check and
+            // the store; undo the unlock instead of leaking it into
+            // the next session.
+            if session_generation.load(Ordering::Acquire) != generation {
+                adult_unlocked.store(false, Ordering::Release);
+                return;
+            }
             ui.emit(UiEvent::CommunityAdultUnlocked);
             let ((media_type, sort, category, query), revision) = {
                 let latest = latest_filters
@@ -805,6 +829,35 @@ mod tests {
         let addon = addon(AddonAudience::Adult);
         assert!(!visible_for_profile(&addon, false));
         assert!(visible_for_profile(&addon, true));
+    }
+
+    #[tokio::test]
+    async fn logout_resets_adult_unlock() {
+        let controller = CommunityAddonsController::new();
+        controller.unlock_adult(
+            &crate::ui::UiHandle::noop(),
+            "",
+            "Movie",
+            "Most starred",
+            "",
+            "",
+        );
+        for _ in 0..200 {
+            if controller.adult_unlocked.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            controller.adult_unlocked.load(Ordering::Acquire),
+            "the unlock task enables adult visibility in its own session"
+        );
+
+        controller.reset_for_logout();
+        assert!(
+            !controller.adult_unlocked.load(Ordering::Acquire),
+            "sign-out must not leave adult listings visible to the next user"
+        );
     }
 
     #[test]
