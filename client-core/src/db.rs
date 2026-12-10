@@ -386,7 +386,9 @@ async fn migrate_profiles(transaction: &turso::transaction::Transaction<'_>) -> 
 /// upstream `stremio-core` cloud profiles own profile switching:
 ///
 /// - every bucket row of the previously active local profile is copied
-///   into the unscoped `core_storage` table (the legacy
+///   into the unscoped `core_storage` table, replacing any stale
+///   unscoped value for the same key while preserving unscoped keys
+///   the active profile has no scoped row for (the legacy
 ///   `profile_core_storage` table is left in place, ignored);
 /// - desktop-only tables whose `profile_id` now holds a plain scope
 ///   key (upstream `UserId`, or `"default"`) are rebuilt without the
@@ -403,12 +405,13 @@ async fn migrate_to_single_account_scope(
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );
-             INSERT OR IGNORE INTO core_storage (key, value)
+             INSERT INTO core_storage (key, value)
              SELECT key, value FROM profile_core_storage
              WHERE profile_id = COALESCE(
                  (SELECT value FROM app_state WHERE key = 'active_profile_id'),
                  (SELECT id FROM local_profiles ORDER BY created_at, id LIMIT 1)
-             );",
+             )
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
         )
         .await?;
 
@@ -955,6 +958,14 @@ mod tests {
         )
         .await
         .expect("set active profile");
+        // A stale unscoped value must be replaced by the active
+        // profile's scoped row, while an unscoped-only key survives.
+        conn.execute_batch(
+            "INSERT INTO core_storage (key, value) VALUES ('profile', 'stale-unscoped');
+             INSERT INTO core_storage (key, value) VALUES ('unscoped-only', 'kept');",
+        )
+        .await
+        .expect("seed unscoped buckets");
         for (profile_id, value) in [(active, "active-bucket"), (other, "other-bucket")] {
             conn.execute(
                 "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, 'profile', ?)",
@@ -988,7 +999,26 @@ mod tests {
         assert_eq!(
             copied.as_deref(),
             Some("active-bucket"),
-            "only the previously active local profile's buckets move to the single scope"
+            "the active profile's scoped bucket replaces the stale unscoped value"
+        );
+        drop(rows);
+
+        let mut rows = conn
+            .query(
+                "SELECT value FROM core_storage WHERE key = 'unscoped-only'",
+                (),
+            )
+            .await
+            .expect("query unscoped-only bucket");
+        let kept = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| row.get::<String>(0).expect("bucket value"));
+        assert_eq!(
+            kept.as_deref(),
+            Some("kept"),
+            "unscoped keys without a scoped counterpart are preserved"
         );
         drop(rows);
 
