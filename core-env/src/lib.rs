@@ -463,9 +463,10 @@ pub async fn ensure_storage_schema_current() -> Result<(), EnvError> {
         Some(version) if version >= SCHEMA_VERSION => Ok(()),
         Some(version) if version > 0 => DesktopEnv::migrate_storage_schema().await,
         _ => {
-            let profile_exists = DesktopEnv::get_storage::<serde_json::Value>(PROFILE_STORAGE_KEY)
-                .await?
-                .is_some();
+            // Raw existence only: deserializing the profile here would
+            // hydrate it from the credential vault (and could fail on a
+            // locked vault) just to decide whether to stamp the version.
+            let profile_exists = query_storage_value(PROFILE_STORAGE_KEY).await?.is_some();
             if profile_exists {
                 DesktopEnv::set_storage(SCHEMA_VERSION_STORAGE_KEY, Some(&SCHEMA_VERSION)).await
             } else {
