@@ -497,12 +497,14 @@ async fn migrate_profile_settings_scope(
     Ok(())
 }
 
-/// Re-keys the selected legacy profile's enabled Real-Debrid,
-/// `AllDebrid`, TMDB, and notification integration rows to that
-/// profile's upstream-user scope (the `auth.user.id` in the copied
-/// `profile` bucket, or `"default"` for a guest profile — including
-/// when no profile row was stored at all), preserving each row's
-/// vault `credential_ref`. The v3 rebuild above copied `profile_id`
+/// Re-keys the selected legacy profile's enabled integration rows
+/// to that profile's upstream-user scope (the `auth.user._id` in
+/// the copied `profile` bucket, or `"default"` for a guest profile
+/// — including when no profile row was stored at all), preserving
+/// each row's vault `credential_ref`. Every provider migrates: the
+/// account-scoped lookups match on `profile_id` alone, so a
+/// provider whitelist here would strand any provider it omitted.
+/// The v3 rebuild above copied `profile_id`
 /// verbatim, which the account-scoped integration lookups can never
 /// match. Rows already keyed by an upstream scope are untouched, so
 /// this also repairs databases that already applied v3.
@@ -560,34 +562,23 @@ async fn migrate_legacy_integration_scope(
         return Ok(());
     }
 
-    for provider in [
-        "debrid:real-debrid",
-        "debrid:all-debrid",
-        "debrid:premiumize",
-        "debrid:debrid-link",
-        "debrid:torbox",
-        "metadata:tmdb",
-        "webhook",
-        "telegram",
-    ] {
-        transaction
-            .execute(
-                "INSERT OR IGNORE INTO profile_integrations (
-                     profile_id, provider, enabled, credential_ref, metadata_json
-                 ) SELECT ?, provider, enabled, credential_ref, metadata_json
-                     FROM profile_integrations
-                    WHERE profile_id = ? AND provider = ? AND enabled = 1",
-                (destination.clone(), legacy_id.clone(), provider),
-            )
-            .await?;
-        transaction
-            .execute(
-                "DELETE FROM profile_integrations
-                  WHERE profile_id = ? AND provider = ? AND enabled = 1",
-                (legacy_id.clone(), provider),
-            )
-            .await?;
-    }
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO profile_integrations (
+                 profile_id, provider, enabled, credential_ref, metadata_json
+             ) SELECT ?, provider, enabled, credential_ref, metadata_json
+                 FROM profile_integrations
+                WHERE profile_id = ? AND enabled = 1",
+            (destination, legacy_id.clone()),
+        )
+        .await?;
+    transaction
+        .execute(
+            "DELETE FROM profile_integrations
+              WHERE profile_id = ? AND enabled = 1",
+            (legacy_id,),
+        )
+        .await?;
     Ok(())
 }
 
@@ -1199,8 +1190,10 @@ mod tests {
             ("debrid:debrid-link", format!("debrid/{active}/debrid-link")),
             ("debrid:torbox", format!("debrid/{active}/torbox")),
             ("metadata:tmdb", format!("metadata/{active}/tmdb")),
+            ("metadata:omdb", format!("metadata/{active}/omdb")),
             ("webhook", format!("notification/{active}/webhook")),
             ("telegram", format!("notification/{active}/telegram")),
+            ("theintrodb", format!("provider/{active}/theintrodb")),
         ] {
             conn.execute(
                 "INSERT INTO profile_integrations (profile_id, provider, enabled, credential_ref, metadata_json)
@@ -1314,6 +1307,11 @@ mod tests {
                     format!("debrid/{active}/torbox"),
                 ),
                 (
+                    "metadata:omdb".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("metadata/{active}/omdb"),
+                ),
+                (
                     "metadata:tmdb".to_owned(),
                     "upstream-user-1".to_owned(),
                     format!("metadata/{active}/tmdb"),
@@ -1322,6 +1320,11 @@ mod tests {
                     "telegram".to_owned(),
                     "upstream-user-1".to_owned(),
                     format!("notification/{active}/telegram"),
+                ),
+                (
+                    "theintrodb".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("provider/{active}/theintrodb"),
                 ),
                 (
                     "webhook".to_owned(),
@@ -1337,7 +1340,7 @@ mod tests {
         // `local_profiles` row: inserts must not fail the legacy FK.
         conn.execute(
             "INSERT INTO profile_integrations (profile_id, provider, enabled)
-             VALUES ('upstream-user-1', 'metadata:omdb', 1)",
+             VALUES ('upstream-user-1', 'metadata:fanart', 1)",
             (),
         )
         .await
