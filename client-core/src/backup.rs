@@ -264,12 +264,12 @@ fn legacy_profile_bucket_json(
 }
 
 /// The upstream scope a legacy profile's integrations belong to:
-/// its `auth.user.id` in the archived profile bucket, or the guest
+/// its `auth.user._id` in the archived profile bucket, or the guest
 /// scope when the bucket carries no signed-in user.
 fn legacy_upstream_scope(payload: &DatabasePayload, legacy_profile_id: &str) -> String {
     legacy_profile_bucket_json(payload, legacy_profile_id)
         .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-        .and_then(|value| value["auth"]["user"]["id"].as_str().map(ToOwned::to_owned))
+        .and_then(|value| value["auth"]["user"]["_id"].as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| crate::profile_scope::DEFAULT_SCOPE.to_owned())
 }
 
@@ -1390,7 +1390,7 @@ mod tests {
                     && row.get(1).and_then(serde_json::Value::as_str) == Some("profile")
                 {
                     row[2] = serde_json::json!(
-                        r#"{"auth":{"user":{"id":"upstream-1"},"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#
+                        r#"{"auth":{"user":{"_id":"upstream-1"},"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#
                     );
                 }
             }

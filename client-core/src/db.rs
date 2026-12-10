@@ -554,7 +554,7 @@ async fn migrate_legacy_integration_scope(
     let destination = profile_json
         .as_deref()
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|value| value["auth"]["user"]["id"].as_str().map(ToOwned::to_owned))
+        .and_then(|value| value["auth"]["user"]["_id"].as_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| crate::profile_scope::DEFAULT_SCOPE.to_owned());
     if destination == legacy_id {
         return Ok(());
@@ -563,6 +563,9 @@ async fn migrate_legacy_integration_scope(
     for provider in [
         "debrid:real-debrid",
         "debrid:all-debrid",
+        "debrid:premiumize",
+        "debrid:debrid-link",
+        "debrid:torbox",
         "metadata:tmdb",
         "webhook",
         "telegram",
@@ -1163,7 +1166,7 @@ mod tests {
         .await
         .expect("seed unscoped buckets");
         let active_profile_bucket =
-            r#"{"auth":{"user":{"id":"upstream-user-1"},"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#;
+            r#"{"auth":{"user":{"_id":"upstream-user-1"},"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#;
         for (profile_id, value) in [(active, active_profile_bucket), (other, "other-bucket")] {
             conn.execute(
                 "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, 'profile', ?)",
@@ -1192,6 +1195,9 @@ mod tests {
         .expect("insert legacy Real-Debrid row");
         for (provider, credential_ref) in [
             ("debrid:all-debrid", format!("debrid/{active}/all-debrid")),
+            ("debrid:premiumize", format!("debrid/{active}/premiumize")),
+            ("debrid:debrid-link", format!("debrid/{active}/debrid-link")),
+            ("debrid:torbox", format!("debrid/{active}/torbox")),
             ("metadata:tmdb", format!("metadata/{active}/tmdb")),
             ("webhook", format!("notification/{active}/webhook")),
             ("telegram", format!("notification/{active}/telegram")),
@@ -1288,9 +1294,24 @@ mod tests {
                     format!("debrid/{active}/all-debrid"),
                 ),
                 (
+                    "debrid:debrid-link".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("debrid/{active}/debrid-link"),
+                ),
+                (
+                    "debrid:premiumize".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("debrid/{active}/premiumize"),
+                ),
+                (
                     "debrid:real-debrid".to_owned(),
                     "upstream-user-1".to_owned(),
                     format!("debrid/{active}/real-debrid"),
+                ),
+                (
+                    "debrid:torbox".to_owned(),
+                    "upstream-user-1".to_owned(),
+                    format!("debrid/{active}/torbox"),
                 ),
                 (
                     "metadata:tmdb".to_owned(),
