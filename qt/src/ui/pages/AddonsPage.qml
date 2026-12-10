@@ -117,6 +117,7 @@ Item {
                 variant: "primary"
                 iconName: "add-to-library"
                 text: qsTr("+ Add addon")
+                enabled: AddonsController.canMutateAddons
                 onClicked: AddonsController.openAddAddonModal()
             }
 
@@ -144,6 +145,41 @@ Item {
                     addonsSearchDebounce.stop();
                     addonsPageRoot.lastSyncedSearch = addonsSearchField.text;
                     AddonsController.setSearch(addonsSearchField.text);
+                }
+            }
+        }
+
+        // Add-on mutation lock notice (restricted sub-profile)
+        Rectangle {
+            visible: !AddonsController.canMutateAddons
+            Layout.fillWidth: true
+            implicitHeight: addonsLockedRow.implicitHeight + Theme.spaceMd * 2
+            radius: Theme.radiusMd
+            color: Theme.surface
+            border.color: Theme.warning
+            border.width: Theme.borderWidth
+
+            RowLayout {
+                id: addonsLockedRow
+
+                anchors.fill: parent
+                anchors.margins: Theme.spaceMd
+                spacing: Theme.spaceMd
+
+                AppIcon {
+                    iconName: "lock"
+                    iconSize: 18
+                    tintColor: Theme.warning
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    text: AddonsController.addonsLocked ? qsTr("Add-ons are locked for this profile.") : qsTr(
+                                                              "This profile cannot manage add-ons.")
+                    color: Theme.textPrimary
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontBody
+                    wrapMode: Text.WordWrap
                 }
             }
         }

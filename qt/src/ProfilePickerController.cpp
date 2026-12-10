@@ -68,6 +68,10 @@ QString ProfilePickerController::activeProfileName() const {
     return m_selectedProfileName;
 }
 
+QString ProfilePickerController::activeProfileGravatar() const {
+    return m_activeProfileGravatar;
+}
+
 bool ProfilePickerController::loading() const {
     return m_loading;
 }
@@ -257,9 +261,11 @@ void ProfilePickerController::handleProfilesUpdated(const CloudProfilesState& st
     m_canManageAddons = state.canManageAddons;
     m_selectedProfileId = state.activeProfileId;
     m_selectedProfileName.clear();
+    m_activeProfileGravatar.clear();
     for (const auto& entry : state.profiles) {
         if (entry.id == m_selectedProfileId) {
             m_selectedProfileName = entry.name;
+            m_activeProfileGravatar = entry.gravatar;
             break;
         }
     }

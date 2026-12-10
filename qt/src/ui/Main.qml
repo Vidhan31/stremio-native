@@ -10,6 +10,9 @@ T.ApplicationWindow {
 
     readonly property bool startupPending: !BridgeClient.sessionReady || !AuthController.authReady
     readonly property bool workspaceActive: !startupPending && (AuthController.authenticated || AuthController.guest)
+    // The cloud profile picker only ever shows for a signed-in account:
+    // never for guests or while unauthenticated on the auth page.
+    readonly property bool profilePickerActive: ProfilePickerController.open && AuthController.authenticated
     readonly property bool inPlayerRoute: workspaceActive && NavigationState.showPlayer
     readonly property bool inDetailsRoute: workspaceActive && !inPlayerRoute && NavigationState.showDetails
 
@@ -51,19 +54,19 @@ T.ApplicationWindow {
     Shortcut {
         sequences: [StandardKey.Find]
         enabled: window.workspaceActive && !window.inDetailsRoute && !window.inPlayerRoute &&
-                 !ProfilePickerController.open && !addonDetailsDialog.opened
+                 !window.profilePickerActive && !addonDetailsDialog.opened
         onActivated: topBar.focusSearch()
     }
 
     Shortcut {
         sequences: ["Alt+Left"]
-        enabled: window.workspaceActive && !ProfilePickerController.open && !addonDetailsDialog.opened
+        enabled: window.workspaceActive && !window.profilePickerActive && !addonDetailsDialog.opened
         onActivated: NavigationState.back()
     }
 
     Shortcut {
         sequences: ["Alt+Right"]
-        enabled: window.workspaceActive && !ProfilePickerController.open && !addonDetailsDialog.opened
+        enabled: window.workspaceActive && !window.profilePickerActive && !addonDetailsDialog.opened
         onActivated: NavigationState.forward()
     }
 
@@ -96,14 +99,14 @@ T.ApplicationWindow {
         objectName: "startupSplashPage"
         anchors.fill: parent
         visible: window.startupPending
-        enabled: !ProfilePickerController.open
+        enabled: !window.profilePickerActive
     }
 
     AuthPage {
         objectName: "authPage"
         anchors.fill: parent
         visible: !window.startupPending && !AuthController.authenticated && !AuthController.guest
-        enabled: !ProfilePickerController.open
+        enabled: !window.profilePickerActive
     }
 
     // Main authenticated shell (Board, Discover, Search, Details, unported tabs)
@@ -112,7 +115,7 @@ T.ApplicationWindow {
         anchors.fill: parent
         spacing: 0
         visible: window.workspaceActive && !window.inPlayerRoute
-        enabled: !ProfilePickerController.open
+        enabled: !window.profilePickerActive
 
         NavRail {
             Layout.fillHeight: true
@@ -194,14 +197,14 @@ T.ApplicationWindow {
     PlayerPlaceholderPage {
         anchors.fill: parent
         visible: window.inPlayerRoute
-        enabled: !ProfilePickerController.open
+        enabled: !window.profilePickerActive
     }
 
     // Post-login / in-session cloud profile switcher (opened from the
     // top bar, or automatically when signed in with multiple profiles)
     ProfilePickerView {
         anchors.fill: parent
-        canDismiss: BridgeClient.sessionReady
+        canDismiss: BridgeClient.sessionReady && AuthController.authenticated
     }
 
     AddonDetailsDialog {
@@ -214,7 +217,7 @@ T.ApplicationWindow {
 
         anchors.fill: parent
         z: 100
-        enabled: !ProfilePickerController.open
+        enabled: !window.profilePickerActive
 
         AppBanner {
             x: Theme.spaceXl

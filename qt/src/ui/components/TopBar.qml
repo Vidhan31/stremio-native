@@ -294,7 +294,8 @@ Rectangle {
                     spacing: Theme.spaceXs
 
                     AppAvatar {
-                        avatarSource: AuthController.avatarSource
+                        avatarSource: ProfilePickerController.activeProfileGravatar.length > 0
+                                      ? ProfilePickerController.activeProfileGravatar : AuthController.avatarSource
                         avatarLetter: AuthController.avatarLetter
                         guest: AuthController.guest
                         avatarSize: 32
@@ -347,8 +348,8 @@ Rectangle {
                                 text: {
                                     const accountText = AuthController.authenticated ? qsTr("Signed in") : qsTr(
                                                                                            "Limited guest browsing");
-                                    if (ProfilePickerController.selectedProfileName.length > 0) {
-                                        return ProfilePickerController.selectedProfileName + " • " + accountText;
+                                    if (ProfilePickerController.activeProfileName.length > 0) {
+                                        return ProfilePickerController.activeProfileName + " • " + accountText;
                                     }
                                     return accountText;
                                 }
@@ -367,6 +368,7 @@ Rectangle {
                         }
 
                         AppButton {
+                            visible: AuthController.authenticated
                             Layout.fillWidth: true
                             variant: "ghost"
                             iconName: "home-outline"

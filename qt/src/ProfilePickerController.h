@@ -30,6 +30,7 @@ class ProfilePickerController final : public QObject {
     Q_PROPERTY(QString selectedProfileId READ selectedProfileId NOTIFY profilesChanged FINAL)
     Q_PROPERTY(QString selectedProfileName READ selectedProfileName NOTIFY profilesChanged FINAL)
     Q_PROPERTY(QString activeProfileName READ activeProfileName NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(QString activeProfileGravatar READ activeProfileGravatar NOTIFY profilesChanged FINAL)
     Q_PROPERTY(bool loading READ loading NOTIFY stateChanged FINAL)
     Q_PROPERTY(bool isMasterAccount READ isMasterAccount NOTIFY profilesChanged FINAL)
     Q_PROPERTY(bool canManageProfiles READ canManageProfiles NOTIFY profilesChanged FINAL)
@@ -53,6 +54,7 @@ public:
     QString selectedProfileId() const;
     QString selectedProfileName() const;
     QString activeProfileName() const;
+    QString activeProfileGravatar() const;
     bool loading() const;
     bool isMasterAccount() const;
     bool canManageProfiles() const;
@@ -93,6 +95,7 @@ private:
     ProfileListModel* m_profilesModel = nullptr;
     QString m_selectedProfileId;
     QString m_selectedProfileName;
+    QString m_activeProfileGravatar;
     bool m_isMasterAccount = false;
     bool m_canManageProfiles = false;
     quint32 m_maxProfiles = 0;

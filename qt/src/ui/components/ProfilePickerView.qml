@@ -20,7 +20,7 @@ Rectangle {
     property Item previouslyFocusedItem: null
     readonly property list<string> avatarOptions: ["0", "1", "2", "3", "4", "5", "6", "7"]
 
-    visible: ProfilePickerController.open
+    visible: ProfilePickerController.open && AuthController.authenticated
     color: Theme.scrim
     z: 90
 
@@ -353,21 +353,35 @@ Rectangle {
                                     elide: Text.ElideRight
                                 }
 
-                                Text {
+                                RowLayout {
                                     Layout.alignment: Qt.AlignHCenter
-                                    text: {
-                                        if (profileTile.isMaster) {
-                                            return qsTr("Master");
-                                        }
-                                        if (profileTile.hasPin) {
-                                            return qsTr("PIN protected");
-                                        }
-                                        return profileTile.canManageAddons ? "" : qsTr("Add-ons locked");
+                                    spacing: Theme.spaceXs
+
+                                    AppIcon {
+                                        visible: profileTile.hasPin && !profileTile.isMaster
+                                        iconName: "lock"
+                                        iconSize: 12
+                                        tintColor: Theme.textMuted
                                     }
-                                    textFormat: Text.PlainText
-                                    color: Theme.textMuted
-                                    font.family: Theme.fontFamily
-                                    font.pixelSize: Theme.fontMicro
+
+                                    Text {
+                                        text: {
+                                            if (profileTile.isMaster) {
+                                                return qsTr("Master");
+                                            }
+                                            if (profileTile.locked) {
+                                                return qsTr("Locked");
+                                            }
+                                            if (profileTile.hasPin) {
+                                                return qsTr("PIN protected");
+                                            }
+                                            return profileTile.canManageAddons ? "" : qsTr("Add-ons locked");
+                                        }
+                                        textFormat: Text.PlainText
+                                        color: Theme.textMuted
+                                        font.family: Theme.fontFamily
+                                        font.pixelSize: Theme.fontMicro
+                                    }
                                 }
                             }
 
@@ -484,7 +498,7 @@ Rectangle {
                     id: createPinInput
 
                     Layout.fillWidth: true
-                    label: qsTr("Profile PIN (optional, 4-12 digits)")
+                    label: qsTr("Profile PIN (optional)")
                     placeholderText: qsTr("Leave blank for no PIN")
                     isPassword: true
                 }
@@ -578,7 +592,7 @@ Rectangle {
                     id: editNewPinInput
 
                     Layout.fillWidth: true
-                    label: qsTr("New PIN (optional, 4-12 digits)")
+                    label: qsTr("New PIN (optional)")
                     placeholderText: qsTr("Leave blank to keep existing PIN")
                     isPassword: true
                 }

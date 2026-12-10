@@ -157,7 +157,7 @@ T.Popup {
                 text: qsTr("Install")
                 Accessible.defaultButton: true
                 KeyNavigation.tab: closeAddonButton
-                enabled: manifestUrlField.text.length > 0
+                enabled: manifestUrlField.text.length > 0 && AddonsController.canMutateAddons
                 onClicked: {
                     AddonsController.installAddon(manifestUrlField.text);
                     addonDetailsDialogRoot.close();
@@ -325,6 +325,18 @@ T.Popup {
                     }
                 }
             }
+        }
+
+        Text {
+            visible: AddonsController.detailsHasAddon && !AddonsController.canMutateAddons &&
+                     !AddonsController.detailsConfigurationRequired
+            Layout.fillWidth: true
+            text: AddonsController.addonsLocked ? qsTr("Add-ons are locked for this profile.") : qsTr(
+                                                      "This profile cannot manage add-ons.")
+            color: Theme.warning
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+            wrapMode: Text.WordWrap
         }
 
         RowLayout {
