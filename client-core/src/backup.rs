@@ -216,7 +216,19 @@ async fn restore_payload_into_conn(
             .map_err(|_| BackupError::Database)?;
     }
     for table in RESTORE_TABLES {
-        let rows = payload.tables.remove(table).unwrap_or_default();
+        let mut rows = payload.tables.remove(table).unwrap_or_default();
+        if table == "download_jobs" {
+            // Legacy archives key jobs by the local profile that owned
+            // them; the current client reads device-wide jobs only.
+            // Keep each job id and credential reference, re-scope the
+            // row to the device scope so it stays visible.
+            for row in &mut rows {
+                if row.len() > 1 {
+                    row[1] =
+                        serde_json::Value::String(crate::profile_scope::DEFAULT_SCOPE.to_owned());
+                }
+            }
+        }
         restore_table(&transaction, table, rows).await?;
     }
     transaction
@@ -813,6 +825,63 @@ mod tests {
             value.as_deref(),
             Some("legacy-bucket"),
             "legacy archives restore their profile core storage rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_legacy_download_jobs_are_rescoped_to_device_scope() {
+        let mut conn = open_test_restore_db().await;
+
+        let mut payload = DatabasePayload {
+            tables: BTreeMap::from([(
+                "download_jobs".to_owned(),
+                vec![vec![
+                    serde_json::json!("job-1"),
+                    serde_json::json!("legacy-profile-1"),
+                    serde_json::json!("Title"),
+                    serde_json::json!("title.mkv"),
+                    serde_json::json!("/tmp/title.mkv"),
+                    serde_json::json!("queued"),
+                    serde_json::json!("direct-http"),
+                    serde_json::json!("download/legacy-profile-1/job-1"),
+                    serde_json::json!(0),
+                    serde_json::json!(null),
+                    serde_json::json!(null),
+                    serde_json::json!(1),
+                    serde_json::json!(1),
+                    serde_json::json!(null),
+                ]],
+            )]),
+        };
+        restore_payload_into_conn(&mut conn, &mut payload)
+            .await
+            .expect("restore legacy download payload");
+
+        let mut rows = conn
+            .query(
+                "SELECT profile_id, credential_ref FROM download_jobs WHERE id = 'job-1'",
+                (),
+            )
+            .await
+            .expect("query restored job");
+        let restored = rows
+            .next()
+            .await
+            .expect("next row")
+            .map(|row| {
+                (
+                    row.get::<String>(0).expect("job scope"),
+                    row.get::<String>(1).expect("credential ref"),
+                )
+            })
+            .expect("job row present");
+        assert_eq!(
+            restored,
+            (
+                crate::profile_scope::DEFAULT_SCOPE.to_owned(),
+                "download/legacy-profile-1/job-1".to_owned()
+            ),
+            "legacy jobs land in the device scope keeping id and credential reference"
         );
     }
 
