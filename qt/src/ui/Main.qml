@@ -16,6 +16,21 @@ T.ApplicationWindow {
     readonly property bool inPlayerRoute: workspaceActive && NavigationState.showPlayer
     readonly property bool inDetailsRoute: workspaceActive && !inPlayerRoute && NavigationState.showDetails
 
+    function onInPlayerRouteChanged(): void {
+        ProfilePickerController.setPlaybackActive(window.inPlayerRoute);
+    }
+
+    Connections {
+        target: ProfilePickerController
+
+        function onStateChanged(): void {
+            if (ProfilePickerController.locked) {
+                addonDetailsDialog.close();
+                ContentSettingsController.close();
+            }
+        }
+    }
+
     readonly property bool inUnportedTab: workspaceActive && !NavigationState.showDetails &&
                                           !NavigationState.showPlayer && NavigationState.activeTab
                                           !== NavigationState.BoardTab && NavigationState.activeTab
@@ -75,6 +90,7 @@ T.ApplicationWindow {
     Component.onCompleted: {
         BridgeClient.startSession();
         BridgeClient.setLogicalWidth(window.width);
+        ProfilePickerController.setPlaybackActive(window.inPlayerRoute);
     }
 
     onWidthChanged: BridgeClient.setLogicalWidth(window.width)
@@ -206,7 +222,7 @@ T.ApplicationWindow {
     // top bar, or automatically when signed in with multiple profiles)
     ProfilePickerView {
         anchors.fill: parent
-        canDismiss: BridgeClient.sessionReady && AuthController.authenticated
+        canDismiss: BridgeClient.sessionReady && AuthController.authenticated && !ProfilePickerController.locked
     }
 
     AddonDetailsDialog {

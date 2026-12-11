@@ -1592,7 +1592,7 @@ private slots:
         QCOMPARE(picker.maxProfiles(), quint32 {5});
         QCOMPARE(picker.activeProfileId(), owner.id);
 
-        emit bridge.profilePickerStateUpdated(true, QString());
+        emit bridge.profilePickerStateUpdated(true, false, QString());
         QVERIFY(picker.open());
 
         emit bridge.profileManagerMessageReceived(QStringLiteral("Profile created"));
@@ -1624,6 +1624,75 @@ private slots:
         QVERIFY(auth.dataExportMessage().isEmpty());
     }
 
+    void profileIdleLockStateAndExpiry() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::ProfilePickerController picker(&bridge);
+
+        stremio::qt::ProfileEntry owner;
+        owner.id = QStringLiteral("master-1");
+        owner.name = QStringLiteral("Main");
+        owner.isMaster = true;
+        owner.selected = true;
+
+        stremio::qt::ProfileEntry kids;
+        kids.id = QStringLiteral("sub-2");
+        kids.name = QStringLiteral("Kids");
+        kids.hasPin = true;
+
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        stremio::qt::CloudProfilesState state;
+        state.profiles = {owner, kids};
+        state.isMasterAccount = true;
+        state.activeProfileId = owner.id;
+        state.profileLockTimeoutMs = 300'000;
+        state.canEditProfileLockTimeout = true;
+        state.idleLockEligible = true;
+        // Last activity 10 minutes ago with a 5-minute timeout (sleep/wake gap).
+        state.profileLockLastActivityMs = nowMs - 600'000;
+        emit bridge.cloudProfilesUpdated(state);
+
+        QVERIFY(picker.idleLockEligible());
+        QVERIFY(picker.canEditProfileLockTimeout());
+        QVERIFY(picker.canLockProfile());
+        QCOMPARE(picker.profileLockTimeoutMs(), quint32 {300'000});
+
+        // Wall-clock expiry fires even though the monotonic timer just started.
+        QVERIFY(picker.evaluateIdleLock());
+
+        // Playback suppresses expiry and refreshes activity.
+        picker.setPlaybackActive(true);
+        QVERIFY(!picker.evaluateIdleLock());
+        picker.setPlaybackActive(false);
+        QVERIFY(!picker.evaluateIdleLock());
+
+        // Locked state is Rust-authoritative; closePicker is refused.
+        emit bridge.profilePickerStateUpdated(true, true, QString());
+        QVERIFY(picker.locked());
+        QVERIFY(picker.open());
+        QVERIFY(!picker.evaluateIdleLock());
+        picker.closePicker();
+        QVERIFY(picker.locked());
+        QVERIFY(picker.open());
+
+        // Unlock refreshes the idle window.
+        emit bridge.profilePickerStateUpdated(false, false, QString());
+        QVERIFY(!picker.locked());
+        QVERIFY(!picker.evaluateIdleLock());
+
+        // Sub-profile snapshot: timeout editor locked to the master.
+        state.isMasterAccount = false;
+        state.canEditProfileLockTimeout = false;
+        emit bridge.cloudProfilesUpdated(state);
+        QVERIFY(!picker.canEditProfileLockTimeout());
+
+        // Disabled timeout never expires.
+        state.profileLockTimeoutMs = 0;
+        state.idleLockEligible = false;
+        emit bridge.cloudProfilesUpdated(state);
+        QVERIFY(!picker.idleLockEligible());
+        QVERIFY(!picker.evaluateIdleLock());
+    }
+
     void profileManagerFailureClearsLoadingAndSurfacesError() {
         // Successful dispatch without a live Rust session, so the
         // pending-operation paths run deterministically. (The suite's
@@ -1633,7 +1702,7 @@ private slots:
         bridge.setForcedDispatchResultForTest(true);
         stremio::qt::ProfilePickerController picker(&bridge);
 
-        emit bridge.profilePickerStateUpdated(true, QString());
+        emit bridge.profilePickerStateUpdated(true, false, QString());
         QVERIFY(picker.open());
 
         // Dispatch succeeds: the operation stays pending (loading,

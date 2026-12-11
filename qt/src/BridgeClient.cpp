@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -240,9 +241,10 @@ struct CallbackAccess {
         });
     }
 
-    static void onProfilePickerState(std::size_t receiver, bool open, const QString& error) {
-        postToReceiver(receiver,
-                       [open, error](BridgeClient* client) { client->handleRustProfilePickerState(open, error); });
+    static void onProfilePickerState(std::size_t receiver, bool open, bool locked, const QString& error) {
+        postToReceiver(receiver, [open, locked, error](BridgeClient* client) {
+            client->handleRustProfilePickerState(open, locked, error);
+        });
     }
 
     static void onProfileManagerMessage(std::size_t receiver, const QString& message) {
@@ -470,7 +472,7 @@ struct BridgeClient::Impl {
     std::optional<float> pendingLogicalWidth;
 
     std::optional<CloudProfilesState> lastProfiles;
-    std::optional<std::pair<bool, QString>> lastPickerState;
+    std::optional<std::tuple<bool, bool, QString>> lastPickerState;
     std::optional<AuthState> lastAuth;
     std::optional<NavigationSnapshotState> lastNav;
     std::optional<BoardSyncState> lastBoard;
@@ -859,8 +861,9 @@ void BridgeClient::replayProfilesState() const {
         emit const_cast<BridgeClient*>(this)->cloudProfilesUpdated(*m_impl->lastProfiles);
     }
     if (m_impl->lastPickerState.has_value()) {
-        emit const_cast<BridgeClient*>(this)->profilePickerStateUpdated(m_impl->lastPickerState->first,
-                                                                        m_impl->lastPickerState->second);
+        emit const_cast<BridgeClient*>(this)->profilePickerStateUpdated(std::get<0>(*m_impl->lastPickerState),
+                                                                        std::get<1>(*m_impl->lastPickerState),
+                                                                        std::get<2>(*m_impl->lastPickerState));
     }
 }
 
@@ -1033,9 +1036,9 @@ void BridgeClient::handleRustAddonPermissionsUpdated(bool addonsLocked, bool can
     emit addonPermissionsUpdated(addonsLocked, canManageAddons);
 }
 
-void BridgeClient::handleRustProfilePickerState(bool open, const QString& error) {
-    m_impl->lastPickerState = std::make_pair(open, error);
-    emit profilePickerStateUpdated(open, error);
+void BridgeClient::handleRustProfilePickerState(bool open, bool locked, const QString& error) {
+    m_impl->lastPickerState = std::make_tuple(open, locked, error);
+    emit profilePickerStateUpdated(open, locked, error);
 }
 
 void BridgeClient::handleRustProfileManagerMessage(const QString& message) {
@@ -1083,7 +1086,7 @@ void BridgeClient::handleRustLoggedOut() {
     // A cloud picker left open across logout must not replay as open
     // for a later-created controller; the picker also closes itself
     // on the loggedOut signal below.
-    m_impl->lastPickerState = std::make_pair(false, QString {});
+    m_impl->lastPickerState = std::make_tuple(false, false, QString {});
     StremioImageProvider* provider = nullptr;
     {
         const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
@@ -1367,6 +1370,10 @@ void on_cloud_profiles_updated(std::size_t receiver, const CloudProfilesData& da
     state.activeProfileId = stremio::qt::toQString(data.active_profile_id);
     state.addonsLocked = data.addons_locked;
     state.canManageAddons = data.can_manage_addons;
+    state.profileLockTimeoutMs = data.profile_lock_timeout_ms;
+    state.canEditProfileLockTimeout = data.can_edit_profile_lock_timeout;
+    state.idleLockEligible = data.idle_lock_eligible;
+    state.profileLockLastActivityMs = data.profile_lock_last_activity_ms;
     stremio::qt::CallbackAccess::onCloudProfiles(receiver, state);
 }
 
@@ -1374,8 +1381,8 @@ void on_addon_permissions_changed(std::size_t receiver, bool addons_locked, bool
     stremio::qt::CallbackAccess::onAddonPermissions(receiver, addons_locked, can_manage_addons);
 }
 
-void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error) {
-    stremio::qt::CallbackAccess::onProfilePickerState(receiver, open, stremio::qt::toQString(error));
+void on_profile_picker_state(std::size_t receiver, bool open, bool locked, rust::Str error) {
+    stremio::qt::CallbackAccess::onProfilePickerState(receiver, open, locked, stremio::qt::toQString(error));
 }
 
 void on_profile_manager_message(std::size_t receiver, rust::Str message) {

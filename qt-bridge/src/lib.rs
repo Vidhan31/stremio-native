@@ -91,6 +91,10 @@ mod bridge_impl {
             active_profile_id: String,
             addons_locked: bool,
             can_manage_addons: bool,
+            profile_lock_timeout_ms: u32,
+            can_edit_profile_lock_timeout: bool,
+            idle_lock_eligible: bool,
+            profile_lock_last_activity_ms: i64,
         }
 
         /// Authentication status and avatar metadata for Qt UI.
@@ -472,7 +476,7 @@ mod bridge_impl {
                 addons_locked: bool,
                 can_manage_addons: bool,
             );
-            fn on_profile_picker_state(receiver: usize, open: bool, error: &str);
+            fn on_profile_picker_state(receiver: usize, open: bool, locked: bool, error: &str);
             fn on_profile_manager_message(receiver: usize, message: &str);
             fn on_profile_manager_completed(receiver: usize);
 
@@ -564,6 +568,9 @@ mod bridge_impl {
             fn select_profile(&self, profile_id: &str, pin: &str) -> Result<()>;
             fn open_profiles_manager(&self) -> Result<()>;
             fn close_profiles_manager(&self) -> Result<()>;
+            fn set_profile_lock_timeout(&self, timeout_ms: u32) -> Result<()>;
+            fn lock_profile(&self) -> Result<()>;
+            fn record_profile_activity(&self, now_ms: i64, force: bool) -> Result<()>;
             fn select_profile_for_edit(&self, profile_id: &str) -> Result<()>;
             fn create_profile(
                 &self,
@@ -928,6 +935,18 @@ mod bridge_impl {
 
         fn close_profiles_manager(&self) -> Result<(), String> {
             self.with_controllers(|c| c.profiles.close_profiles_manager())
+        }
+
+        fn set_profile_lock_timeout(&self, timeout_ms: u32) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.set_profile_lock_timeout(timeout_ms))
+        }
+
+        fn lock_profile(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.lock_profile())
+        }
+
+        fn record_profile_activity(&self, now_ms: i64, force: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.record_profile_activity(now_ms, force))
         }
 
         fn create_profile(

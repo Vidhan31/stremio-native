@@ -109,7 +109,7 @@ signals:
     // Forwarded Rust events consumed by focused controllers/models.
     void cloudProfilesUpdated(const stremio::qt::CloudProfilesState& state);
     void addonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
-    void profilePickerStateUpdated(bool open, const QString& error);
+    void profilePickerStateUpdated(bool open, bool locked, const QString& error);
     void profileManagerMessageReceived(const QString& message);
     void profileManagerOperationCompleted();
     void profileSwitchedCleanup();
@@ -179,7 +179,7 @@ private:
     void handleRustSelectTab(int tab);
     void handleRustCloudProfilesUpdated(const CloudProfilesState& state);
     void handleRustAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
-    void handleRustProfilePickerState(bool open, const QString& error);
+    void handleRustProfilePickerState(bool open, bool locked, const QString& error);
     void handleRustProfileManagerMessage(const QString& message);
     void handleRustProfileManagerCompleted();
     void handleRustAuthUpdated(const AuthState& state);

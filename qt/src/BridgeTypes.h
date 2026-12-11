@@ -30,6 +30,10 @@ struct CloudProfilesState {
     QString activeProfileId;
     bool addonsLocked = false;
     bool canManageAddons = true;
+    quint32 profileLockTimeoutMs = 0;
+    bool canEditProfileLockTimeout = false;
+    bool idleLockEligible = false;
+    qint64 profileLockLastActivityMs = 0;
 };
 
 struct AuthState {

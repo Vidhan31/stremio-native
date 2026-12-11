@@ -743,6 +743,10 @@ pub(crate) fn dispatch_ui_event(
                         active_profile_id: snapshot.active_profile_id.clone().unwrap_or_default(),
                         addons_locked: snapshot.addons_locked,
                         can_manage_addons: snapshot.can_manage_addons,
+                        profile_lock_timeout_ms: snapshot.profile_lock_timeout_ms,
+                        can_edit_profile_lock_timeout: snapshot.can_edit_profile_lock_timeout,
+                        idle_lock_eligible: snapshot.idle_lock_eligible,
+                        profile_lock_last_activity_ms: snapshot.profile_lock_last_activity_ms,
                     },
                 );
             }
@@ -754,10 +758,10 @@ pub(crate) fn dispatch_ui_event(
             }
             UiEvent::ProfilePickerState {
                 open,
-                locked: _,
+                locked,
                 error,
             } => {
-                ffi::on_profile_picker_state(receiver, *open, error);
+                ffi::on_profile_picker_state(receiver, *open, *locked, error);
             }
             UiEvent::ProfileManagerError(message) => {
                 ffi::on_profile_manager_message(receiver, message);

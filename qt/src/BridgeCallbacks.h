@@ -40,7 +40,7 @@ void on_select_tab(std::size_t receiver, std::int32_t tab);
 
 void on_cloud_profiles_updated(std::size_t receiver, const CloudProfilesData& data);
 void on_addon_permissions_changed(std::size_t receiver, bool addons_locked, bool can_manage_addons);
-void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error);
+void on_profile_picker_state(std::size_t receiver, bool open, bool locked, rust::Str error);
 void on_profile_manager_message(std::size_t receiver, rust::Str message);
 void on_profile_manager_completed(std::size_t receiver);
 

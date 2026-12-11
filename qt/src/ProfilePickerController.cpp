@@ -5,8 +5,20 @@
 #include "qt_bridge_cxx/lib.h"
 
 #include <QByteArray>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QEvent>
+#include <QGuiApplication>
 
 #include <utility>
+
+namespace {
+
+constexpr qint64 kActivityForwardIntervalMs = 60'000;
+constexpr qint64 kMouseMoveActivityIntervalMs = 1'000;
+constexpr int kIdleCheckIntervalMs = 15'000;
+
+} // namespace
 
 namespace stremio::qt {
 
@@ -23,6 +35,20 @@ ProfilePickerController::ProfilePickerController(BridgeClient* bridge, QObject* 
                 &ProfilePickerController::handleManagerCompleted);
         connect(m_bridge, &BridgeClient::loggedOut, this, &ProfilePickerController::handleLoggedOut);
         m_bridge->replayProfilesState();
+    }
+    m_idleTimer.start();
+    m_mouseMoveTimer.start();
+    m_expiryTimer.setInterval(kIdleCheckIntervalMs);
+    connect(&m_expiryTimer, &QTimer::timeout, this, [this]() { evaluateIdleLock(); });
+    m_expiryTimer.start();
+    if (QCoreApplication* app = QCoreApplication::instance()) {
+        app->installEventFilter(this);
+    }
+}
+
+ProfilePickerController::~ProfilePickerController() {
+    if (QCoreApplication* app = QCoreApplication::instance()) {
+        app->removeEventFilter(this);
     }
 }
 
@@ -114,6 +140,30 @@ bool ProfilePickerController::canManageAddons() const {
     return m_canManageAddons;
 }
 
+bool ProfilePickerController::locked() const {
+    return m_locked;
+}
+
+quint32 ProfilePickerController::profileLockTimeoutMs() const {
+    return m_profileLockTimeoutMs;
+}
+
+bool ProfilePickerController::canEditProfileLockTimeout() const {
+    return m_canEditProfileLockTimeout;
+}
+
+bool ProfilePickerController::idleLockEligible() const {
+    return m_idleLockEligible;
+}
+
+bool ProfilePickerController::canLockProfile() const {
+    return m_profileCount > 1 || m_anyProfileHasPin;
+}
+
+QStringList ProfilePickerController::autoLockLabels() const {
+    return m_autoLockLabels;
+}
+
 ProfileListModel* ProfilePickerController::profiles() const {
     return m_profilesModel;
 }
@@ -128,6 +178,9 @@ void ProfilePickerController::openPicker() {
 }
 
 void ProfilePickerController::closePicker() {
+    if (m_locked) {
+        return;
+    }
     if (m_bridge.isNull()) {
         clearPendingManagerOperation();
         setLoading(false);
@@ -245,6 +298,96 @@ void ProfilePickerController::clearManagerMessage() {
     }
 }
 
+void ProfilePickerController::setProfileLockTimeoutMs(quint32 timeoutMs) {
+    if (m_locked || m_bridge.isNull()) {
+        return;
+    }
+    m_bridge->withActiveSession([timeoutMs](const auto& session) { session.set_profile_lock_timeout(timeoutMs); });
+}
+
+void ProfilePickerController::lockProfile() {
+    if (m_locked || !canLockProfile() || m_bridge.isNull()) {
+        return;
+    }
+    m_bridge->withActiveSession([](const auto& session) { session.lock_profile(); });
+}
+
+void ProfilePickerController::setPlaybackActive(bool active) {
+    m_playbackActive = active;
+    if (active) {
+        noteUserActivity();
+    }
+}
+
+bool ProfilePickerController::evaluateIdleLock() {
+    if (m_locked || m_open || !m_idleLockEligible || m_profileLockTimeoutMs == 0) {
+        return false;
+    }
+    if (m_playbackActive) {
+        // Watching never locks: playback counts as activity.
+        noteUserActivity();
+        return false;
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 timeoutMs = m_profileLockTimeoutMs;
+    const bool monotonicExpired = m_idleTimer.isValid() && m_idleTimer.elapsed() >= timeoutMs;
+    const bool wallExpired = m_lastActivityEpochMs > 0 && nowMs - m_lastActivityEpochMs >= timeoutMs;
+    if (!monotonicExpired && !wallExpired) {
+        return false;
+    }
+    lockProfile();
+    return true;
+}
+
+bool ProfilePickerController::eventFilter(QObject* watched, QEvent* event) {
+    switch (event->type()) {
+        case QEvent::KeyPress:
+        case QEvent::MouseButtonPress:
+        case QEvent::Wheel:
+        case QEvent::TouchBegin:
+        case QEvent::TabletPress:
+            noteUserActivity();
+            break;
+        case QEvent::MouseMove:
+            if (m_mouseMoveTimer.elapsed() >= kMouseMoveActivityIntervalMs) {
+                m_mouseMoveTimer.restart();
+                noteUserActivity();
+            }
+            break;
+        case QEvent::ApplicationStateChange:
+            if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
+                evaluateIdleLock();
+            }
+            break;
+        case QEvent::WindowActivate:
+            evaluateIdleLock();
+            break;
+        default:
+            break;
+    }
+    return QObject::eventFilter(watched, event);
+}
+
+void ProfilePickerController::noteUserActivity() {
+    if (m_locked) {
+        return;
+    }
+    m_idleTimer.restart();
+    m_lastActivityEpochMs = QDateTime::currentMSecsSinceEpoch();
+    forwardActivityIfDue(m_lastActivityEpochMs, false);
+}
+
+void ProfilePickerController::forwardActivityIfDue(qint64 nowMs, bool force) {
+    if (m_bridge.isNull() || m_locked) {
+        return;
+    }
+    if (!force && m_lastForwardedActivityMs > 0 && nowMs - m_lastForwardedActivityMs < kActivityForwardIntervalMs) {
+        return;
+    }
+    m_lastForwardedActivityMs = nowMs;
+    m_bridge->withActiveSession([nowMs, force](const auto& session) { session.record_profile_activity(nowMs, force); });
+}
+
 quint64 ProfilePickerController::beginManagerOperation() {
     if (m_bridge.isNull() || m_pendingManagerOperationId != 0) {
         m_lastSubmittedOperationId = 0;
@@ -274,15 +417,38 @@ void ProfilePickerController::handleProfilesUpdated(const CloudProfilesState& st
     m_maxProfiles = state.maxProfiles;
     m_addonsLocked = state.addonsLocked;
     m_canManageAddons = state.canManageAddons;
+    m_profileLockTimeoutMs = state.profileLockTimeoutMs;
+    m_canEditProfileLockTimeout = state.canEditProfileLockTimeout;
+    m_idleLockEligible = state.idleLockEligible;
+    m_profileCount = static_cast<int>(state.profiles.size());
+    m_anyProfileHasPin = false;
     m_selectedProfileId = state.activeProfileId;
     m_selectedProfileName.clear();
     m_activeProfileGravatar.clear();
     for (const auto& entry : state.profiles) {
+        m_anyProfileHasPin = m_anyProfileHasPin || entry.hasPin;
         if (entry.id == m_selectedProfileId) {
             m_selectedProfileName = entry.name;
             m_activeProfileGravatar = entry.gravatar;
-            break;
         }
+    }
+    // Seed the idle clocks from the persisted timestamp (the wall-clock
+    // delta also catches sleep/wake gaps the monotonic timer cannot).
+    if (state.profileLockLastActivityMs > m_lastActivityEpochMs) {
+        m_lastActivityEpochMs = state.profileLockLastActivityMs;
+        m_idleTimer.restart();
+    }
+    // Preset labels plus a truthful custom entry when another device
+    // stored a non-preset timeout. Built here so the QML combo model is
+    // a plain QStringList property (keeps every binding AOT-compiled).
+    m_autoLockLabels = {tr("Never"), tr("5 minutes"), tr("15 minutes"), tr("30 minutes"), tr("1 hour"), tr("4 hours")};
+    if (m_profileLockTimeoutMs > 0 && m_profileLockTimeoutMs != 300'000 && m_profileLockTimeoutMs != 900'000 &&
+        m_profileLockTimeoutMs != 1'800'000 && m_profileLockTimeoutMs != 3'600'000 &&
+        m_profileLockTimeoutMs != 14'400'000) {
+        const QString minutesText = m_profileLockTimeoutMs % 60'000 == 0
+                                        ? QString::number(m_profileLockTimeoutMs / 60'000)
+                                        : QString::number(m_profileLockTimeoutMs / 60'000.0, 'f', 1);
+        m_autoLockLabels.append(tr("%1 min").arg(minutesText));
     }
     emit profilesChanged();
     // A snapshot can arrive for many reasons; it settles the spinner
@@ -293,23 +459,40 @@ void ProfilePickerController::handleProfilesUpdated(const CloudProfilesState& st
 
 void ProfilePickerController::handleLoggedOut() {
     const bool wasOpen = m_open;
+    const bool wasLocked = m_locked;
     const bool hadError = !m_errorMessage.isEmpty();
     m_open = false;
+    m_locked = false;
     m_errorMessage.clear();
+    m_lastActivityEpochMs = 0;
+    m_lastForwardedActivityMs = 0;
+    m_playbackActive = false;
+    m_idleTimer.restart();
     clearPendingManagerOperation();
     setLoading(false);
-    if (wasOpen || hadError) {
+    if (wasOpen || wasLocked || hadError) {
         emit stateChanged();
     }
 }
 
-void ProfilePickerController::handlePickerState(bool open, const QString& error) {
-    if (m_open == open && m_errorMessage == error) {
+void ProfilePickerController::handlePickerState(bool open, bool locked, const QString& error) {
+    const bool wasLocked = m_locked;
+    if (m_open == open && m_locked == locked && m_errorMessage == error) {
         return;
     }
     m_open = open;
+    m_locked = locked;
     m_errorMessage = error;
+    if (!open) {
+        setLoading(false);
+    }
     emit stateChanged();
+    if (wasLocked && !locked) {
+        // Unlocking starts a fresh idle window.
+        m_idleTimer.restart();
+        m_lastActivityEpochMs = QDateTime::currentMSecsSinceEpoch();
+        forwardActivityIfDue(m_lastActivityEpochMs, true);
+    }
 }
 
 void ProfilePickerController::handleManagerCompleted() {
