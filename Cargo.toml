@@ -51,7 +51,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 self_update = { version = "1.3.3", default-features = false, features = ["reqwest", "rustls", "archive-zip", "compression-zip-deflate", "github"] }
 zip = { version = "9.7.3", default-features = false, features = ["deflate"] }
-stremio-core = { git = "https://github.com/Stremio/stremio-core.git", rev = "feff147bc1be9585ecde5a902065704b8d7414d7", features = ["derive", "analytics", "env-future-send"] }
+stremio-core = { git = "https://github.com/Stremio/stremio-core.git", rev = "d3bb18ea5808e15cd8abf397817c5f32d31ef3f1", features = ["derive", "analytics", "env-future-send"] }
 stream-server = { path = "server", package = "server", default-features = false, features = ["libtorrent"] }
 sys-locale = "0.3.2"
 thiserror = "2.0.21"
