@@ -1062,6 +1062,13 @@ mod tests {
             }]),
             filter_revision: 1,
             route_revision: 2,
+            user_rating: client_core::ui::DetailsUserRatingView {
+                media_id: "tt01".to_owned(),
+                supported: true,
+                loading: false,
+                status: "liked".to_owned(),
+                error: String::new(),
+            },
         });
         assert!(details.has_episodes);
         assert!(!details.is_preview);

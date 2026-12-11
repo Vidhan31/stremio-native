@@ -642,6 +642,18 @@ pub fn start_event_loop(
                         && details_route_id.is_some();
                     let details_library_sync_needed =
                         details_context_changed && details_route_id.is_some();
+                    // Native user rating rides its own targeted patch, like
+                    // the library flags: rating flips must not rebuild the
+                    // details snapshot (episodes, scroll, streams).
+                    let details_authenticated = model.ctx.profile.auth.is_some();
+                    let user_rating_sync_needed = (meta_details_changed || details_context_changed)
+                        && details_route_id.is_some();
+                    let user_rating_view = user_rating_sync_needed.then(|| {
+                        models::details::build_user_rating_view(
+                            &model.meta_details,
+                            details_authenticated,
+                        )
+                    });
                     let settings_sync_needed = first_render
                         || ((fields.contains(&AppModelField::Ctx)
                             || fields.contains(&AppModelField::StreamingServer))
@@ -941,6 +953,13 @@ pub fn start_event_loop(
                         });
                     }
 
+                    if user_rating_sync_needed
+                        && details_patch_allowed
+                        && let Some(view) = user_rating_view
+                    {
+                        models::details::sync_user_rating_patch(&ui, view);
+                    }
+
                     if details_stream_sync_needed && details_patch_allowed {
                         ui.emit(UiEvent::DetailsTrailerSelectionId(
                             trailer_selection_id.unwrap_or_default(),
@@ -1107,6 +1126,7 @@ pub fn start_event_loop(
                             &ui,
                             filter_revision,
                             route_revision,
+                            details_authenticated,
                         );
                     }
 
@@ -1350,6 +1370,7 @@ fn handle_core_event(
             models::calendar::clear_sync_state();
             models::board::clear_sync_state();
             reset_content_settings_sync(ui, ui_state);
+            models::details::clear_user_rating_sync_state();
             ui_state.set_guest_mode(false);
             let _ = ui_state.consume_profile_manager_operation();
             ui.emit(UiEvent::ProfileSwitchedCleanup);
@@ -1452,6 +1473,7 @@ fn handle_core_event(
             ui_state.invalidate_inflight_refresh_user_pull();
             community_addons.reset_for_logout();
             reset_content_settings_sync(ui, ui_state);
+            models::details::clear_user_rating_sync_state();
             // Desktop credential settings follow the now-signed-out
             // (guest) scope from the live identity on every transition.
             spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
@@ -1624,6 +1646,14 @@ fn handle_core_event(
                 let current = current_error_target(runtime, ui_state);
                 let visible = models::content_settings::record_device_sync_error(message, &current);
                 ui.emit(UiEvent::ContentSettingsSyncError(visible));
+            }
+            Event::MetaItemRated { .. } => {
+                // Upstream already stored the failure in `rating_info`;
+                // the user-rating projection surfaces it on the details
+                // page, so keep it off the global error banner. Never log
+                // the raw error: rating requests carry the auth token in
+                // the URL query.
+                tracing::warn!("rating update failed");
             }
             _ => {
                 let message = format_ctx_error(error);

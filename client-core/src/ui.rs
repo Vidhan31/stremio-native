@@ -289,6 +289,30 @@ pub struct DetailsSyncView {
     pub episodes: Option<Vec<EpisodeItemView>>,
     pub filter_revision: u64,
     pub route_revision: u64,
+    /// Native Stremio user rating for the selected title. Also delivered
+    /// live via [`UiEvent::DetailsUserRatingSynced`] so rating changes
+    /// never rebuild the rest of this snapshot.
+    pub user_rating: DetailsUserRatingView,
+}
+
+/// Native Stremio user rating (`MetaDetails::rating_info`) for one title.
+///
+/// `status` is the canonical lowercase wire value: `""` (unrated),
+/// `"watched"`, `"liked"`, or `"loved"`. `supported` mirrors upstream's
+/// `rating_info.is_some()` gate (authenticated + supported ID/type), so
+/// it stays `true` while loading and after errors — the UI hides the
+/// controls only when unsupported. `error` is a friendly message when the
+/// last get/send failed; the raw upstream error is never projected (it
+/// may embed the requests URL, including the auth token).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetailsUserRatingView {
+    /// Selected meta ID this rating belongs to; stale updates for other
+    /// titles must be ignored by consumers.
+    pub media_id: String,
+    pub supported: bool,
+    pub loading: bool,
+    pub status: String,
+    pub error: String,
 }
 
 /// UI-agnostic stream link view model.
@@ -881,6 +905,9 @@ pub enum UiEvent {
     DetailsLoading(bool),
     /// Details metadata or preview panel updated.
     DetailsSynced(DetailsSyncView),
+    /// Native user rating changed; targeted patch that never rebuilds
+    /// episodes or streams.
+    DetailsUserRatingSynced(DetailsUserRatingView),
     /// Details library/watched/notification flags updated.
     DetailsLibraryFlagsUpdated {
         is_in_library: bool,
