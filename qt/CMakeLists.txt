@@ -239,6 +239,8 @@ set(STREMIO_QML_FILES
     src/ui/components/AppIconButton.qml
     src/ui/components/AppScrollBar.qml
     src/ui/components/AppTextField.qml
+    src/ui/components/CatalogCustomizationDialog.qml
+    src/ui/components/CatalogCustomizationPane.qml
     src/ui/components/CatalogShelf.qml
     src/ui/components/MediaCard.qml
     src/ui/components/MetaPreviewPane.qml
@@ -310,6 +312,10 @@ qt_add_qml_module(stremio_qt_ui
         src/CalendarController.h
         src/CalendarItemListModel.cpp
         src/CalendarItemListModel.h
+        src/ContentSettingsController.cpp
+        src/ContentSettingsController.h
+        src/ContentSettingsModel.cpp
+        src/ContentSettingsModel.h
         src/ControllerUtils.h
         src/DetailsController.cpp
         src/DetailsController.h

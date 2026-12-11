@@ -10,6 +10,7 @@ use stremio_core::{
     models::{common::Loadable, meta_details::MetaDetails, player::Selected},
     types::{
         addon::{Descriptor, ResourcePath},
+        content_settings::{ContentSettingsBucket, ContentSettingsGroup},
         profile::Settings,
         resource::{MetaItemPreview, Stream},
     },
@@ -102,6 +103,7 @@ impl PlaybackSelections {
         &self,
         details: &MetaDetails,
         addons: &[Descriptor],
+        content_settings: &ContentSettingsBucket,
     ) -> Vec<StreamSelectionView> {
         let meta_request = details
             .selected
@@ -145,6 +147,48 @@ impl PlaybackSelections {
             .map(|addon| (addon.transport_url.as_str(), addon.manifest.name.as_str()))
             .collect();
 
+        // Streams-group customization (upstream web serializer parity):
+        // hidden addons are excluded in every ranking mode, and in Addon
+        // Order (`Original`) mode resources are ordered by their stored
+        // addon position. Selection IDs stay keyed to the original
+        // resource indices; only the rank input order changes.
+        let addon_for_resource: Vec<Option<&Descriptor>> = details
+            .streams
+            .iter()
+            .map(|resource| {
+                addons
+                    .iter()
+                    .find(|addon| addon.transport_url == resource.request.base)
+            })
+            .collect();
+        let is_hidden_resource = |resource_index: usize| {
+            addon_for_resource[resource_index].is_some_and(|addon| {
+                content_settings.addon_hidden(&ContentSettingsGroup::Streams, addon)
+            })
+        };
+        let addon_order = self.ranking_mode() == stream_ranking::RankingMode::Original;
+        let mut stream_order: HashMap<(usize, usize), usize> = HashMap::new();
+        if addon_order {
+            let mut resource_indices: Vec<usize> = (0..details.streams.len())
+                .filter(|&index| !is_hidden_resource(index))
+                .collect();
+            resource_indices.sort_by_key(|&index| {
+                let position = addon_for_resource[index].map_or(0, |addon| {
+                    content_settings.addon_position(&ContentSettingsGroup::Streams, addon)
+                });
+                (position, index)
+            });
+            let mut counter = 0_usize;
+            for index in resource_indices {
+                if let Some(Loadable::Ready(streams)) = &details.streams[index].content {
+                    for stream_index in 0..streams.len() {
+                        stream_order.insert((index, stream_index), counter);
+                        counter += 1;
+                    }
+                }
+            }
+        }
+
         let trailer_id = details
             .meta_items
             .iter()
@@ -172,6 +216,9 @@ impl PlaybackSelections {
             });
 
         for (resource_index, resource) in details.streams.iter().enumerate() {
+            if is_hidden_resource(resource_index) {
+                continue;
+            }
             let Some(Loadable::Ready(streams)) = &resource.content else {
                 continue;
             };
@@ -240,19 +287,27 @@ impl PlaybackSelections {
                             crate::models::progress_to_f32((progress / 100.0).clamp(0.0, 1.0))
                         })
                         .unwrap_or_default(),
-                    provider: provider_names
-                        .get(resource.request.base.as_str())
-                        .map_or_else(
-                            || {
-                                resource
-                                    .request
-                                    .base
-                                    .host_str()
-                                    .unwrap_or("Addon")
-                                    .to_owned()
-                            },
-                            |name| (*name).to_owned(),
-                        ),
+                    provider: addon_for_resource[resource_index]
+                        .and_then(|addon| {
+                            content_settings
+                                .addon_title(&ContentSettingsGroup::Streams, addon)
+                                .filter(|title| !title.is_empty())
+                        })
+                        .unwrap_or_else(|| {
+                            provider_names
+                                .get(resource.request.base.as_str())
+                                .map_or_else(
+                                    || {
+                                        resource
+                                            .request
+                                            .base
+                                            .host_str()
+                                            .unwrap_or("Addon")
+                                            .to_owned()
+                                    },
+                                    |name| (*name).to_owned(),
+                                )
+                        }),
                     score: 0,
                     score_reasons: Vec::new(),
                     filtered: false,
@@ -262,7 +317,14 @@ impl PlaybackSelections {
                     name,
                     description: formatted_description,
                     addon: resource.request.base.to_string(),
-                    original_index: rank_inputs.len(),
+                    original_index: if addon_order {
+                        stream_order
+                            .get(&(resource_index, stream_index))
+                            .copied()
+                            .unwrap_or(usize::MAX)
+                    } else {
+                        rank_inputs.len()
+                    },
                     size_bytes,
                     seeders,
                     debrid: self
@@ -531,11 +593,126 @@ fn ranking_mode_byte(mode: stream_ranking::RankingMode) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::stream_selection_id;
+    use super::*;
+    use stremio_core::{
+        models::common::ResourceLoadable,
+        types::{
+            addon::{Descriptor, ResourcePath, ResourceRequest},
+            content_settings::{ContentSettings, ContentSettingsGroup, ContentSettingsKey},
+        },
+    };
+
+    fn stream_resource(transport_url: &str, name: &str) -> ResourceLoadable<Vec<Stream>> {
+        let stream: Stream = serde_json::from_value(serde_json::json!({
+            "name": name,
+            "url": "https://example.com/stream",
+        }))
+        .expect("stream fixture");
+        ResourceLoadable {
+            request: ResourceRequest {
+                base: url::Url::parse(transport_url).expect("valid url"),
+                path: ResourcePath {
+                    resource: "stream".to_owned(),
+                    r#type: "movie".to_owned(),
+                    id: "tt1".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content: Some(Loadable::Ready(vec![stream])),
+        }
+    }
+
+    fn streams_bucket(
+        entries: &[(bool, usize, Option<&str>)],
+        addons: &[&Descriptor],
+    ) -> ContentSettingsBucket {
+        let mut bucket = ContentSettingsBucket::new(None);
+        for (addon, (hidden, position, title)) in addons.iter().zip(entries.iter()) {
+            bucket.items.insert(
+                ContentSettingsKey::from((&ContentSettingsGroup::Streams, *addon)),
+                ContentSettings {
+                    group: ContentSettingsGroup::Streams,
+                    position: *position,
+                    hidden: *hidden,
+                    title: title.map(str::to_owned),
+                },
+            );
+        }
+        bucket
+    }
+
+    fn two_addon_details() -> (MetaDetails, Vec<Descriptor>) {
+        let addon_a = crate::models::fixture_addon(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([]),
+        );
+        let addon_b = crate::models::fixture_addon(
+            "https://addon-b.example/manifest.json",
+            "Addon B",
+            serde_json::json!([]),
+        );
+        let details = MetaDetails {
+            streams: vec![
+                stream_resource("https://addon-a.example/manifest.json", "a-stream"),
+                stream_resource("https://addon-b.example/manifest.json", "b-stream"),
+            ],
+            ..Default::default()
+        };
+        (details, vec![addon_a, addon_b])
+    }
 
     #[test]
     fn stream_selection_ids_are_stable_and_resource_scoped() {
         assert_eq!(stream_selection_id(2, 7), "stream:2:7");
         assert_ne!(stream_selection_id(1, 0), stream_selection_id(0, 1));
+    }
+
+    #[test]
+    fn hidden_streams_addon_is_excluded_in_ranked_and_addon_order_modes() {
+        let (details, addons) = two_addon_details();
+        let bucket = streams_bucket(
+            &[(true, 0, None), (false, 1, None)],
+            &[&addons[0], &addons[1]],
+        );
+        for mode in [
+            stream_ranking::RankingMode::Smart,
+            stream_ranking::RankingMode::Original,
+        ] {
+            let selections = PlaybackSelections::default();
+            selections.set_ranking_mode(mode);
+            let views = selections.rebuild(&details, &addons, &bucket);
+            assert_eq!(
+                views.len(),
+                1,
+                "hidden addon streams excluded in {mode:?} mode"
+            );
+            assert_eq!(views[0].name, "b-stream");
+        }
+    }
+
+    #[test]
+    fn addon_order_mode_sorts_by_stored_position_and_uses_custom_provider_title() {
+        let (details, addons) = two_addon_details();
+        // Addon A is stored after Addon B and carries a custom title.
+        let bucket = streams_bucket(
+            &[(false, 1, Some("Alpha")), (false, 0, None)],
+            &[&addons[0], &addons[1]],
+        );
+        let selections = PlaybackSelections::default();
+        selections.set_ranking_mode(stream_ranking::RankingMode::Original);
+        let views = selections.rebuild(&details, &addons, &bucket);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].name, "b-stream", "stored position 0 sorts first");
+        assert_eq!(views[1].name, "a-stream");
+        assert_eq!(
+            views[1].provider, "Alpha",
+            "custom addon title labels the provider"
+        );
+        assert_eq!(views[0].provider, "Addon B");
+        assert!(
+            selections.resolve(&views[1].id).is_some(),
+            "selection still resolves after reordering (stable transport identity)"
+        );
     }
 }

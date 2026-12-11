@@ -32,6 +32,13 @@ pub struct AppUiState {
     local_search: Mutex<LocalSearchQueryState>,
     addons_search_query: Mutex<String>,
     event_modal_addon_manifest_url: Mutex<String>,
+    content_settings_target_profile: Mutex<Option<String>>,
+    /// Profile identity (`None` = active profile) submitted with each
+    /// cloud-bound content-settings save still awaiting completion, in
+    /// submission order. Upstream cloud completions carry no profile id,
+    /// so this queue is what binds a completion to the profile whose
+    /// save produced it.
+    content_settings_cloud_saves: Mutex<VecDeque<Option<String>>>,
 }
 
 #[derive(Debug, Default)]
@@ -304,7 +311,50 @@ impl AppUiState {
             local_search: Mutex::new(LocalSearchQueryState::default()),
             addons_search_query: Mutex::new(String::new()),
             event_modal_addon_manifest_url: Mutex::new(String::new()),
+            content_settings_target_profile: Mutex::new(None),
+            content_settings_cloud_saves: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Sub-profile whose content settings are being edited on behalf of
+    /// the master account, if any; `None` edits the active profile.
+    #[must_use]
+    pub fn content_settings_edit_target(&self) -> Option<String> {
+        self.content_settings_target_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_content_settings_edit_target(&self, target: Option<String>) {
+        *self
+            .content_settings_target_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = target;
+    }
+
+    /// Records the profile a cloud-bound content-settings save was
+    /// submitted for (`None` = active profile). Only saves that will
+    /// produce a cloud completion are recorded; see
+    /// [`Self::take_content_settings_cloud_save`].
+    pub fn note_content_settings_cloud_save(&self, target: Option<String>) {
+        self.content_settings_cloud_saves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(target);
+    }
+
+    /// Takes the profile identity of the oldest submitted save whose
+    /// cloud completion has not been consumed yet. The outer `None`
+    /// means no submitted save is outstanding, so the completion did not
+    /// come from a recorded save and the caller falls back to the
+    /// current editor target; `Some(None)` is an active-profile save.
+    #[must_use]
+    pub fn take_content_settings_cloud_save(&self) -> Option<Option<String>> {
+        self.content_settings_cloud_saves
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
     }
 
     pub fn set_logical_width(&self, logical_width: f32) {

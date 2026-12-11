@@ -2,6 +2,7 @@ pub mod addons;
 pub mod auth;
 pub mod board;
 pub mod calendar;
+pub mod content_settings;
 pub mod details;
 pub mod discover;
 pub mod events;
@@ -28,7 +29,11 @@ use stremio_core::{
         Runtime, RuntimeAction,
         msg::{Action, ActionCatalogsWithExtra},
     },
-    types::{addon::Descriptor, resource::MetaItemPreview},
+    types::{
+        addon::Descriptor,
+        content_settings::{ContentSettingsBucket, ContentSettingsGroup},
+        resource::MetaItemPreview,
+    },
 };
 
 use crate::{
@@ -219,6 +224,50 @@ pub fn catalog_name_index(addons: &[Descriptor]) -> HashMap<(&str, &str, &str), 
         }
     }
     names
+}
+
+/// Effective catalog titles keyed by `(transport_url, catalog_id, type)`:
+/// the user's non-empty custom title for `group` when set, otherwise the
+/// manifest catalog name, otherwise the catalog id. Mirrors the fallback of
+/// [`catalog_name_index`] so projections only change where a custom title
+/// actually applies.
+pub fn catalog_effective_titles(
+    addons: &[Descriptor],
+    content_settings: &ContentSettingsBucket,
+    group: &ContentSettingsGroup,
+) -> HashMap<(String, String, String), String> {
+    let entry_count = addons
+        .iter()
+        .map(|addon| addon.manifest.catalogs.len())
+        .sum();
+    let mut titles = HashMap::with_capacity(entry_count);
+    for addon in addons {
+        for catalog in &addon.manifest.catalogs {
+            let custom = content_settings
+                .catalog_title(group, addon, catalog)
+                .filter(|title| !title.is_empty());
+            let effective = custom
+                .unwrap_or_else(|| catalog.name.clone().unwrap_or_else(|| catalog.id.clone()));
+            titles.insert(
+                (
+                    addon.transport_url.to_string(),
+                    catalog.id.clone(),
+                    catalog.r#type.clone(),
+                ),
+                effective,
+            );
+        }
+    }
+    titles
+}
+
+/// Load range covering the first visible rows, for preloading after the
+/// catalog list changes membership or order (e.g. a content-settings edit
+/// unhides a row that has no loaded page yet). Returns `None` when the
+/// window is already loaded.
+#[must_use]
+pub fn initial_catalog_load_range(catalogs: &CatalogsWithExtra) -> Option<Range<usize>> {
+    visible_catalog_load_range(catalogs, 0, 0)
 }
 
 /// Turns visible virtual-list rows into one coalesced, bounded Core range load.
@@ -506,6 +555,30 @@ pub fn chunk_vector_owned<T>(items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "test call sites pass owned json! values directly into the fixture manifest"
+)]
+pub(crate) fn fixture_addon(
+    transport_url: &str,
+    name: &str,
+    catalogs: serde_json::Value,
+) -> Descriptor {
+    serde_json::from_value(serde_json::json!({
+        "transportUrl": transport_url,
+        "manifest": {
+            "id": "fixture-addon",
+            "version": "0.0.1",
+            "name": name,
+            "types": ["movie"],
+            "resources": ["catalog", "meta", "stream"],
+            "catalogs": catalogs,
+        }
+    }))
+    .expect("addon fixture")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -518,6 +591,63 @@ mod tests {
         let range = bounded_catalog_load_range(unloaded.len(), 4, 4, |index| unloaded[index]);
 
         assert_eq!(range, Some(0..10));
+    }
+
+    #[test]
+    fn initial_catalog_load_range_covers_unloaded_top_rows_only() {
+        use stremio_core::{
+            models::{
+                catalogs_with_extra::Selected,
+                common::{Loadable, ResourceLoadable},
+            },
+            types::{
+                addon::{ResourcePath, ResourceRequest},
+                resource::MetaItemPreview,
+            },
+        };
+
+        type PageContent =
+            Option<Loadable<Vec<MetaItemPreview>, stremio_core::models::common::ResourceError>>;
+        let page = |content: PageContent| ResourceLoadable {
+            request: ResourceRequest {
+                base: url::Url::parse("https://addon-a.example/manifest.json").expect("valid url"),
+                path: ResourcePath {
+                    resource: "catalog".to_owned(),
+                    r#type: "movie".to_owned(),
+                    id: "top".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content,
+        };
+        let catalogs = |contents: Vec<PageContent>| CatalogsWithExtra {
+            selected: Some(Selected {
+                r#type: None,
+                extra: vec![],
+            }),
+            catalogs: contents
+                .into_iter()
+                .map(|content| vec![page(content)])
+                .collect(),
+            ..Default::default()
+        };
+
+        // 20 rows, none loaded (the state after unhiding rows until now
+        // hidden): the top preload window is requested.
+        let unloaded = catalogs(vec![None; 20]);
+        assert_eq!(initial_catalog_load_range(&unloaded), Some(0..6));
+
+        // Everything already loaded: no range, no redundant fetch.
+        let loaded = catalogs(vec![
+            Some(Loadable::Ready(Vec::<MetaItemPreview>::new()));
+            20
+        ]);
+        assert_eq!(initial_catalog_load_range(&loaded), None);
+
+        // No board selection: never load.
+        let mut unselected = catalogs(vec![None; 3]);
+        unselected.selected = None;
+        assert_eq!(initial_catalog_load_range(&unselected), None);
     }
 
     #[test]

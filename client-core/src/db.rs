@@ -12,6 +12,11 @@ use tokio::sync::{
 };
 use turso::{Builder, Connection, Database};
 
+/// Serializes tests that install and shut down the process-wide database
+/// slot (init/checkpoint/re-init lifecycles). Hold across awaits.
+#[cfg(test)]
+pub(crate) static DB_LIFECYCLE_TEST_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
 static DB: OnceLock<Mutex<Option<Database>>> = OnceLock::new();
 static DB_CONNECTION: OnceLock<AsyncMutex<Option<Connection>>> = OnceLock::new();
 static LOG_INSERTS_SINCE_CLEANUP: AtomicUsize = AtomicUsize::new(0);
@@ -1046,6 +1051,7 @@ mod tests {
 
     #[tokio::test]
     async fn db_slots_can_reinitialize_after_shutdown() {
+        let _lifecycle_guard = crate::db::DB_LIFECYCLE_TEST_LOCK.lock().await;
         let temp_dir = std::env::temp_dir().join(format!(
             "stremio-db-reinit-{}-{}",
             std::process::id(),

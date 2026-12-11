@@ -54,19 +54,21 @@ T.ApplicationWindow {
     Shortcut {
         sequences: [StandardKey.Find]
         enabled: window.workspaceActive && !window.inDetailsRoute && !window.inPlayerRoute &&
-                 !window.profilePickerActive && !addonDetailsDialog.opened
+                 !window.profilePickerActive && !addonDetailsDialog.opened && !ContentSettingsController.dialogOpen
         onActivated: topBar.focusSearch()
     }
 
     Shortcut {
         sequences: ["Alt+Left"]
-        enabled: window.workspaceActive && !window.profilePickerActive && !addonDetailsDialog.opened
+        enabled: window.workspaceActive && !window.profilePickerActive && !addonDetailsDialog.opened &&
+                 !ContentSettingsController.dialogOpen
         onActivated: NavigationState.back()
     }
 
     Shortcut {
         sequences: ["Alt+Right"]
-        enabled: window.workspaceActive && !window.profilePickerActive && !addonDetailsDialog.opened
+        enabled: window.workspaceActive && !window.profilePickerActive && !addonDetailsDialog.opened &&
+                 !ContentSettingsController.dialogOpen
         onActivated: NavigationState.forward()
     }
 
@@ -209,6 +211,16 @@ T.ApplicationWindow {
 
     AddonDetailsDialog {
         id: addonDetailsDialog
+    }
+
+    // Catalog customization dialog: instantiated only while open so the
+    // closed state costs no scene-graph resources.
+    Loader {
+        anchors.fill: parent
+        active: ContentSettingsController.dialogOpen
+        sourceComponent: Component {
+            CatalogCustomizationDialog {}
+        }
     }
 
     // Global error / status banner overlay

@@ -365,6 +365,67 @@ pub struct SettingsSyncView {
     pub player_subtitle_offset_percent: f32,
 }
 
+/// One user-customizable catalog or stream-addon entry, projected from the
+/// active profile's content settings bucket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContentSettingsItemView {
+    /// Canonical opaque [`stremio_core::types::content_settings::ContentSettingsKey`]
+    /// string; frontends treat it as an opaque identifier and never construct
+    /// or parse it.
+    pub key: String,
+    /// Owning group: `"Board"`, `"Search"`, or `"Streams"`.
+    pub group: String,
+    /// Normalized 0-based position within its group.
+    pub position: i32,
+    /// Whether the entry is currently shown.
+    pub visible: bool,
+    /// User-assigned custom title, empty when unset (reset state).
+    pub custom_title: String,
+    /// Manifest-provided default title (catalog name, falling back to the
+    /// catalog id for catalogs; the addon name for stream addons).
+    pub default_title: String,
+    /// Title to display: the custom title when set, otherwise the default.
+    pub effective_title: String,
+    /// Name of the addon providing this entry.
+    pub addon_name: String,
+    /// Catalog media type, empty for the Streams group.
+    pub catalog_type: String,
+    /// Catalog id, empty for the Streams group.
+    pub catalog_id: String,
+    /// Transport URL of the providing addon.
+    pub transport_url: String,
+}
+
+/// UI-agnostic content-settings snapshot for the active profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContentSettingsSyncView {
+    /// Whether the active profile may edit content settings (upstream
+    /// `features.catalog_weights` entitlement, premium included).
+    pub can_customize: bool,
+    /// Whether a user is signed in.
+    pub authenticated: bool,
+    /// Sub-profile being edited on behalf of the master account, empty
+    /// when the snapshot describes the active profile.
+    pub target_profile_id: String,
+    /// Display name of [`Self::target_profile_id`], empty for the active profile.
+    pub target_profile_name: String,
+    /// All resolvable entries, grouped Board, then Search, then Streams,
+    /// each group ordered by normalized position.
+    pub items: Vec<ContentSettingsItemView>,
+    /// Total Board entries (visible plus hidden).
+    pub board_total: i32,
+    /// Visible Board entries.
+    pub board_visible: i32,
+    /// Total Search entries (visible plus hidden).
+    pub search_total: i32,
+    /// Visible Search entries.
+    pub search_visible: i32,
+    /// Total Streams entries (visible plus hidden).
+    pub streams_total: i32,
+    /// Visible Streams entries.
+    pub streams_visible: i32,
+}
+
 /// UI-agnostic data export progress snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DataExportSyncView {
@@ -918,6 +979,10 @@ pub enum UiEvent {
 
     /// Settings state projected.
     SettingsSynced(SettingsSyncView),
+    /// Content-settings (catalog/stream customization) snapshot updated.
+    ContentSettingsSynced(ContentSettingsSyncView),
+    /// Content-settings cloud/storage sync status; empty clears the error.
+    ContentSettingsSyncError(String),
     /// Data export progress updated.
     DataExportSynced(DataExportSyncView),
     /// Spatial audio mode updated.

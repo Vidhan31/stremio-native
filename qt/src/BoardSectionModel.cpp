@@ -1,6 +1,34 @@
 #include "BoardSectionModel.h"
 
 namespace stremio::qt {
+namespace {
+
+bool cardsEqual(const QVector<MediaCardEntry>& a, const QVector<MediaCardEntry>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (qsizetype i = 0; i < a.size(); ++i) {
+        const auto& left = a.at(i);
+        const auto& right = b.at(i);
+        if (left.mediaId != right.mediaId || left.mediaType != right.mediaType || left.videoId != right.videoId ||
+            left.title != right.title || left.posterUrl != right.posterUrl || left.description != right.description ||
+            left.showCheckmark != right.showCheckmark || left.showProgress != right.showProgress ||
+            left.progressValue != right.progressValue || left.newVideos != right.newVideos ||
+            left.canPlay != right.canPlay) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool sectionFieldsEqual(const BoardSectionEntry& a, const BoardSectionEntry& b) {
+    return a.title == b.title && a.rType == b.rType && a.catalogId == b.catalogId && a.addonBase == b.addonBase &&
+           a.catalogIndex == b.catalogIndex && a.loading == b.loading && a.errorMessage == b.errorMessage &&
+           a.isContinueWatching == b.isContinueWatching && a.posterShape == b.posterShape &&
+           cardsEqual(a.items, b.items);
+}
+
+} // namespace
 
 BoardSectionModel::BoardSectionModel(QObject* parent)
     : QAbstractListModel(parent) { }
@@ -62,14 +90,16 @@ void BoardSectionModel::setSections(const QVector<BoardSectionEntry>& sections) 
     const qsizetype newCount = sections.size();
 
     // Update existing rows in place where counts overlap to preserve shelf scroll positions.
+    // A shelf whose title or catalogIndex changed at the same row (custom
+    // rename, reorder) emits dataChanged for exactly that row; unchanged
+    // rows keep their existing delegate bindings and card models.
     const qsizetype commonCount = qMin(m_sections.size(), newCount);
     for (qsizetype i = 0; i < commonCount; ++i) {
-        m_sections[i].entry = sections.at(i);
-        m_sections[i].cardsModel->setCards(sections.at(i).items);
-    }
-
-    if (commonCount > 0) {
-        emit dataChanged(index(0), index(static_cast<int>(commonCount - 1)));
+        if (!sectionFieldsEqual(m_sections.at(static_cast<int>(i)).entry, sections.at(i))) {
+            m_sections[static_cast<int>(i)].entry = sections.at(i);
+            m_sections[static_cast<int>(i)].cardsModel->setCards(sections.at(i).items);
+            emit dataChanged(index(static_cast<int>(i)), index(static_cast<int>(i)));
+        }
     }
 
     if (newCount > m_sections.size()) {

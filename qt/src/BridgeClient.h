@@ -96,6 +96,7 @@ public:
     void replayDetailsState() const;
     void replaySearchState() const;
     void replayAddonsState() const;
+    void replayContentSettingsState() const;
 
 signals:
     void lastPongChanged();
@@ -154,6 +155,9 @@ signals:
     void searchSubmitted(const QString& query);
     void searchResultsSynced(const stremio::qt::SearchResultsSyncState& state);
 
+    void contentSettingsSynced(const stremio::qt::ContentSettingsSyncState& state);
+    void contentSettingsSyncError(const QString& message);
+
     void addonsSynced(const stremio::qt::AddonsSyncState& state);
     void addonDetailsSynced(const stremio::qt::AddonDetailsSyncState& state);
     void openAddonDetailsRequested(const QString& transportUrl);
@@ -209,6 +213,8 @@ private:
     void handleRustSearchLocalSynced(const QVector<SearchSuggestionEntry>& suggestions);
     void handleRustSearchSubmitted(const QString& query);
     void handleRustSearchResultsSynced(const SearchResultsSyncState& state);
+    void handleRustContentSettingsSynced(const ContentSettingsSyncState& state);
+    void handleRustContentSettingsSyncError(const QString& message);
     void handleRustAddonsSynced(const AddonsSyncState& state);
     void handleRustAddonDetailsSynced(const AddonDetailsSyncState& state);
     void handleRustOpenAddonDetails(const QString& transportUrl);

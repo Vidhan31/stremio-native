@@ -9,6 +9,7 @@ namespace stremio::bridge {
 
 struct AddonDetailsSyncData;
 struct AddonItemData;
+struct BridgeContentSettingsSync;
 struct AddonsSyncData;
 struct AuthStateData;
 struct BoardSyncData;
@@ -82,6 +83,8 @@ void on_player_opening(std::size_t receiver, const PlayerOpeningData& data);
 void on_search_local_synced(std::size_t receiver, rust::Slice<const SearchSuggestionData> suggestions);
 void on_search_submitted(std::size_t receiver, rust::Str query);
 void on_search_results_synced(std::size_t receiver, const SearchResultsSyncData& data);
+void on_content_settings_synced(std::size_t receiver, const BridgeContentSettingsSync& data);
+void on_content_settings_sync_error(std::size_t receiver, rust::Str message);
 
 void on_addons_synced(std::size_t receiver, const AddonsSyncData& data);
 void on_addon_details_synced(std::size_t receiver, const AddonDetailsSyncData& data);

@@ -15,8 +15,11 @@ BoardController::BoardController(BridgeClient* bridge, QObject* parent)
     , m_sectionsModel(new BoardSectionModel(this)) {
     if (m_bridge != nullptr) {
         connect(m_bridge, &BridgeClient::boardSynced, this, &BoardController::handleBoardSynced);
+        connect(m_bridge, &BridgeClient::contentSettingsSynced, this, &BoardController::handleContentSettingsSynced);
         connect(m_bridge, &BridgeClient::profileSwitchedCleanup, this, &BoardController::handleProfileSwitchedCleanup);
+        connect(m_bridge, &BridgeClient::loggedOut, this, &BoardController::handleLoggedOut);
         m_bridge->replayBoardState();
+        m_bridge->replayContentSettingsState();
     }
 }
 
@@ -34,6 +37,10 @@ bool BoardController::hasContinueWatching() const {
 
 bool BoardController::hasSections() const {
     return m_sectionsModel->count() > 0;
+}
+
+bool BoardController::hasHiddenCatalogs() const {
+    return m_boardTotal > m_boardVisibleCount;
 }
 
 bool BoardController::firstSyncComplete() const {
@@ -135,11 +142,34 @@ void BoardController::handleBoardSynced(const BoardSyncState& state) {
     emit boardChanged();
 }
 
+void BoardController::handleContentSettingsSynced(const ContentSettingsSyncState& state) {
+    if (m_boardTotal == state.boardTotal && m_boardVisibleCount == state.boardVisible) {
+        return;
+    }
+    m_boardTotal = state.boardTotal;
+    m_boardVisibleCount = state.boardVisible;
+    emit boardChanged();
+}
+
 void BoardController::handleProfileSwitchedCleanup() {
     m_firstSyncComplete = false;
     m_showServerWarning = false;
     m_continueWatchingModel->clear();
     m_sectionsModel->clear();
+    resetContentSettingsCounts();
+    emit boardChanged();
+}
+
+void BoardController::handleLoggedOut() {
+    resetContentSettingsCounts();
+}
+
+void BoardController::resetContentSettingsCounts() {
+    if (m_boardTotal == 0 && m_boardVisibleCount == 0) {
+        return;
+    }
+    m_boardTotal = 0;
+    m_boardVisibleCount = 0;
     emit boardChanged();
 }
 

@@ -11,7 +11,9 @@ use stremio_core::{
         msg::{Action, ActionCtx, ActionLoad},
     },
     types::{
-        addon::Descriptor, content_settings::ContentSettingsBucket, profile::Profile,
+        addon::Descriptor,
+        content_settings::{ContentSettingsBucket, ContentSettingsGroup},
+        profile::Profile,
         streams::StreamsItemKey,
     },
 };
@@ -20,7 +22,7 @@ use url::Url;
 use crate::{
     app_model::AppModel,
     models::{
-        CatalogScope, Fingerprint, SyncFingerprint, catalog_name_index,
+        CatalogScope, Fingerprint, SyncFingerprint, catalog_effective_titles,
         fingerprint_catalog_projection, library_details_video_id, project_catalog_section,
         queue_visible_catalog, spawn_catalog_visibility_loader, sync_fingerprint_changed,
     },
@@ -30,6 +32,12 @@ use crate::{
 };
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
+
+/// Board projections dedupe through the process-wide fingerprint above, so
+/// every test that syncs (or clears) board state must hold this lock for
+/// its whole sequence; concurrent tests would clear each other's state.
+#[cfg(test)]
+pub(crate) static BOARD_SYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn clear_sync_state() {
     if let Some(state) = LAST_SYNC_STATE.get() {
@@ -225,6 +233,7 @@ pub fn build_sync(
     continue_watching: &ContinueWatchingPreview,
     board: &CatalogsWithExtra,
     addons: &[Descriptor],
+    content_settings: &ContentSettingsBucket,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     ui_state: &AppUiState,
 ) -> Option<BoardSyncView> {
@@ -287,14 +296,31 @@ pub fn build_sync(
         fingerprint.u64(library_item.progress().to_bits());
         fingerprint.usize(item.notifications);
     }
+    // Custom titles and hidden state never reach the Core catalog model, so
+    // they are fingerprinted from the bucket here: renaming a catalog, or
+    // hiding/unhiding any catalog, must re-emit the board projection.
+    let effective_titles =
+        catalog_effective_titles(addons, content_settings, &ContentSettingsGroup::Board);
+    let mut board_hidden_count = 0_usize;
     for addon in addons {
         fingerprint.str(addon.transport_url.as_str());
         for catalog in &addon.manifest.catalogs {
             fingerprint.str(&catalog.id);
             fingerprint.str(&catalog.r#type);
             fingerprint.optional_str(catalog.name.as_deref());
+            let key = (
+                addon.transport_url.to_string(),
+                catalog.id.clone(),
+                catalog.r#type.clone(),
+            );
+            fingerprint.optional_str(effective_titles.get(&key).map(String::as_str));
+            let hidden =
+                content_settings.catalog_hidden(&ContentSettingsGroup::Board, addon, catalog);
+            fingerprint.bool(hidden);
+            board_hidden_count += usize::from(hidden);
         }
     }
+    fingerprint.usize(board_hidden_count);
     fingerprint_catalog_projection(&mut fingerprint, board);
     if !sync_fingerprint_changed(&LAST_SYNC_STATE, fingerprint.finish()) {
         return None;
@@ -358,7 +384,6 @@ pub fn build_sync(
         .collect();
 
     let has_continue_watching = !continue_watching_items.is_empty();
-    let catalog_names = catalog_name_index(addons);
     let mut sections =
         Vec::with_capacity(board.catalogs.len() + usize::from(has_continue_watching));
     if has_continue_watching {
@@ -379,14 +404,13 @@ pub fn build_sync(
         let Some(page) = catalog.first() else {
             continue;
         };
-        let catalog_name = catalog_names
+        let catalog_name = effective_titles
             .get(&(
-                page.request.base.as_str(),
-                page.request.path.id.as_str(),
-                page.request.path.r#type.as_str(),
+                page.request.base.to_string(),
+                page.request.path.id.clone(),
+                page.request.path.r#type.clone(),
             ))
-            .copied()
-            .unwrap_or(page.request.path.id.as_str());
+            .map_or(page.request.path.id.as_str(), String::as_str);
         if let Some(section) = project_catalog_section(catalog_index, catalog, catalog_name) {
             sections.push(section);
         }
@@ -410,10 +434,18 @@ pub fn sync_from_runtime(
             model.continue_watching_preview.clone(),
             model.board.clone(),
             model.ctx.profile.addons.clone(),
+            model.ctx.content_settings.clone(),
         )
     });
-    if let Some((continue_watching, board, addons)) = snapshot
-        && let Some(view) = build_sync(&continue_watching, &board, &addons, runtime, ui_state)
+    if let Some((continue_watching, board, addons, content_settings)) = snapshot
+        && let Some(view) = build_sync(
+            &continue_watching,
+            &board,
+            &addons,
+            &content_settings,
+            runtime,
+            ui_state,
+        )
     {
         ui.emit(UiEvent::BoardSynced(view));
     }
@@ -494,13 +526,21 @@ pub fn emit_cleared_sync(
             model.continue_watching_preview.clone(),
             model.board.clone(),
             model.ctx.profile.addons.clone(),
+            model.ctx.content_settings.clone(),
         )
     });
     let first_sync_complete = snapshot.as_ref().map_or_else(
         || !ui_state.profile_addons_sync_pending(),
-        |(continue_watching, board, addons)| {
-            build_sync(continue_watching, board, addons, runtime, ui_state)
-                .map_or_else(|| board.selected.is_some(), |view| view.first_sync_complete)
+        |(continue_watching, board, addons, content_settings)| {
+            build_sync(
+                continue_watching,
+                board,
+                addons,
+                content_settings,
+                runtime,
+                ui_state,
+            )
+            .map_or_else(|| board.selected.is_some(), |view| view.first_sync_complete)
         },
     );
     ui.emit(UiEvent::BoardSynced(BoardSyncView {
@@ -515,7 +555,7 @@ pub fn emit_cleared_sync(
 mod tests {
     use stremio_core::models::catalogs_with_extra::{CatalogsWithExtra, Selected};
 
-    use super::first_sync_complete;
+    use super::{BOARD_SYNC_TEST_LOCK, build_sync, clear_sync_state, first_sync_complete};
     use crate::ui_state::AppUiState;
 
     #[test]
@@ -539,5 +579,175 @@ mod tests {
         assert!(outcome.board_sync_needed);
         assert!(!first_sync_complete(&board, &ui_state, false));
         assert!(first_sync_complete(&board, &ui_state, true));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one fixture covers the runtime, catalog page, and bucket rename sequence"
+    )]
+    fn board_projection_reflects_custom_titles_and_reemits_on_rename() {
+        use std::sync::Arc;
+
+        use stremio_core::{
+            models::{
+                common::{Loadable, ResourceLoadable},
+                continue_watching_preview::ContinueWatchingPreview,
+                ctx::Ctx,
+                streaming_server::StreamingServer,
+            },
+            runtime::Runtime,
+            types::{
+                addon::{ResourcePath, ResourceRequest},
+                content_settings::{
+                    ContentSettings, ContentSettingsBucket, ContentSettingsGroup,
+                    ContentSettingsKey,
+                },
+                events::DismissedEventsBucket,
+                library::LibraryBucket,
+                notifications::NotificationsBucket,
+                profile::Profile,
+                resource::MetaItemPreview,
+                search_history::SearchHistoryBucket,
+                server_urls::ServerUrlsBucket,
+                stream_presets::StreamPresetsBucket,
+                streams::StreamsBucket,
+            },
+        };
+
+        use crate::{app_model::AppModel, models::fixture_addon};
+
+        // Hold the shared lock across the whole clear/build/rename/build
+        // sequence: another board test clearing the fingerprint mid-way
+        // would break the identical-projection deduction below.
+        let _board_guard = BOARD_SYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let addon = fixture_addon(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([{"id": "top", "type": "movie", "name": "Top Movies"}]),
+        );
+        let item: MetaItemPreview = serde_json::from_value(
+            serde_json::json!({"id": "m1", "type": "movie", "name": "Movie One"}),
+        )
+        .expect("meta fixture");
+        let board = CatalogsWithExtra {
+            selected: Some(Selected {
+                r#type: None,
+                extra: vec![],
+            }),
+            catalogs: vec![vec![ResourceLoadable {
+                request: ResourceRequest {
+                    base: addon.transport_url.clone(),
+                    path: ResourcePath {
+                        resource: "catalog".to_owned(),
+                        r#type: "movie".to_owned(),
+                        id: "top".to_owned(),
+                        extra: vec![],
+                    },
+                },
+                content: Some(Loadable::Ready(vec![item])),
+            }]],
+            ..Default::default()
+        };
+        let bucket_with_title = |title: &str| {
+            let mut bucket = ContentSettingsBucket::new(None);
+            bucket.items.insert(
+                ContentSettingsKey::from((
+                    &ContentSettingsGroup::Board,
+                    &addon,
+                    &addon.manifest.catalogs[0],
+                )),
+                ContentSettings {
+                    group: ContentSettingsGroup::Board,
+                    position: 0,
+                    hidden: false,
+                    title: Some(title.to_owned()),
+                },
+            );
+            bucket
+        };
+
+        // Minimal runtime: build_sync only reads the streaming-server
+        // warning state and the profile-addons sync gate from it.
+        let profile = Profile::default();
+        let uid = profile.uid();
+        let (streaming_server, _) = StreamingServer::new::<core_env::DesktopEnv>(&profile);
+        let model = AppModel {
+            ctx: Ctx::new(
+                profile,
+                LibraryBucket::new(uid.clone(), vec![]),
+                StreamsBucket::new(uid.clone()),
+                ContentSettingsBucket::new(uid.clone()),
+                StreamPresetsBucket::new(uid.clone()),
+                ServerUrlsBucket::new::<core_env::DesktopEnv>(uid.clone()),
+                NotificationsBucket::new::<core_env::DesktopEnv>(uid.clone(), vec![]),
+                SearchHistoryBucket::new(uid.clone()),
+                DismissedEventsBucket::new(uid),
+            ),
+            auth_link: stremio_core::models::link::Link::default(),
+            data_export: stremio_core::models::data_export::DataExport::default(),
+            continue_watching_preview: ContinueWatchingPreview::default(),
+            board: CatalogsWithExtra::default(),
+            discover: stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            library: stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            continue_watching:
+                stremio_core::models::library_with_filters::LibraryWithFilters::default(),
+            search: CatalogsWithExtra::default(),
+            local_search: stremio_core::models::local_search::LocalSearch::default(),
+            calendar: stremio_core::models::calendar::Calendar::default(),
+            meta_details: stremio_core::models::meta_details::MetaDetails::default(),
+            player: stremio_core::models::player::Player::default(),
+            remote_addons:
+                stremio_core::models::catalog_with_filters::CatalogWithFilters::default(),
+            installed_addons:
+                stremio_core::models::installed_addons_with_filters::InstalledAddonsWithFilters::default(),
+            addon_details: stremio_core::models::addon_details::AddonDetails::default(),
+            streaming_server,
+            profiles_manager: stremio_core::models::profiles_manager::ProfilesManager::default(),
+        };
+        let (runtime, rx) = Runtime::<core_env::DesktopEnv, _>::new(model, vec![], 16);
+        std::mem::forget(rx);
+        let runtime = Arc::new(runtime);
+        let ui_state = AppUiState::new();
+        let continue_watching = ContinueWatchingPreview::default();
+
+        clear_sync_state();
+        let first = build_sync(
+            &continue_watching,
+            &board,
+            std::slice::from_ref(&addon),
+            &bucket_with_title("Mine"),
+            &runtime,
+            &ui_state,
+        )
+        .expect("first board projection emits");
+        assert_eq!(first.sections.len(), 1);
+        assert_eq!(first.sections[0].title, "Mine – Movie");
+
+        let renamed = build_sync(
+            &continue_watching,
+            &board,
+            std::slice::from_ref(&addon),
+            &bucket_with_title("Renamed"),
+            &runtime,
+            &ui_state,
+        )
+        .expect("rename re-emits despite an unchanged catalog model");
+        assert_eq!(renamed.sections[0].title, "Renamed – Movie");
+
+        assert!(
+            build_sync(
+                &continue_watching,
+                &board,
+                std::slice::from_ref(&addon),
+                &bucket_with_title("Renamed"),
+                &runtime,
+                &ui_state,
+            )
+            .is_none(),
+            "identical projection is deduplicated"
+        );
     }
 }

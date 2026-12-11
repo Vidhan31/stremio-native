@@ -112,6 +112,14 @@ Item {
             }
 
             AppButton {
+                visible: ContentSettingsController.canCustomize && AddonsController.activeSource === "Installed"
+                variant: "secondary"
+                iconName: "sort-up-down"
+                text: qsTr("Customize Catalogs")
+                onClicked: ContentSettingsController.openForGroup("Board")
+            }
+
+            AppButton {
                 id: addAddonButton
 
                 variant: "primary"

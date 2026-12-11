@@ -3,6 +3,7 @@
 #include "BoardController.h"
 #include "BridgeClient.h"
 #include "CalendarController.h"
+#include "ContentSettingsController.h"
 #include "DetailsController.h"
 #include "DiscoverController.h"
 #include "LibraryController.h"
@@ -689,6 +690,359 @@ private slots:
             iconProvider.requestImage(QStringLiteral("home?color=ff7b5bf5"), &iconSize, QSize(32, 32));
         QVERIFY(!rendered.isNull());
         QCOMPARE(rendered.size(), QSize(32, 32));
+    }
+
+    void contentSettingsControllerProjectsGroupsFiltersAndResets() {
+        stremio::qt::BridgeClient bridge;
+        bridge.setForcedDispatchResultForTest(true);
+        stremio::qt::ContentSettingsController controller(&bridge);
+
+        QVERIFY(!controller.canCustomize());
+        QCOMPARE(controller.activeGroup(), QStringLiteral("Board"));
+        QCOMPARE(controller.itemsModel()->count(), 0);
+
+        const auto makeItem = [](const QString& key, const QString& group, int position, bool visible,
+                                 const QString& customTitle, const QString& defaultTitle, const QString& addonName,
+                                 const QString& catalogType, const QString& catalogId) {
+            stremio::qt::ContentSettingsItemEntry item;
+            item.key = key;
+            item.group = group;
+            item.position = position;
+            item.visible = visible;
+            item.customTitle = customTitle;
+            item.defaultTitle = defaultTitle;
+            item.effectiveTitle = customTitle.isEmpty() ? defaultTitle : customTitle;
+            item.addonName = addonName;
+            item.catalogType = catalogType;
+            item.catalogId = catalogId;
+            item.transportUrl = QStringLiteral("https://addon-a.example/manifest.json");
+            return item;
+        };
+
+        stremio::qt::ContentSettingsSyncState state;
+        state.canCustomize = true;
+        state.authenticated = true;
+        state.items = {
+            makeItem(QStringLiteral("Board|https://addon-a.example/manifest.json|movie|top"), QStringLiteral("Board"),
+                     0, true, QString(), QStringLiteral("Top Movies"), QStringLiteral("Addon A"),
+                     QStringLiteral("movie"), QStringLiteral("top")),
+            makeItem(QStringLiteral("Board|https://addon-a.example/manifest.json|series|shows"),
+                     QStringLiteral("Board"), 1, true, QStringLiteral("My Shows"), QStringLiteral("Shows"),
+                     QStringLiteral("Addon A"), QStringLiteral("series"), QStringLiteral("shows")),
+            makeItem(QStringLiteral("Board|https://addon-a.example/manifest.json|movie|new"), QStringLiteral("Board"),
+                     2, false, QString(), QStringLiteral("New Movies"), QStringLiteral("Addon A"),
+                     QStringLiteral("movie"), QStringLiteral("new")),
+            makeItem(QStringLiteral("Search|https://addon-a.example/manifest.json|movie|top"), QStringLiteral("Search"),
+                     0, true, QString(), QStringLiteral("Top Movies"), QStringLiteral("Addon A"),
+                     QStringLiteral("movie"), QStringLiteral("top")),
+            makeItem(QStringLiteral("Streams|https://addon-a.example/manifest.json"), QStringLiteral("Streams"), 0,
+                     true, QStringLiteral("Alpha"), QStringLiteral("Addon A"), QStringLiteral("Addon A"), QString(),
+                     QString()),
+        };
+        state.boardTotal = 3;
+        state.boardVisible = 2;
+        state.searchTotal = 1;
+        state.searchVisible = 1;
+        state.streamsTotal = 1;
+        state.streamsVisible = 1;
+        state.targetProfileId = QStringLiteral("sub-1");
+        state.targetProfileName = QStringLiteral("Kids");
+
+        emit bridge.contentSettingsSynced(state);
+        QVERIFY(controller.canCustomize());
+        QVERIFY(controller.authenticated());
+        QCOMPARE(controller.boardCount(), 3);
+        QCOMPARE(controller.boardVisibleCount(), 2);
+        QCOMPARE(controller.streamsCount(), 1);
+        QCOMPARE(controller.targetProfileId(), QStringLiteral("sub-1"));
+        QCOMPARE(controller.targetProfileName(), QStringLiteral("Kids"));
+        controller.setTargetProfile(QStringLiteral("sub-1"));
+        controller.clearTargetProfile();
+
+        auto* model = controller.itemsModel();
+        QCOMPARE(model->count(), 3);
+        QCOMPARE(model->data(model->index(0), stremio::qt::ContentSettingsModel::KeyRole).toString(),
+                 QStringLiteral("Board|https://addon-a.example/manifest.json|movie|top"));
+        QVERIFY(!model->data(model->index(0), stremio::qt::ContentSettingsModel::CanMoveUpRole).toBool());
+        QVERIFY(model->data(model->index(0), stremio::qt::ContentSettingsModel::CanMoveDownRole).toBool());
+        QVERIFY(model->data(model->index(1), stremio::qt::ContentSettingsModel::HasCustomTitleRole).toBool());
+        QVERIFY(!model->data(model->index(2), stremio::qt::ContentSettingsModel::VisibleRole).toBool());
+
+        // Search filtering narrows rows and disables moves entirely.
+        controller.setSearchQuery(QStringLiteral("shows"));
+        QCOMPARE(model->count(), 1);
+        QVERIFY(!model->data(model->index(0), stremio::qt::ContentSettingsModel::CanMoveUpRole).toBool());
+        QVERIFY(!model->data(model->index(0), stremio::qt::ContentSettingsModel::CanMoveDownRole).toBool());
+        controller.setSearchQuery(QString());
+        QCOMPARE(model->count(), 3);
+
+        controller.setActiveGroup(QStringLiteral("Streams"));
+        QCOMPARE(model->count(), 1);
+        QCOMPARE(model->data(model->index(0), stremio::qt::ContentSettingsModel::EffectiveTitleRole).toString(),
+                 QStringLiteral("Alpha"));
+        QVERIFY(model->data(model->index(0), stremio::qt::ContentSettingsModel::CatalogIdRole).toString().isEmpty());
+        controller.setActiveGroup(QStringLiteral("Board"));
+
+        // A rename updates the row in place: dataChanged, never a reset.
+        QSignalSpy changedSpy(model, &QAbstractListModel::dataChanged);
+        QSignalSpy resetSpy(model, &QAbstractListModel::modelAboutToBeReset);
+        stremio::qt::ContentSettingsSyncState renamed = state;
+        renamed.items[0].customTitle = QStringLiteral("Renamed");
+        renamed.items[0].effectiveTitle = QStringLiteral("Renamed");
+        emit bridge.contentSettingsSynced(renamed);
+        QVERIFY(changedSpy.count() >= 1);
+        QCOMPARE(resetSpy.count(), 0);
+        QCOMPARE(model->data(model->index(0), stremio::qt::ContentSettingsModel::EffectiveTitleRole).toString(),
+                 QStringLiteral("Renamed"));
+
+        // A reorder emits rowsMoved, not a reset, and roles track new rows.
+        QSignalSpy movedSpy(model, &QAbstractListModel::rowsMoved);
+        stremio::qt::ContentSettingsSyncState reordered = renamed;
+        reordered.items = {renamed.items.at(1), renamed.items.at(0), renamed.items.at(2), renamed.items.at(3),
+                           renamed.items.at(4)};
+        reordered.items[0].position = 0;
+        reordered.items[1].position = 1;
+        emit bridge.contentSettingsSynced(reordered);
+        QVERIFY(movedSpy.count() >= 1);
+        QCOMPARE(resetSpy.count(), 0);
+        QCOMPARE(model->data(model->index(0), stremio::qt::ContentSettingsModel::KeyRole).toString(),
+                 QStringLiteral("Board|https://addon-a.example/manifest.json|series|shows"));
+        QVERIFY(!model->data(model->index(2), stremio::qt::ContentSettingsModel::CanMoveDownRole).toBool());
+
+        // Growing the list notifies the previous last row, whose
+        // canMoveDown role flips, and an identical re-emit stays silent.
+        const int changesBeforeGrowth = changedSpy.count();
+        stremio::qt::ContentSettingsSyncState grown = reordered;
+        grown.items.insert(3, makeItem(QStringLiteral("Board|https://addon-a.example/manifest.json|movie|extra"),
+                                       QStringLiteral("Board"), 3, true, QString(), QStringLiteral("Extra Movies"),
+                                       QStringLiteral("Addon A"), QStringLiteral("movie"), QStringLiteral("extra")));
+        grown.boardTotal = 4;
+        grown.boardVisible = 3;
+        emit bridge.contentSettingsSynced(grown);
+        QCOMPARE(model->count(), 4);
+        bool previousLastNotified = false;
+        for (int i = changesBeforeGrowth; i < changedSpy.count(); ++i) {
+            const QModelIndex changedIndex = changedSpy.at(i).at(0).value<QModelIndex>();
+            if (changedIndex.row() == 2) {
+                previousLastNotified = true;
+            }
+        }
+        QVERIFY(previousLastNotified);
+        QVERIFY(model->data(model->index(2), stremio::qt::ContentSettingsModel::CanMoveDownRole).toBool());
+        const int changesAfterGrowth = changedSpy.count();
+        emit bridge.contentSettingsSynced(grown);
+        QCOMPARE(changedSpy.count(), changesAfterGrowth);
+
+        // A multi-row structural change notifies every row: two
+        // insertions at the front flip canMoveUp for the previous first
+        // row (now at index 2), which edge-only dirty tracking misses.
+        const int changesBeforeFrontGrowth = changedSpy.count();
+        stremio::qt::ContentSettingsSyncState frontGrown = grown;
+        frontGrown.items.insert(
+            0, makeItem(QStringLiteral("Board|https://addon-a.example/manifest.json|movie|front-one"),
+                        QStringLiteral("Board"), 0, true, QString(), QStringLiteral("Front One"),
+                        QStringLiteral("Addon A"), QStringLiteral("movie"), QStringLiteral("front-one")));
+        frontGrown.items.insert(
+            1, makeItem(QStringLiteral("Board|https://addon-a.example/manifest.json|movie|front-two"),
+                        QStringLiteral("Board"), 1, true, QString(), QStringLiteral("Front Two"),
+                        QStringLiteral("Addon A"), QStringLiteral("movie"), QStringLiteral("front-two")));
+        frontGrown.boardTotal = 6;
+        frontGrown.boardVisible = 5;
+        emit bridge.contentSettingsSynced(frontGrown);
+        QCOMPARE(model->count(), 6);
+        QList<int> notifiedRows;
+        for (int i = changesBeforeFrontGrowth; i < changedSpy.count(); ++i) {
+            notifiedRows.append(changedSpy.at(i).at(0).value<QModelIndex>().row());
+        }
+        for (int row = 0; row < model->count(); ++row) {
+            QVERIFY2(notifiedRows.contains(row), "structural change must dirty every row");
+        }
+        QVERIFY(model->data(model->index(2), stremio::qt::ContentSettingsModel::CanMoveUpRole).toBool());
+
+        // Mutation invokables dispatch through the bridge (forced in tests).
+        const QString firstKey = model->data(model->index(0), stremio::qt::ContentSettingsModel::KeyRole).toString();
+        controller.moveItemDown(firstKey);
+        controller.moveItemUp(firstKey);
+        controller.moveItemTo(firstKey, 99);
+        controller.setItemVisible(firstKey, false);
+        controller.setItemTitle(firstKey, QStringLiteral("Mine"));
+        controller.resetItemTitle(firstKey);
+        controller.retrySync();
+
+        // Sync errors surface and dismiss locally.
+        emit bridge.contentSettingsSyncError(QStringLiteral("Could not sync catalog customization."));
+        QCOMPARE(controller.syncError(), QStringLiteral("Could not sync catalog customization."));
+        controller.dismissSyncError();
+        QVERIFY(controller.syncError().isEmpty());
+
+        // Opening on a group and a profile switch underneath resets cleanly.
+        controller.openForGroup(QStringLiteral("Search"));
+        QVERIFY(controller.dialogOpen());
+        QCOMPARE(controller.activeGroup(), QStringLiteral("Search"));
+        controller.setSearchQuery(QStringLiteral("abc"));
+        emit bridge.contentSettingsSyncError(QStringLiteral("boom"));
+        emit bridge.profileSwitchedCleanup();
+        QVERIFY(!controller.dialogOpen());
+        QVERIFY(controller.searchQuery().isEmpty());
+        QVERIFY(controller.syncError().isEmpty());
+        QVERIFY(!controller.canCustomize());
+        QCOMPARE(controller.boardCount(), 0);
+        QVERIFY(controller.targetProfileId().isEmpty());
+        QCOMPARE(model->count(), 0);
+    }
+
+    void boardControllerTracksHiddenCatalogsAndUpdatesSectionsInPlace() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::BoardController board(&bridge);
+        QVERIFY(!board.hasHiddenCatalogs());
+
+        stremio::qt::ContentSettingsSyncState contentSettings;
+        contentSettings.boardTotal = 3;
+        contentSettings.boardVisible = 2;
+        emit bridge.contentSettingsSynced(contentSettings);
+        QVERIFY(board.hasHiddenCatalogs());
+
+        emit bridge.profileSwitchedCleanup();
+        QVERIFY(!board.hasHiddenCatalogs());
+
+        stremio::qt::MediaCardEntry card;
+        card.mediaId = QStringLiteral("tt01");
+        card.mediaType = QStringLiteral("movie");
+        card.title = QStringLiteral("The Odyssey");
+
+        stremio::qt::BoardSectionEntry section;
+        section.title = QStringLiteral("Old – Movie");
+        section.rType = QStringLiteral("movie");
+        section.catalogId = QStringLiteral("top");
+        section.catalogIndex = 0;
+        section.items.append(card);
+
+        stremio::qt::BoardSyncState boardState;
+        boardState.sections = {section};
+        emit bridge.boardSynced(boardState);
+        QCOMPARE(board.sectionsModel()->count(), 1);
+
+        QSignalSpy changedSpy(board.sectionsModel(), &QAbstractListModel::dataChanged);
+        QSignalSpy countSpy(board.sectionsModel(), &stremio::qt::BoardSectionModel::countChanged);
+        QSignalSpy resetSpy(board.sectionsModel(), &QAbstractListModel::modelAboutToBeReset);
+
+        section.title = QStringLiteral("Mine – Movie");
+        section.catalogIndex = 4;
+        boardState.sections = {section};
+        emit bridge.boardSynced(boardState);
+
+        QVERIFY(changedSpy.count() >= 1);
+        QCOMPARE(countSpy.count(), 0);
+        QCOMPARE(resetSpy.count(), 0);
+        QCOMPARE(board.sectionsModel()
+                     ->data(board.sectionsModel()->index(0), stremio::qt::BoardSectionModel::TitleRole)
+                     .toString(),
+                 QStringLiteral("Mine – Movie"));
+        QCOMPARE(board.sectionsModel()
+                     ->data(board.sectionsModel()->index(0), stremio::qt::BoardSectionModel::CatalogIndexRole)
+                     .toInt(),
+                 4);
+
+        // An identical re-emit leaves the row untouched.
+        const int changesBefore = changedSpy.count();
+        emit bridge.boardSynced(boardState);
+        QCOMPARE(changedSpy.count(), changesBefore);
+    }
+
+    void customizationDialogOpensListsItemsAndClosesCleanly() {
+        QQmlEngine engine;
+        auto* imageProvider = stremio::qt::registerStremioImageProviders(engine);
+        auto* bridge = engine.singletonInstance<stremio::qt::BridgeClient*>(QStringLiteral("Stremio"),
+                                                                            QStringLiteral("BridgeClient"));
+        auto* controller = engine.singletonInstance<stremio::qt::ContentSettingsController*>(
+            QStringLiteral("Stremio"), QStringLiteral("ContentSettingsController"));
+        QVERIFY(bridge != nullptr);
+        QVERIFY(controller != nullptr);
+        bridge->setForcedDispatchResultForTest(true);
+
+        stremio::qt::ContentSettingsSyncState state;
+        state.canCustomize = true;
+        state.authenticated = true;
+        stremio::qt::ContentSettingsItemEntry first;
+        first.key = QStringLiteral("Board|https://addon-a.example/manifest.json|movie|top");
+        first.group = QStringLiteral("Board");
+        first.position = 0;
+        first.visible = true;
+        first.defaultTitle = QStringLiteral("Top Movies");
+        first.effectiveTitle = QStringLiteral("Top Movies");
+        first.addonName = QStringLiteral("Addon A");
+        first.catalogType = QStringLiteral("movie");
+        first.catalogId = QStringLiteral("top");
+        stremio::qt::ContentSettingsItemEntry second = first;
+        second.key = QStringLiteral("Board|https://addon-a.example/manifest.json|series|shows");
+        second.position = 1;
+        second.catalogType = QStringLiteral("series");
+        second.catalogId = QStringLiteral("shows");
+        second.defaultTitle = QStringLiteral("Shows");
+        second.effectiveTitle = QStringLiteral("Shows");
+        state.items = {first, second};
+        state.boardTotal = 2;
+        state.boardVisible = 2;
+        state.targetProfileId = QStringLiteral("sub-1");
+        state.targetProfileName = QStringLiteral("Kids");
+        emit bridge->contentSettingsSynced(state);
+        QVERIFY(controller->canCustomize());
+
+        // A query restored in the controller before the pane is created
+        // must seed the pane's search field, matching the filtered list.
+        controller->setSearchQuery(QStringLiteral("shows"));
+
+        QQuickWindow window;
+        window.resize(1280, 800);
+        QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/qt/qml/Stremio/CatalogCustomizationDialog.qml")));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        const QScopedPointer<QObject> dialogObj(component.create());
+        auto* dialog = dialogObj.data();
+        QVERIFY(dialog != nullptr);
+        dialog->setProperty("parent", QVariant::fromValue<QQuickItem*>(window.contentItem()));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QVERIFY(!dialog->property("opened").toBool());
+
+        controller->openForGroup(QStringLiteral("Board"));
+        QVERIFY(controller->dialogOpen());
+        QCOMPARE(controller->targetProfileName(), QStringLiteral("Kids"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+
+        // The pane lists the one Board row matching the restored query
+        // through the incremental model, and its search field shows it.
+        bool listsOneItem = false;
+        bool searchFieldShowsQuery = false;
+        for (QObject* child : dialog->findChildren<QObject*>()) {
+            if (QString::fromLatin1(child->metaObject()->className()).contains(QStringLiteral("ListView")) &&
+                child->property("count").toInt() == 1) {
+                listsOneItem = true;
+            }
+            if (child->property("placeholderText").toString() == QStringLiteral("Search catalogs") &&
+                child->property("text").toString() == QStringLiteral("shows")) {
+                searchFieldShowsQuery = true;
+            }
+        }
+        QVERIFY(listsOneItem);
+        QVERIFY(searchFieldShowsQuery);
+
+        controller->close();
+        QVERIFY(!controller->dialogOpen());
+        QTRY_VERIFY(!dialog->property("opened").toBool());
+
+        // Signing out underneath an open dialog resets the controller
+        // (guest mode cannot customize) and closes the dialog.
+        controller->openForGroup(QStringLiteral("Board"));
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        emit bridge->loggedOut();
+        QVERIFY(!controller->dialogOpen());
+        QVERIFY(!controller->canCustomize());
+        QCOMPARE(controller->boardCount(), 0);
+        QTRY_VERIFY(!dialog->property("opened").toBool());
+
+        if (imageProvider != nullptr) {
+            imageProvider->detach();
+        }
     }
 
     void detailsPageDisplaysContentAndDropdownsOpenCleanly() {
