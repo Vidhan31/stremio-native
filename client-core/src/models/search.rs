@@ -14,13 +14,16 @@ use stremio_core::{
         Runtime, RuntimeAction,
         msg::{Action, ActionLoad, ActionSearch},
     },
-    types::addon::{Descriptor, ExtraValue},
+    types::{
+        addon::{Descriptor, ExtraValue},
+        content_settings::{ContentSettingsBucket, ContentSettingsGroup},
+    },
 };
 
 use crate::{
     app_model::{AppModel, AppModelField},
     models::{
-        CatalogScope, Fingerprint, SyncFingerprint, catalog_name_index,
+        CatalogScope, Fingerprint, SyncFingerprint, catalog_effective_titles,
         fingerprint_catalog_projection, project_catalog_section, queue_visible_catalog,
         spawn_catalog_visibility_loader, sync_fingerprint_changed,
     },
@@ -269,6 +272,7 @@ pub fn invalidate_results_sync() {
 pub fn build_results_sync(
     search: &CatalogsWithExtra,
     addons: &[Descriptor],
+    content_settings: &ContentSettingsBucket,
 ) -> Option<SearchResultsSyncView> {
     let catalog_count = search.catalogs.len();
     let loading = search.catalogs.iter().any(|catalog| {
@@ -279,6 +283,10 @@ pub fn build_results_sync(
         })
     });
 
+    // Search-group custom titles and hidden state live only in the bucket,
+    // so they are fingerprinted here to re-emit on rename/hide edits.
+    let effective_titles =
+        catalog_effective_titles(addons, content_settings, &ContentSettingsGroup::Search);
     let mut fingerprint = Fingerprint::new();
     fingerprint.usize(catalog_count);
     fingerprint.bool(loading);
@@ -288,6 +296,17 @@ pub fn build_results_sync(
             fingerprint.str(&catalog.id);
             fingerprint.str(&catalog.r#type);
             fingerprint.optional_str(catalog.name.as_deref());
+            let key = (
+                addon.transport_url.to_string(),
+                catalog.id.clone(),
+                catalog.r#type.clone(),
+            );
+            fingerprint.optional_str(effective_titles.get(&key).map(String::as_str));
+            fingerprint.bool(content_settings.catalog_hidden(
+                &ContentSettingsGroup::Search,
+                addon,
+                catalog,
+            ));
         }
     }
     fingerprint_catalog_projection(&mut fingerprint, search);
@@ -296,19 +315,17 @@ pub fn build_results_sync(
     }
 
     let mut sections = Vec::with_capacity(search.catalogs.len());
-    let catalog_names = catalog_name_index(addons);
     for (catalog_index, catalog) in search.catalogs.iter().enumerate() {
         let Some(page) = catalog.first() else {
             continue;
         };
-        let catalog_name = catalog_names
+        let catalog_name = effective_titles
             .get(&(
-                page.request.base.as_str(),
-                page.request.path.id.as_str(),
-                page.request.path.r#type.as_str(),
+                page.request.base.to_string(),
+                page.request.path.id.clone(),
+                page.request.path.r#type.clone(),
             ))
-            .copied()
-            .unwrap_or(page.request.path.id.as_str());
+            .map_or(page.request.path.id.as_str(), String::as_str);
         if let Some(section) = project_catalog_section(catalog_index, catalog, catalog_name) {
             sections.push(section);
         }
@@ -324,6 +341,93 @@ pub fn build_results_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_projection_reflects_custom_titles_and_reemits_on_rename() {
+        use stremio_core::{
+            models::common::{Loadable, ResourceLoadable},
+            types::{
+                addon::{ResourcePath, ResourceRequest},
+                content_settings::{
+                    ContentSettings, ContentSettingsBucket, ContentSettingsGroup,
+                    ContentSettingsKey,
+                },
+                resource::MetaItemPreview,
+            },
+        };
+
+        use crate::models::fixture_addon;
+
+        let addon = fixture_addon(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([{"id": "top", "type": "movie", "name": "Top Movies"}]),
+        );
+        let item: MetaItemPreview = serde_json::from_value(
+            serde_json::json!({"id": "m1", "type": "movie", "name": "Movie One"}),
+        )
+        .expect("meta fixture");
+        let search = CatalogsWithExtra {
+            catalogs: vec![vec![ResourceLoadable {
+                request: ResourceRequest {
+                    base: addon.transport_url.clone(),
+                    path: ResourcePath {
+                        resource: "catalog".to_owned(),
+                        r#type: "movie".to_owned(),
+                        id: "top".to_owned(),
+                        extra: vec![],
+                    },
+                },
+                content: Some(Loadable::Ready(vec![item])),
+            }]],
+            ..Default::default()
+        };
+        let bucket_with_title = |title: &str| {
+            let mut bucket = ContentSettingsBucket::new(None);
+            bucket.items.insert(
+                ContentSettingsKey::from((
+                    &ContentSettingsGroup::Search,
+                    &addon,
+                    &addon.manifest.catalogs[0],
+                )),
+                ContentSettings {
+                    group: ContentSettingsGroup::Search,
+                    position: 0,
+                    hidden: false,
+                    title: Some(title.to_owned()),
+                },
+            );
+            bucket
+        };
+
+        invalidate_results_sync();
+        let first = build_results_sync(
+            &search,
+            std::slice::from_ref(&addon),
+            &bucket_with_title("Find Mine"),
+        )
+        .expect("first search projection emits");
+        assert_eq!(first.sections.len(), 1);
+        assert_eq!(first.sections[0].title, "Find Mine – Movie");
+
+        let renamed = build_results_sync(
+            &search,
+            std::slice::from_ref(&addon),
+            &bucket_with_title("Renamed Finds"),
+        )
+        .expect("rename re-emits despite an unchanged catalog model");
+        assert_eq!(renamed.sections[0].title, "Renamed Finds – Movie");
+
+        assert!(
+            build_results_sync(
+                &search,
+                std::slice::from_ref(&addon),
+                &bucket_with_title("Renamed Finds"),
+            )
+            .is_none(),
+            "identical projection is deduplicated"
+        );
+    }
 
     #[test]
     fn stale_search_generation_is_rejected_after_query_edit() {

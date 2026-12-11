@@ -1135,9 +1135,11 @@ impl StreamActionController {
         let Ok(model) = self.runtime.model() else {
             return;
         };
-        let views = self
-            .playback_selections
-            .rebuild(&model.meta_details, &model.ctx.profile.addons);
+        let views = self.playback_selections.rebuild(
+            &model.meta_details,
+            &model.ctx.profile.addons,
+            &model.ctx.content_settings,
+        );
         drop(model);
         event_loop::project_stream_selection_views(&self.ui, views);
     }
@@ -1265,6 +1267,7 @@ pub struct AppSession {
     pub library: LibraryController,
     pub search: SearchController,
     pub addons: AddonsController,
+    pub content_settings: crate::models::content_settings::ContentSettingsController,
     pub community_addons: CommunityAddonsController,
     pub details: DetailsController,
     pub settings: SettingsController,
@@ -1589,6 +1592,11 @@ impl AppSession {
             ui.clone(),
             Arc::clone(&ui_state),
         );
+        let content_settings = crate::models::content_settings::ContentSettingsController::new(
+            Arc::clone(&runtime),
+            ui.clone(),
+            Arc::clone(&ui_state),
+        );
         let details = DetailsController::new(Arc::clone(&runtime), navigation.clone(), ui.clone());
         let playback_port: Option<Arc<dyn crate::models::settings::PlaybackSettingsPort>> = None;
         let (settings, settings_bootstrap) = SettingsController::new(
@@ -1723,6 +1731,7 @@ impl AppSession {
             library,
             search,
             addons,
+            content_settings,
             community_addons,
             details,
             settings,

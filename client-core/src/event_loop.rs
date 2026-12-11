@@ -9,7 +9,7 @@ use stremio_core::{
     },
     runtime::{
         Runtime, RuntimeAction, RuntimeEvent,
-        msg::{Action, ActionCtx, Event},
+        msg::{Action, ActionCatalogsWithExtra, ActionCtx, Event},
     },
 };
 
@@ -196,7 +196,11 @@ fn schedule_debrid_annotations(
         let Ok(model) = runtime.model() else {
             return;
         };
-        let views = playback_selections.rebuild(&model.meta_details, &model.ctx.profile.addons);
+        let views = playback_selections.rebuild(
+            &model.meta_details,
+            &model.ctx.profile.addons,
+            &model.ctx.content_settings,
+        );
         drop(model);
         project_stream_selection_views(&ui, views);
     });
@@ -346,6 +350,7 @@ pub fn start_event_loop(
         let mut profiles_picker_checked = false;
         let mut last_calendar_fingerprint = None;
         let mut last_details_projection_fingerprint = None;
+        let mut last_content_settings_fingerprint = None;
         let last_stream_fingerprint = Arc::new(Mutex::new(None));
         let last_details_id = Arc::new(Mutex::new(None));
 
@@ -475,11 +480,34 @@ pub fn start_event_loop(
                         _ => None,
                     });
 
+                    // Content-settings edits (hide, reorder, rename) are
+                    // Ctx-only changes: Board/Search hide and reorder are
+                    // already re-planned upstream, but title-only edits and
+                    // Streams-group edits leave those fields structurally
+                    // unchanged, so track the bucket separately and let it
+                    // retrigger every affected projection.
+                    let content_settings_changed = profile_sync_needed
+                        .then(|| {
+                            models::content_settings::state_fingerprint(
+                                &model.ctx.content_settings,
+                                &model.ctx.profile.addons,
+                                models::content_settings::can_customize(&model.ctx.profile),
+                                model.ctx.profile.auth.is_some(),
+                            )
+                        })
+                        .is_some_and(|fingerprint| {
+                            let changed = last_content_settings_fingerprint != Some(fingerprint);
+                            last_content_settings_fingerprint = Some(fingerprint);
+                            changed
+                        });
+                    let content_settings_sync_needed = first_render || content_settings_changed;
+
                     let board_sync_needed = (first_render
                         || fields.contains(&AppModelField::ContinueWatching)
                         || fields.contains(&AppModelField::ContinueWatchingPreview)
                         || fields.contains(&AppModelField::Board)
-                        || profile_catalogs_changed)
+                        || profile_catalogs_changed
+                        || content_settings_changed)
                         && active_tab == 0;
                     let discover_tab = Tab::try_from(active_tab).is_ok_and(Tab::is_discovery);
                     let discover_sync_needed = (first_render
@@ -552,8 +580,9 @@ pub fn start_event_loop(
                     // unrelated context updates.
                     let details_sync_needed = (meta_details_changed || details_context_changed)
                         && details_projection_changed;
-                    let details_stream_sync_needed =
-                        meta_details_changed && details_route_id.is_some();
+                    let details_stream_sync_needed = (meta_details_changed
+                        || content_settings_changed)
+                        && details_route_id.is_some();
                     let details_library_sync_needed =
                         details_context_changed && details_route_id.is_some();
                     let settings_sync_needed = first_render
@@ -581,7 +610,8 @@ pub fn start_event_loop(
                         active_tab == 5 && fields.contains(&AppModelField::Ctx);
                     let search_sync_needed = (first_render
                         || fields.contains(&AppModelField::Search)
-                        || profile_catalogs_changed)
+                        || profile_catalogs_changed
+                        || content_settings_changed)
                         && active_tab == 6;
                     let player_sync_needed = fields.contains(&AppModelField::Player);
                     let streaming_stats_sync_needed =
@@ -635,6 +665,17 @@ pub fn start_event_loop(
                     let search_cloned = search_sync_needed.then(|| model.search.clone());
                     let search_addons_cloned =
                         search_sync_needed.then(|| model.ctx.profile.addons.clone());
+                    let content_settings_cloned =
+                        (board_sync_needed || search_sync_needed || content_settings_sync_needed)
+                            .then(|| model.ctx.content_settings.clone());
+                    let content_settings_snapshot_cloned =
+                        content_settings_sync_needed.then(|| {
+                            (
+                                model.ctx.profile.addons.clone(),
+                                models::content_settings::can_customize(&model.ctx.profile),
+                                model.ctx.profile.auth.is_some(),
+                            )
+                        });
 
                     let streaming_stats = streaming_stats_sync_needed
                         .then(|| model.streaming_server.statistics.clone())
@@ -668,7 +709,11 @@ pub fn start_event_loop(
                     });
 
                     let stream_selection_views = if details_stream_sync_needed {
-                        playback_selections.rebuild(&model.meta_details, &model.ctx.profile.addons)
+                        playback_selections.rebuild(
+                            &model.meta_details,
+                            &model.ctx.profile.addons,
+                            &model.ctx.content_settings,
+                        )
                     } else {
                         Vec::default()
                     };
@@ -746,6 +791,18 @@ pub fn start_event_loop(
                                 can_manage_addons: permissions.1,
                             });
                         }
+                    }
+
+                    if let (Some((snapshot_addons, customize_allowed, authenticated)), Some(bucket)) =
+                        (&content_settings_snapshot_cloned, &content_settings_cloned)
+                        && let Some(view) = models::content_settings::build_sync(
+                            snapshot_addons,
+                            bucket,
+                            *customize_allowed,
+                            *authenticated,
+                        )
+                    {
+                        ui.emit(UiEvent::ContentSettingsSynced(view));
                     }
 
                     if let Some((email, avatar_url)) = auth_update.as_ref() {
@@ -878,12 +935,29 @@ pub fn start_event_loop(
                     let logical_width = ui_state.logical_width();
 
                     if current_active_tab == 0 && board_sync_needed {
-                        if let (Some(cw), Some(brd), Some(ads)) =
-                            (&continue_watching_cloned, &board_cloned, &addons_cloned)
-                            && let Some(view) =
-                                models::board::build_sync(cw, brd, ads, &runtime, &ui_state)
+                        if let (Some(cw), Some(brd), Some(ads), Some(bucket)) = (
+                            &continue_watching_cloned,
+                            &board_cloned,
+                            &addons_cloned,
+                            &content_settings_cloned,
+                        ) && let Some(view) =
+                            models::board::build_sync(cw, brd, ads, bucket, &runtime, &ui_state)
                         {
                             ui.emit(UiEvent::BoardSynced(view));
+                            // A content-settings edit can unhide or move a
+                            // row into the top slots with no loaded page;
+                            // preload the top window so it does not wait
+                            // for a delegate visibility pass.
+                            if content_settings_changed
+                                && let Some(range) = models::initial_catalog_load_range(brd)
+                            {
+                                runtime.dispatch(RuntimeAction {
+                                    field: Some(AppModelField::Board),
+                                    action: Action::CatalogsWithExtra(
+                                        ActionCatalogsWithExtra::LoadRange(range),
+                                    ),
+                                });
+                            }
                         }
                     } else if discover_tab && discover_sync_needed {
                         if let Some(disc) = &discover_cloned {
@@ -956,9 +1030,13 @@ pub fn start_event_loop(
                         }
                     } else if current_active_tab == 6
                         && search_sync_needed
-                        && let (Some(search), Some(addons)) =
-                            (&search_cloned, &search_addons_cloned)
-                        && let Some(view) = models::search::build_results_sync(search, addons)
+                        && let (Some(search), Some(addons), Some(bucket)) = (
+                            &search_cloned,
+                            &search_addons_cloned,
+                            &content_settings_cloned,
+                        )
+                        && let Some(view) =
+                            models::search::build_results_sync(search, addons, bucket)
                     {
                         ui.emit(UiEvent::SearchResultsSynced(view));
                     }
@@ -1099,6 +1177,17 @@ fn handle_cancelled_auth_completion(
     // `take_auth_completion` instead.
 }
 
+/// Resets content-settings projection and error state for an identity
+/// change, telling the frontend to drop any stale sync error. The clean
+/// snapshot for the new profile follows through the normal Ctx projection.
+fn reset_content_settings_sync(ui: &UiHandle) {
+    let had_error = models::content_settings::clear_sync_error();
+    models::content_settings::clear_sync_state();
+    if had_error {
+        ui.emit(UiEvent::ContentSettingsSyncError(String::new()));
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the core event dispatcher handles every authentication, pull, and error transition in one ordered match"
@@ -1125,6 +1214,11 @@ fn handle_core_event(
     }
 
     match &event {
+        Event::ContentSettingsPushedToAPI => {
+            if models::content_settings::clear_sync_error() {
+                ui.emit(UiEvent::ContentSettingsSyncError(String::new()));
+            }
+        }
         Event::UserPulledFromAPI { .. } => {
             // A profile modification refreshes the user through this same
             // success event; settle any in-flight manager operation with it
@@ -1148,6 +1242,7 @@ fn handle_core_event(
             crate::models::addons::clear_pending_order();
             models::calendar::clear_sync_state();
             models::board::clear_sync_state();
+            reset_content_settings_sync(ui);
             ui_state.set_guest_mode(false);
             let _ = ui_state.consume_profile_manager_operation();
             ui.emit(UiEvent::ProfileSwitchedCleanup);
@@ -1249,6 +1344,7 @@ fn handle_core_event(
             // by core without a completion; release its claim.
             ui_state.invalidate_inflight_refresh_user_pull();
             community_addons.reset_for_logout();
+            reset_content_settings_sync(ui);
             // Desktop credential settings follow the now-signed-out
             // (guest) scope from the live identity on every transition.
             spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
@@ -1300,6 +1396,7 @@ fn handle_core_event(
         }
         Event::UserAccountDeleted { .. } => {
             community_addons.reset_for_logout();
+            reset_content_settings_sync(ui);
             spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
             ui.emit(UiEvent::Loading(false));
             ui.emit(UiEvent::LoggedOut);
@@ -1384,6 +1481,36 @@ fn handle_core_event(
                     let message = format_ctx_error(error);
                     tracing::warn!(%message, "user push failed");
                     ui.emit(UiEvent::CoreError(message));
+                }
+            }
+            Event::ContentSettingsPushedToAPI => {
+                // Local customization stays applied; only the cloud copy
+                // failed, with a manual retry available.
+                let message = match error {
+                    CtxError::Other(OtherError::PremiumAccessRequired) => {
+                        "Catalog customization sync requires an entitled account.".to_owned()
+                    }
+                    CtxError::Other(OtherError::UserNotLoggedIn) => {
+                        "Sign in to sync catalog customization.".to_owned()
+                    }
+                    _ => format!(
+                        "Could not sync catalog customization: {}",
+                        format_ctx_error(error)
+                    ),
+                };
+                tracing::warn!(%message, "content settings cloud sync failed");
+                if models::content_settings::note_sync_error(message.clone()) {
+                    ui.emit(UiEvent::ContentSettingsSyncError(message));
+                }
+            }
+            Event::CatalogsPushedToStorage { .. } => {
+                let message = format!(
+                    "Could not save catalog customization on this device: {}",
+                    format_ctx_error(error)
+                );
+                tracing::warn!(%message, "content settings storage push failed");
+                if models::content_settings::note_sync_error(message.clone()) {
+                    ui.emit(UiEvent::ContentSettingsSyncError(message));
                 }
             }
             _ => {
@@ -2181,5 +2308,75 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert!(matches!(recorded[0], UiEvent::Loading(false)));
         assert!(matches!(recorded[1], UiEvent::LoggedOut));
+    }
+
+    #[test]
+    fn content_settings_push_errors_surface_once_and_success_clears() {
+        crate::models::content_settings::clear_sync_state();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        let runtime = test_runtime();
+        let navigation = crate::navigation::NavigationController::new(0);
+        let playback_selections = Arc::new(crate::playback::PlaybackSelections::default());
+        let community_addons = crate::community_addons::CommunityAddonsController::new();
+        let dispatch = |event: &Event| {
+            handle_core_event(
+                event,
+                &runtime,
+                &ui,
+                &ui_state,
+                &navigation,
+                &playback_selections,
+                &community_addons,
+            );
+        };
+
+        // Storage failure surfaces a device-local message.
+        dispatch(&Event::Error {
+            error: CtxError::Env(EnvError::StorageUnavailable),
+            source: Box::new(Event::CatalogsPushedToStorage { uid: None }),
+        });
+        // Cloud failure while logged out surfaces a sign-in message.
+        dispatch(&Event::Error {
+            error: CtxError::Other(OtherError::UserNotLoggedIn),
+            source: Box::new(Event::ContentSettingsPushedToAPI),
+        });
+        // Repeating the same failure does not re-emit.
+        dispatch(&Event::Error {
+            error: CtxError::Other(OtherError::UserNotLoggedIn),
+            source: Box::new(Event::ContentSettingsPushedToAPI),
+        });
+
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(recorded.len(), 2);
+            assert!(matches!(
+                &recorded[0],
+                UiEvent::ContentSettingsSyncError(message)
+                    if message == "Could not save catalog customization on this device: Storage is not available"
+            ));
+            assert!(matches!(
+                &recorded[1],
+                UiEvent::ContentSettingsSyncError(message)
+                    if message == "Sign in to sync catalog customization."
+            ));
+        }
+
+        // A successful push clears the error exactly once.
+        dispatch(&Event::ContentSettingsPushedToAPI);
+        dispatch(&Event::ContentSettingsPushedToAPI);
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(recorded.len(), 3);
+        assert!(matches!(
+            &recorded[2],
+            UiEvent::ContentSettingsSyncError(message) if message.is_empty()
+        ));
+        crate::models::content_settings::clear_sync_state();
     }
 }
