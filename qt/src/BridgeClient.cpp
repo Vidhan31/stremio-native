@@ -339,6 +339,10 @@ struct CallbackAccess {
         postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustDetailsSynced(state); });
     }
 
+    static void onDetailsUserRating(std::size_t receiver, const DetailsUserRatingState& rating) {
+        postToReceiver(receiver, [rating](BridgeClient* client) { client->handleRustDetailsUserRating(rating); });
+    }
+
     static void onDetailsLibraryFlags(std::size_t receiver, bool isInLibrary, bool isWatched,
                                       bool notificationsEnabled) {
         postToReceiver(receiver, [isInLibrary, isWatched, notificationsEnabled](BridgeClient* client) {
@@ -476,6 +480,7 @@ struct BridgeClient::Impl {
     std::optional<CalendarSyncState> lastCalendar;
     std::optional<bool> lastCalendarLoading;
     std::optional<DetailsSyncState> lastDetails;
+    std::optional<DetailsUserRatingState> lastDetailsUserRating;
     std::optional<QVector<StreamEntry>> lastStreams;
     QStringList lastProviders;
     std::optional<std::pair<QString, bool>> lastRankingSettings;
@@ -910,6 +915,9 @@ void BridgeClient::replayDetailsState() const {
     if (m_impl->lastDetails.has_value()) {
         emit const_cast<BridgeClient*>(this)->detailsSynced(*m_impl->lastDetails);
     }
+    if (m_impl->lastDetailsUserRating.has_value()) {
+        emit const_cast<BridgeClient*>(this)->detailsUserRatingUpdated(*m_impl->lastDetailsUserRating);
+    }
     if (m_impl->lastStreams.has_value()) {
         emit const_cast<BridgeClient*>(this)->streamsSynced(*m_impl->lastStreams, m_impl->lastProviders);
     }
@@ -1003,6 +1011,7 @@ void BridgeClient::handleRustProfileSwitchedCleanup() {
     m_impl->lastCalendar.reset();
     m_impl->lastCalendarLoading.reset();
     m_impl->lastDetails.reset();
+    m_impl->lastDetailsUserRating.reset();
     m_impl->lastStreams.reset();
     m_impl->lastProviders.clear();
     m_impl->lastSearchResults.reset();
@@ -1067,6 +1076,7 @@ void BridgeClient::handleRustGuestLogin() {
 }
 
 void BridgeClient::handleRustLoggedOut() {
+    m_impl->lastDetailsUserRating.reset();
     m_impl->lastContentSettings.reset();
     m_impl->lastContentSettingsError.clear();
     m_impl->lastAuth = AuthState {};
@@ -1162,6 +1172,14 @@ void BridgeClient::handleRustDetailsLoading(bool loading) {
 void BridgeClient::handleRustDetailsSynced(const DetailsSyncState& state) {
     m_impl->lastDetails = state;
     emit detailsSynced(state);
+}
+
+void BridgeClient::handleRustDetailsUserRating(const DetailsUserRatingState& rating) {
+    m_impl->lastDetailsUserRating = rating;
+    if (m_impl->lastDetails.has_value() && m_impl->lastDetails->mediaId == rating.mediaId) {
+        m_impl->lastDetails->userRating = rating;
+    }
+    emit detailsUserRatingUpdated(rating);
 }
 
 void BridgeClient::handleRustDetailsLibraryFlags(bool isInLibrary, bool isWatched, bool notificationsEnabled) {
@@ -1614,7 +1632,25 @@ void on_details_synced(std::size_t receiver, const DetailsSyncData& data) {
                                                      .episodes = std::move(episodes),
                                                      .filterRevision = data.filter_revision,
                                                      .routeRevision = data.route_revision,
+                                                     .userRating =
+                                                         stremio::qt::DetailsUserRatingState {
+                                                             .mediaId = stremio::qt::toQString(data.media_id),
+                                                             .supported = data.user_rating_supported,
+                                                             .loading = data.user_rating_loading,
+                                                             .status = stremio::qt::toQString(data.user_rating_status),
+                                                             .error = stremio::qt::toQString(data.user_rating_error),
+                                                         },
                                                  });
+}
+
+void on_details_user_rating(std::size_t receiver, const DetailsUserRatingData& data) {
+    stremio::qt::CallbackAccess::onDetailsUserRating(receiver, stremio::qt::DetailsUserRatingState {
+                                                                   .mediaId = stremio::qt::toQString(data.media_id),
+                                                                   .supported = data.supported,
+                                                                   .loading = data.loading,
+                                                                   .status = stremio::qt::toQString(data.status),
+                                                                   .error = stremio::qt::toQString(data.error),
+                                                               });
 }
 
 void on_details_library_flags(std::size_t receiver, bool is_in_library, bool is_watched, bool notifications_enabled) {

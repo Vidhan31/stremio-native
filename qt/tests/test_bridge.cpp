@@ -1178,6 +1178,75 @@ private slots:
         QCOMPARE(details.title(), QStringLiteral("VisionQuest"));
     }
 
+    void detailsUserRatingProjectsAndIgnoresStaleUpdates() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::DetailsController details(&bridge);
+        QSignalSpy streamsSpy(&details, &stremio::qt::DetailsController::streamsChanged);
+
+        stremio::qt::DetailsSyncState fullState;
+        fullState.mediaId = QStringLiteral("tt01");
+        fullState.userRating = stremio::qt::DetailsUserRatingState {
+            .mediaId = QStringLiteral("tt01"),
+            .supported = true,
+            .loading = false,
+            .status = QStringLiteral("liked"),
+            .error = {},
+        };
+        emit bridge.detailsSynced(fullState);
+        QVERIFY(details.userRatingSupported());
+        QCOMPARE(details.userRating(), QStringLiteral("liked"));
+        QVERIFY(!details.userRatingLoading());
+        QVERIFY(details.userRatingError().isEmpty());
+
+        // Loading patch applies without disturbing streams.
+        emit bridge.detailsUserRatingUpdated(stremio::qt::DetailsUserRatingState {
+            .mediaId = QStringLiteral("tt01"),
+            .supported = true,
+            .loading = true,
+            .status = QStringLiteral("liked"),
+            .error = {},
+        });
+        QVERIFY(details.userRatingLoading());
+        QCOMPARE(details.userRating(), QStringLiteral("liked"));
+
+        // A patch for another title is stale and must be ignored.
+        emit bridge.detailsUserRatingUpdated(stremio::qt::DetailsUserRatingState {
+            .mediaId = QStringLiteral("tt99"),
+            .supported = true,
+            .loading = false,
+            .status = QStringLiteral("loved"),
+            .error = {},
+        });
+        QCOMPARE(details.userRating(), QStringLiteral("liked"));
+        QVERIFY(details.userRatingLoading());
+
+        // Error state stays supported so the user can retry.
+        emit bridge.detailsUserRatingUpdated(stremio::qt::DetailsUserRatingState {
+            .mediaId = QStringLiteral("tt01"),
+            .supported = true,
+            .loading = false,
+            .status = QStringLiteral(""),
+            .error = QStringLiteral("Your rating couldn't be updated. Please try again."),
+        });
+        QVERIFY(details.userRatingSupported());
+        QVERIFY(!details.userRatingLoading());
+        QCOMPARE(details.userRatingError(), QStringLiteral("Your rating couldn't be updated. Please try again."));
+        QCOMPARE(streamsSpy.count(), 0);
+
+        // Profile cleanup resets rating state.
+        emit bridge.profileSwitchedCleanup();
+        QVERIFY(!details.userRatingSupported());
+        QCOMPARE(details.userRating(), QStringLiteral(""));
+        QVERIFY(details.userRatingError().isEmpty());
+
+        // Logout also resets it.
+        emit bridge.detailsSynced(fullState);
+        QVERIFY(details.userRatingSupported());
+        emit bridge.loggedOut();
+        QVERIFY(!details.userRatingSupported());
+        QCOMPARE(details.userRating(), QStringLiteral(""));
+    }
+
     void controllersDiscardStaleStateAndKeepSubmittedSearchStable() {
         stremio::qt::BridgeClient bridge;
         stremio::qt::AddonsController addons(&bridge);

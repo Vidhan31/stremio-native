@@ -33,6 +33,9 @@ DetailsController::DetailsController(BridgeClient* bridge, QObject* parent)
         connect(m_bridge, &BridgeClient::navigationChanged, this, &DetailsController::handleNavigationChanged);
         connect(m_bridge, &BridgeClient::detailsLoadingChanged, this, &DetailsController::handleLoadingChanged);
         connect(m_bridge, &BridgeClient::detailsSynced, this, &DetailsController::handleDetailsSynced);
+        connect(m_bridge, &BridgeClient::detailsUserRatingUpdated, this,
+                &DetailsController::handleDetailsUserRatingUpdated);
+        connect(m_bridge, &BridgeClient::loggedOut, this, &DetailsController::handleLoggedOut);
         connect(m_bridge, &BridgeClient::detailsLibraryFlagsUpdated, this,
                 &DetailsController::handleLibraryFlagsUpdated);
         connect(m_bridge, &BridgeClient::detailsActiveSeasonChanged, this,
@@ -203,6 +206,22 @@ QString DetailsController::kitsu() const {
     return m_ratings.kitsu;
 }
 
+bool DetailsController::userRatingSupported() const {
+    return m_details.userRating.supported;
+}
+
+bool DetailsController::userRatingLoading() const {
+    return m_details.userRating.loading;
+}
+
+QString DetailsController::userRating() const {
+    return m_details.userRating.status;
+}
+
+QString DetailsController::userRatingError() const {
+    return m_details.userRating.error;
+}
+
 QString DetailsController::playerOpeningTitle() const {
     return m_playerOpening.title;
 }
@@ -229,6 +248,22 @@ void DetailsController::toggleWatched() {
     if (!m_bridge.isNull()) {
         m_bridge->withActiveSession([](const auto& session) { session.details_toggle_watched(); });
     }
+}
+
+void DetailsController::toggleUserRating(const QString& rating) {
+    if (!m_bridge.isNull()) {
+        const QByteArray ratingUtf8 = rating.toUtf8();
+        m_bridge->withActiveSession(
+            [&ratingUtf8](const auto& session) { session.details_toggle_user_rating(toRustStr(ratingUtf8)); });
+    }
+}
+
+void DetailsController::clearUserRatingError() {
+    if (m_details.userRating.error.isEmpty()) {
+        return;
+    }
+    m_details.userRating.error.clear();
+    emit userRatingChanged();
 }
 
 void DetailsController::openLink(const QString& category, const QString& name) {
@@ -454,6 +489,7 @@ void DetailsController::handleDetailsSynced(const DetailsSyncState& state) {
     emit detailsChanged();
     emit flagsChanged();
     emit seasonChanged();
+    emit userRatingChanged();
 }
 
 void DetailsController::handleLibraryFlagsUpdated(bool isInLibrary, bool isWatched, bool notificationsEnabled) {
@@ -516,6 +552,21 @@ void DetailsController::handleRatingsUpdated(const RatingsEntry& ratings) {
     emit ratingsChanged();
 }
 
+void DetailsController::handleDetailsUserRatingUpdated(const DetailsUserRatingState& rating) {
+    // A patch for another title (arriving after a route change) must not
+    // overwrite the rating controls of the title on screen.
+    if (!rating.mediaId.isEmpty() && !m_details.mediaId.isEmpty() && rating.mediaId != m_details.mediaId) {
+        return;
+    }
+    m_details.userRating = rating;
+    emit userRatingChanged();
+}
+
+void DetailsController::handleLoggedOut() {
+    m_details.userRating = DetailsUserRatingState {};
+    emit userRatingChanged();
+}
+
 void DetailsController::handlePlayerOpening(const PlayerOpeningEntry& data) {
     m_playerOpening = data;
     emit playerOpeningChanged();
@@ -544,6 +595,7 @@ void DetailsController::handleProfileSwitchedCleanup() {
     emit streamsChanged();
     emit rankingChanged();
     emit ratingsChanged();
+    emit userRatingChanged();
     emit playerOpeningChanged();
 }
 

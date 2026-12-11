@@ -141,6 +141,7 @@ signals:
 
     void detailsLoadingChanged(bool loading);
     void detailsSynced(const stremio::qt::DetailsSyncState& state);
+    void detailsUserRatingUpdated(const stremio::qt::DetailsUserRatingState& rating);
     void detailsLibraryFlagsUpdated(bool isInLibrary, bool isWatched, bool notificationsEnabled);
     void detailsActiveSeasonChanged(int season);
     void detailsTrailerIdUpdated(const QString& selectionId);
@@ -201,6 +202,7 @@ private:
     void handleRustCalendarSynced(const CalendarSyncState& state);
     void handleRustDetailsLoading(bool loading);
     void handleRustDetailsSynced(const DetailsSyncState& state);
+    void handleRustDetailsUserRating(const DetailsUserRatingState& rating);
     void handleRustDetailsLibraryFlags(bool isInLibrary, bool isWatched, bool notificationsEnabled);
     void handleRustDetailsActiveSeason(int season);
     void handleRustDetailsTrailerId(const QString& selectionId);

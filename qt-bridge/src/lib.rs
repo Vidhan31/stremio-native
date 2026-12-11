@@ -290,6 +290,20 @@ mod bridge_impl {
             episodes: Vec<EpisodeItemData>,
             filter_revision: u64,
             route_revision: u64,
+            user_rating_supported: bool,
+            user_rating_loading: bool,
+            user_rating_status: String,
+            user_rating_error: String,
+        }
+
+        /// Native Stremio user rating patch for the active details title.
+        #[derive(Debug, Clone, PartialEq)]
+        struct DetailsUserRatingData {
+            media_id: String,
+            supported: bool,
+            loading: bool,
+            status: String,
+            error: String,
         }
 
         /// Stream entry shown in the Details stream selector panel.
@@ -488,6 +502,7 @@ mod bridge_impl {
 
             fn on_details_loading(receiver: usize, loading: bool);
             fn on_details_synced(receiver: usize, data: &DetailsSyncData);
+            fn on_details_user_rating(receiver: usize, data: &DetailsUserRatingData);
             fn on_details_library_flags(
                 receiver: usize,
                 is_in_library: bool,
@@ -675,6 +690,7 @@ mod bridge_impl {
 
             // Details & Streams
             fn details_toggle_library(&self) -> Result<()>;
+            fn details_toggle_user_rating(&self, status: &str) -> Result<()>;
             fn details_toggle_watched(&self) -> Result<()>;
             fn details_open_link(&self, category: &str, name: &str) -> Result<()>;
             fn details_notifications_changed(&self, enabled: bool) -> Result<()>;
@@ -1261,6 +1277,10 @@ mod bridge_impl {
 
         fn details_toggle_library(&self) -> Result<(), String> {
             self.with_controllers(|c| c.details.toggle_library())
+        }
+
+        fn details_toggle_user_rating(&self, status: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.details.toggle_user_rating(status))
         }
 
         fn details_toggle_watched(&self) -> Result<(), String> {

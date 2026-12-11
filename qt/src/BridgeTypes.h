@@ -166,6 +166,14 @@ struct EpisodeEntry {
     bool canPlay = false;
 };
 
+struct DetailsUserRatingState {
+    QString mediaId;
+    bool supported = false;
+    bool loading = false;
+    QString status;
+    QString error;
+};
+
 struct DetailsSyncState {
     QString mediaId;
     bool isPreview = false;
@@ -195,6 +203,7 @@ struct DetailsSyncState {
     QVector<EpisodeEntry> episodes;
     std::uint64_t filterRevision = 0;
     std::uint64_t routeRevision = 0;
+    DetailsUserRatingState userRating;
 };
 
 struct StreamEntry {
