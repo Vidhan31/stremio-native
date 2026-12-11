@@ -14,6 +14,17 @@ Rectangle {
     signal fullscreenToggleRequested
     signal quitRequested
 
+    Connections {
+        target: ProfilePickerController
+
+        function onStateChanged(): void {
+            if (ProfilePickerController.locked) {
+                accountMenu.close();
+                suggestionPopup.close();
+            }
+        }
+    }
+
     function focusSearch(): void {
         if (topBarRoot.showSearchBar) {
             searchField.forceActiveFocus();
@@ -376,6 +387,18 @@ Rectangle {
                             onClicked: {
                                 accountMenu.close();
                                 ProfilePickerController.openPicker();
+                            }
+                        }
+
+                        AppButton {
+                            visible: AuthController.authenticated && ProfilePickerController.canLockProfile
+                            Layout.fillWidth: true
+                            variant: "ghost"
+                            iconName: "lock"
+                            text: qsTr("Lock Profile")
+                            onClicked: {
+                                accountMenu.close();
+                                ProfilePickerController.lockProfile();
                             }
                         }
 

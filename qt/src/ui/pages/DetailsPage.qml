@@ -12,6 +12,10 @@ Item {
     property int manualSeason: 1
     property int manualEpisode: 1
     readonly property list<string> rankingModes: ["Smart", "Quality", "Smallest", "Seeders", "Original"]
+    property string trackedUserRatingMediaId: ""
+    property string announcedUserRating: ""
+    property string announcedUserRatingError: ""
+    property bool userRatingInitialized: false
 
     Connections {
         target: DetailsController
@@ -29,6 +33,64 @@ Item {
         function onSeasonChanged(): void {
             if (DetailsController.activeSeason >= 0) {
                 detailsPageRoot.manualSeason = DetailsController.activeSeason;
+            }
+        }
+
+        function onUserRatingChanged(): void {
+            if (DetailsController.mediaId !== detailsPageRoot.trackedUserRatingMediaId) {
+                detailsPageRoot.trackedUserRatingMediaId = DetailsController.mediaId;
+                detailsPageRoot.userRatingInitialized = false;
+                detailsPageRoot.announcedUserRating = "";
+                detailsPageRoot.announcedUserRatingError = "";
+            }
+            if (DetailsController.userRatingLoading) {
+                // A request is in flight: its projected status is blank,
+                // so announcing here would claim the old rating was
+                // removed before the outcome is known. The loading edge
+                // also re-arms error announcement for this request, so a
+                // retry failing with the same text announces again.
+                detailsPageRoot.announcedUserRatingError = "";
+                return;
+            }
+            if (!DetailsController.userRatingSupported) {
+                // Support loss (sign-out, profile switch, closed rating
+                // gate) blanks the projected status; that is not a user
+                // clear, so reset announcement state (re-seeded on the
+                // next supported load) and return without announcing
+                // "Rating removed".
+                detailsPageRoot.userRatingInitialized = false;
+                detailsPageRoot.announcedUserRating = "";
+                detailsPageRoot.announcedUserRatingError = "";
+                return;
+            }
+            if (!detailsPageRoot.userRatingInitialized) {
+                detailsPageRoot.userRatingInitialized = DetailsController.userRatingSupported;
+                if (detailsPageRoot.userRatingInitialized) {
+                    detailsPageRoot.announcedUserRating = DetailsController.userRating;
+                }
+                return;
+            }
+            if (DetailsController.userRatingError.length > 0) {
+                // Full details syncs re-emit this signal while the error
+                // persists; announce a given failure only once. The
+                // announced rating stays untouched on failure.
+                if (DetailsController.userRatingError !== detailsPageRoot.announcedUserRatingError) {
+                    detailsPageRoot.announcedUserRatingError = DetailsController.userRatingError;
+                    ThemeHelper.announce(detailsPageRoot, DetailsController.userRatingError);
+                }
+                return;
+            }
+            detailsPageRoot.announcedUserRatingError = "";
+            if (DetailsController.userRating !== detailsPageRoot.announcedUserRating) {
+                const previousRating = detailsPageRoot.announcedUserRating;
+                detailsPageRoot.announcedUserRating = DetailsController.userRating;
+                if (DetailsController.userRating === "liked") {
+                    ThemeHelper.announce(detailsPageRoot, qsTr("Marked as Liked"));
+                } else if (DetailsController.userRating === "loved") {
+                    ThemeHelper.announce(detailsPageRoot, qsTr("Marked as Loved"));
+                } else if (previousRating === "liked" || previousRating === "loved" || previousRating === "watched") {
+                    ThemeHelper.announce(detailsPageRoot, qsTr("Rating removed"));
+                }
             }
         }
     }
@@ -415,6 +477,52 @@ Item {
                             }
                         }
 
+                        Rectangle {
+                            visible: DetailsController.userRatingSupported
+                            implicitHeight: Theme.controlHeight
+                            implicitWidth: userRatingRow.implicitWidth + 12
+                            radius: Theme.radiusPill
+                            color: Theme.controlBackground
+                            border.color: Theme.border
+                            border.width: Theme.borderWidth
+
+                            RowLayout {
+                                id: userRatingRow
+
+                                anchors.centerIn: parent
+                                spacing: 4
+
+                                AppIconButton {
+                                    iconName: DetailsController.userRating === "liked" ? "thumbs-up" :
+                                                                                         "thumbs-up-outline"
+                                    iconSize: 16
+                                    buttonSize: 34
+                                    enabled: !DetailsController.userRatingLoading
+                                    iconColor: DetailsController.userRating === "liked" ? Theme.accent :
+                                                                                          Theme.textPrimary
+                                    tooltipText: DetailsController.userRating === "liked" ? qsTr("Remove like") : qsTr(
+                                                                                                "Like")
+                                    Accessible.checkable: true
+                                    Accessible.checked: DetailsController.userRating === "liked"
+                                    onClicked: DetailsController.toggleUserRating("liked")
+                                }
+
+                                AppIconButton {
+                                    iconName: DetailsController.userRating === "loved" ? "heart" : "heart-outline"
+                                    iconSize: 16
+                                    buttonSize: 34
+                                    enabled: !DetailsController.userRatingLoading
+                                    iconColor: DetailsController.userRating === "loved" ? Theme.accent :
+                                                                                          Theme.textPrimary
+                                    tooltipText: DetailsController.userRating === "loved" ? qsTr("Remove love") : qsTr(
+                                                                                                "Love")
+                                    Accessible.checkable: true
+                                    Accessible.checked: DetailsController.userRating === "loved"
+                                    onClicked: DetailsController.toggleUserRating("loved")
+                                }
+                            }
+                        }
+
                         AppIconButton {
                             visible: DetailsController.shareUrl.length > 0
                             iconName: "share"
@@ -424,6 +532,16 @@ Item {
                             tooltipText: qsTr("Share")
                             onClicked: shareDialog.open()
                         }
+                    }
+
+                    Text {
+                        visible: DetailsController.userRatingError.length > 0
+                        Layout.fillWidth: true
+                        text: DetailsController.userRatingError
+                        color: Theme.danger
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontCaption
+                        wrapMode: Text.Wrap
                     }
                 }
             }

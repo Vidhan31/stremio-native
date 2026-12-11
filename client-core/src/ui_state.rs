@@ -26,6 +26,12 @@ pub struct AppUiState {
     profile_addons_sync: Mutex<ProfileAddonsSyncState>,
     profile_manager_operation: Mutex<bool>,
     profile_picker_open: AtomicBool,
+    profile_picker_locked: AtomicBool,
+    /// Latest user-activity timestamp (epoch ms) for the idle lock,
+    /// whether or not it has been persisted yet.
+    profile_lock_last_activity_ms: Mutex<i64>,
+    /// Last activity timestamp actually persisted into profile settings.
+    profile_lock_last_persisted_ms: Mutex<i64>,
     auth: Mutex<AuthState>,
     user_pull: Mutex<UserPullState>,
     last_sync_started: Mutex<Option<Instant>>,
@@ -305,6 +311,9 @@ impl AppUiState {
             profile_addons_sync: Mutex::new(ProfileAddonsSyncState::default()),
             profile_manager_operation: Mutex::new(false),
             profile_picker_open: AtomicBool::new(false),
+            profile_picker_locked: AtomicBool::new(false),
+            profile_lock_last_activity_ms: Mutex::new(0),
+            profile_lock_last_persisted_ms: Mutex::new(0),
             auth: Mutex::new(AuthState::default()),
             user_pull: Mutex::new(UserPullState::default()),
             last_sync_started: Mutex::new(None),
@@ -434,6 +443,72 @@ impl AppUiState {
     #[must_use]
     pub fn profile_picker_open(&self) -> bool {
         self.profile_picker_open.load(Ordering::Acquire)
+    }
+
+    /// Records whether the picker is in idle/manual lock mode. While
+    /// locked, closing the picker is refused and profile management
+    /// mutations are blocked.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "this stores the binary picker-locked state exposed by the UI"
+    )]
+    pub fn set_profile_picker_locked(&self, locked: bool) {
+        self.profile_picker_locked.store(locked, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn profile_picker_locked(&self) -> bool {
+        self.profile_picker_locked.load(Ordering::Acquire)
+    }
+
+    /// Notes user activity at `now_ms` (epoch ms). The stored timestamp
+    /// never moves backwards, so a corrected system clock cannot extend
+    /// the idle window. Returns the stored timestamp.
+    pub fn note_profile_activity(&self, now_ms: i64) -> i64 {
+        let mut last = self
+            .profile_lock_last_activity_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if now_ms > *last {
+            *last = now_ms;
+        }
+        *last
+    }
+
+    #[must_use]
+    pub fn profile_lock_last_activity_ms(&self) -> i64 {
+        *self
+            .profile_lock_last_activity_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn profile_lock_last_persisted_ms(&self) -> i64 {
+        *self
+            .profile_lock_last_persisted_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks `now_ms` as persisted into profile settings.
+    pub fn note_profile_lock_persisted(&self, now_ms: i64) {
+        *self
+            .profile_lock_last_persisted_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now_ms;
+    }
+
+    /// Forgets all idle-lock activity timestamps (logout).
+    pub fn reset_profile_lock_activity(&self) {
+        *self
+            .profile_lock_last_activity_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+        *self
+            .profile_lock_last_persisted_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
     }
 
     /// Claims the single in-flight cloud-profile manager operation

@@ -109,7 +109,7 @@ signals:
     // Forwarded Rust events consumed by focused controllers/models.
     void cloudProfilesUpdated(const stremio::qt::CloudProfilesState& state);
     void addonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
-    void profilePickerStateUpdated(bool open, const QString& error);
+    void profilePickerStateUpdated(bool open, bool locked, const QString& error);
     void profileManagerMessageReceived(const QString& message);
     void profileManagerOperationCompleted();
     void profileSwitchedCleanup();
@@ -141,6 +141,7 @@ signals:
 
     void detailsLoadingChanged(bool loading);
     void detailsSynced(const stremio::qt::DetailsSyncState& state);
+    void detailsUserRatingUpdated(const stremio::qt::DetailsUserRatingState& rating);
     void detailsLibraryFlagsUpdated(bool isInLibrary, bool isWatched, bool notificationsEnabled);
     void detailsActiveSeasonChanged(int season);
     void detailsTrailerIdUpdated(const QString& selectionId);
@@ -178,7 +179,7 @@ private:
     void handleRustSelectTab(int tab);
     void handleRustCloudProfilesUpdated(const CloudProfilesState& state);
     void handleRustAddonPermissionsUpdated(bool addonsLocked, bool canManageAddons);
-    void handleRustProfilePickerState(bool open, const QString& error);
+    void handleRustProfilePickerState(bool open, bool locked, const QString& error);
     void handleRustProfileManagerMessage(const QString& message);
     void handleRustProfileManagerCompleted();
     void handleRustAuthUpdated(const AuthState& state);
@@ -201,6 +202,7 @@ private:
     void handleRustCalendarSynced(const CalendarSyncState& state);
     void handleRustDetailsLoading(bool loading);
     void handleRustDetailsSynced(const DetailsSyncState& state);
+    void handleRustDetailsUserRating(const DetailsUserRatingState& rating);
     void handleRustDetailsLibraryFlags(bool isInLibrary, bool isWatched, bool notificationsEnabled);
     void handleRustDetailsActiveSeason(int season);
     void handleRustDetailsTrailerId(const QString& selectionId);

@@ -24,6 +24,32 @@ Rectangle {
     // presets themselves are server-defined, these only label the choices.
     readonly property list<string> avatarColors: ["#7b5bf5", "#e5484d", "#f5a623", "#22b365", "#3b82f6", "#ec5fa8",
         "#14b8a6", "#f5c518"]
+    readonly property list<int> autoLockPresetValues: [0, 300000, 900000, 1800000, 3600000, 14400000]
+    property bool lockAnnounced: false
+
+    Connections {
+        target: ProfilePickerController
+
+        function onStateChanged(): void {
+            if (ProfilePickerController.locked) {
+                if (!profilePickerViewRoot.lockAnnounced) {
+                    profilePickerViewRoot.lockAnnounced = true;
+                    ThemeHelper.announce(profilePickerViewRoot, qsTr("Profile Locked"));
+                }
+            } else {
+                profilePickerViewRoot.lockAnnounced = false;
+            }
+        }
+    }
+
+    // Combo labels (presets + optional custom entry) are computed in
+    // ProfilePickerController from the same snapshot; the preset values
+    // here only map indices back to timeouts.
+    function autoLockCurrentIndex(): int {
+        const presetIndex = profilePickerViewRoot.autoLockPresetValues.indexOf(
+                  ProfilePickerController.profileLockTimeoutMs);
+        return presetIndex >= 0 ? presetIndex : profilePickerViewRoot.autoLockPresetValues.length;
+    }
 
     visible: ProfilePickerController.open && AuthController.authenticated
     color: Theme.scrim
@@ -219,6 +245,9 @@ Rectangle {
                             if (profilePickerViewRoot.mode === "edit") {
                                 return qsTr("Edit %1").arg(profilePickerViewRoot.pendingProfileName);
                             }
+                            if (ProfilePickerController.locked) {
+                                return qsTr("Profile Locked");
+                            }
                             return qsTr("Who is watching?");
                         }
                         color: Theme.textPrimary
@@ -238,6 +267,9 @@ Rectangle {
                             }
                             if (profilePickerViewRoot.mode === "edit") {
                                 return qsTr("Update profile details, PIN, or remove this profile");
+                            }
+                            if (ProfilePickerController.locked) {
+                                return qsTr("Select a profile to continue");
                             }
                             return qsTr("Choose a profile on this account");
                         }
@@ -317,7 +349,7 @@ Rectangle {
                         onClicked: {
                             ProfilePickerController.clearError();
                             ProfilePickerController.clearManagerMessage();
-                            if (profileTile.selected) {
+                            if (profileTile.selected && !ProfilePickerController.locked) {
                                 ProfilePickerController.closePicker();
                             } else if (profileTile.hasPin) {
                                 profilePickerViewRoot.pendingProfileId = profileTile.profileId;
@@ -397,7 +429,7 @@ Rectangle {
                             }
 
                             AppIconButton {
-                                visible: ProfilePickerController.canManageProfiles
+                                visible: ProfilePickerController.canManageProfiles && !ProfilePickerController.locked
                                          && ContentSettingsController.canCustomize && profileTile.profileId
                                          !== ProfilePickerController.activeProfileId
                                 anchors.top: parent.top
@@ -417,7 +449,7 @@ Rectangle {
                             AppIconButton {
                                 id: editProfileButton
 
-                                visible: ProfilePickerController.canManageProfiles
+                                visible: ProfilePickerController.canManageProfiles && !ProfilePickerController.locked
                                 anchors.top: parent.top
                                 anchors.right: parent.right
                                 iconName: "settings-outline"
@@ -452,9 +484,9 @@ Rectangle {
                 }
 
                 AppButton {
-                    visible: ProfilePickerController.canManageProfiles && (ProfilePickerController.maxProfiles === 0
-                                                                           || ProfilePickerController.profiles.count
-                                                                           < ProfilePickerController.maxProfiles)
+                    visible: ProfilePickerController.canManageProfiles && !ProfilePickerController.locked && (
+                                 ProfilePickerController.maxProfiles === 0 || ProfilePickerController.profiles.count
+                                 < ProfilePickerController.maxProfiles)
                     Layout.fillWidth: true
                     variant: "secondary"
                     iconName: "add-to-library"
@@ -470,6 +502,52 @@ Rectangle {
                         profilePickerViewRoot.enterMode("create");
                         createNameInput.forceInputFocus();
                     }
+                }
+
+                RowLayout {
+                    visible: !ProfilePickerController.locked && ProfilePickerController.canLockProfile
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceMd
+
+                    Text {
+                        id: autoLockLabel
+
+                        Layout.fillWidth: true
+                        text: qsTr("Auto-lock after inactivity")
+                        color: Theme.textSecondary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontBody
+                    }
+
+                    AppComboBox {
+                        id: autoLockCombo
+
+                        Layout.preferredWidth: 180
+                        enabled: ProfilePickerController.canEditProfileLockTimeout
+                        Accessible.labelledBy: autoLockLabel
+                        model: ProfilePickerController.autoLockLabels
+                        currentIndex: profilePickerViewRoot.autoLockCurrentIndex()
+
+                        onActivated: index => {
+                            if (index >= profilePickerViewRoot.autoLockPresetValues.length) {
+                                return;
+                            }
+                            const value = profilePickerViewRoot.autoLockPresetValues[index];
+                            if (value !== ProfilePickerController.profileLockTimeoutMs) {
+                                ProfilePickerController.setProfileLockTimeoutMs(value);
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    visible: !ProfilePickerController.locked && ProfilePickerController.canLockProfile &&
+                             !ProfilePickerController.canEditProfileLockTimeout
+                    Layout.fillWidth: true
+                    text: qsTr("Only the master account can change auto-lock.")
+                    color: Theme.textMuted
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontCaption
                 }
             }
 

@@ -16,6 +16,21 @@ T.ApplicationWindow {
     readonly property bool inPlayerRoute: workspaceActive && NavigationState.showPlayer
     readonly property bool inDetailsRoute: workspaceActive && !inPlayerRoute && NavigationState.showDetails
 
+    // No real playback is integrated yet (PlayerPlaceholderPage), so the
+    // playback-active flag stays false; wire it to actual playback state
+    // when libmpv playback lands, not to the player route.
+
+    Connections {
+        target: ProfilePickerController
+
+        function onStateChanged(): void {
+            if (ProfilePickerController.locked) {
+                addonDetailsDialog.close();
+                ContentSettingsController.close();
+            }
+        }
+    }
+
     readonly property bool inUnportedTab: workspaceActive && !NavigationState.showDetails &&
                                           !NavigationState.showPlayer && NavigationState.activeTab
                                           !== NavigationState.BoardTab && NavigationState.activeTab
@@ -206,7 +221,7 @@ T.ApplicationWindow {
     // top bar, or automatically when signed in with multiple profiles)
     ProfilePickerView {
         anchors.fill: parent
-        canDismiss: BridgeClient.sessionReady && AuthController.authenticated
+        canDismiss: BridgeClient.sessionReady && AuthController.authenticated && !ProfilePickerController.locked
     }
 
     AddonDetailsDialog {

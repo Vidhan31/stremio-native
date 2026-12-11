@@ -1,4 +1,5 @@
 #include "BridgeClient.h"
+#include "ProfilePickerController.h"
 #include "StremioImageProvider.h"
 #include "qt_bridge_cxx/lib.h"
 
@@ -199,6 +200,14 @@ int main(int argc, char* argv[]) {
         imageProvider->detach();
     }
     if (bridge != nullptr) {
+        // Forward activity still held by the picker's throttle timer so
+        // the Rust shutdown flush persists the latest input, not a stale
+        // tick. The flush is a no-op while locked, preserving the expired
+        // timestamp unchanged.
+        if (auto* picker = engine.singletonInstance<stremio::qt::ProfilePickerController*>(
+                u"Stremio"_s, u"ProfilePickerController"_s)) {
+            picker->flushPendingActivity();
+        }
         bridge->shutdownSession();
     }
     stremio::bridge::finalize_logger_guards();

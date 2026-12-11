@@ -15,6 +15,7 @@ struct AuthStateData;
 struct BoardSyncData;
 struct CalendarSyncData;
 struct DetailsSyncData;
+struct DetailsUserRatingData;
 struct DiscoverSyncData;
 struct ImageResultData;
 struct LibrarySyncData;
@@ -39,7 +40,7 @@ void on_select_tab(std::size_t receiver, std::int32_t tab);
 
 void on_cloud_profiles_updated(std::size_t receiver, const CloudProfilesData& data);
 void on_addon_permissions_changed(std::size_t receiver, bool addons_locked, bool can_manage_addons);
-void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error);
+void on_profile_picker_state(std::size_t receiver, bool open, bool locked, rust::Str error);
 void on_profile_manager_message(std::size_t receiver, rust::Str message);
 void on_profile_manager_completed(std::size_t receiver);
 
@@ -69,6 +70,7 @@ void on_calendar_synced(std::size_t receiver, const CalendarSyncData& data);
 
 void on_details_loading(std::size_t receiver, bool loading);
 void on_details_synced(std::size_t receiver, const DetailsSyncData& data);
+void on_details_user_rating(std::size_t receiver, const DetailsUserRatingData& data);
 void on_details_library_flags(std::size_t receiver, bool is_in_library, bool is_watched, bool notifications_enabled);
 void on_details_active_season(std::size_t receiver, std::int32_t season);
 void on_details_trailer_id(std::size_t receiver, rust::Str selection_id);

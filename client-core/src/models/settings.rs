@@ -1396,6 +1396,7 @@ pub fn build_sync(
                 .unwrap_or("Disabled")
                 .to_owned()
         }),
+        profile_lock_timeout_ms: crate::models::profiles_manager::profile_lock_timeout_ms(settings),
         pause_on_minimize: settings.pause_on_minimize,
         quit_on_close: settings.quit_on_close,
         player_seek_step_seconds: seek_millis_to_seconds(settings.seek_time_duration),

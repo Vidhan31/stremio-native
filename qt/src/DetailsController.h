@@ -60,6 +60,10 @@ class DetailsController final : public QObject {
     Q_PROPERTY(QString letterboxd READ letterboxd NOTIFY ratingsChanged FINAL)
     Q_PROPERTY(QString anilist READ anilist NOTIFY ratingsChanged FINAL)
     Q_PROPERTY(QString kitsu READ kitsu NOTIFY ratingsChanged FINAL)
+    Q_PROPERTY(bool userRatingSupported READ userRatingSupported NOTIFY userRatingChanged FINAL)
+    Q_PROPERTY(bool userRatingLoading READ userRatingLoading NOTIFY userRatingChanged FINAL)
+    Q_PROPERTY(QString userRating READ userRating NOTIFY userRatingChanged FINAL)
+    Q_PROPERTY(QString userRatingError READ userRatingError NOTIFY userRatingChanged FINAL)
     Q_PROPERTY(QString playerOpeningTitle READ playerOpeningTitle NOTIFY playerOpeningChanged FINAL)
     Q_PROPERTY(QString playerOpeningStream READ playerOpeningStream NOTIFY playerOpeningChanged FINAL)
     Q_PROPERTY(stremio::qt::EpisodeListModel* episodesModel READ episodesModel CONSTANT FINAL)
@@ -106,6 +110,10 @@ public:
     QString letterboxd() const;
     QString anilist() const;
     QString kitsu() const;
+    bool userRatingSupported() const;
+    bool userRatingLoading() const;
+    QString userRating() const;
+    QString userRatingError() const;
     QString playerOpeningTitle() const;
     QString playerOpeningStream() const;
     EpisodeListModel* episodesModel() const;
@@ -113,6 +121,8 @@ public:
 
     Q_INVOKABLE void toggleLibrary();
     Q_INVOKABLE void toggleWatched();
+    Q_INVOKABLE void toggleUserRating(const QString& rating);
+    Q_INVOKABLE void clearUserRatingError();
     Q_INVOKABLE void openLink(const QString& category, const QString& name);
     Q_INVOKABLE void setNotificationsEnabled(bool enabled);
     Q_INVOKABLE void selectSeason(int season);
@@ -142,6 +152,7 @@ signals:
     void streamsChanged();
     void rankingChanged();
     void ratingsChanged();
+    void userRatingChanged();
     void playerOpeningChanged();
 
 private:
@@ -156,6 +167,8 @@ private:
     void handleRankingSettings(const QString& mode, bool showFiltered);
     void handleRatingsCleared();
     void handleRatingsUpdated(const RatingsEntry& ratings);
+    void handleDetailsUserRatingUpdated(const DetailsUserRatingState& rating);
+    void handleLoggedOut();
     void handlePlayerOpening(const PlayerOpeningEntry& data);
     void handleProfileSwitchedCleanup();
     void applyStreamFilter();

@@ -3,11 +3,14 @@
 #include "BridgeTypes.h"
 #include "ProfileListModel.h"
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QTimer>
 #include <QtQml/qqmlregistration.h>
 
+class QEvent;
 class QJSEngine;
 class QQmlEngine;
 
@@ -39,10 +42,17 @@ class ProfilePickerController final : public QObject {
     Q_PROPERTY(QString activeProfileId READ activeProfileId NOTIFY profilesChanged FINAL)
     Q_PROPERTY(bool addonsLocked READ addonsLocked NOTIFY profilesChanged FINAL)
     Q_PROPERTY(bool canManageAddons READ canManageAddons NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(bool locked READ locked NOTIFY stateChanged FINAL)
+    Q_PROPERTY(quint32 profileLockTimeoutMs READ profileLockTimeoutMs NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(bool canEditProfileLockTimeout READ canEditProfileLockTimeout NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(bool idleLockEligible READ idleLockEligible NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(bool canLockProfile READ canLockProfile NOTIFY profilesChanged FINAL)
+    Q_PROPERTY(QStringList autoLockLabels READ autoLockLabels NOTIFY profilesChanged FINAL)
     Q_PROPERTY(stremio::qt::ProfileListModel* profiles READ profiles CONSTANT FINAL)
 
 public:
     explicit ProfilePickerController(BridgeClient* bridge, QObject* parent = nullptr);
+    ~ProfilePickerController() override;
     static ProfilePickerController* create(QQmlEngine* qmlEngine, QJSEngine* jsEngine);
 
     bool open() const;
@@ -64,6 +74,12 @@ public:
     QString activeProfileId() const;
     bool addonsLocked() const;
     bool canManageAddons() const;
+    bool locked() const;
+    quint32 profileLockTimeoutMs() const;
+    bool canEditProfileLockTimeout() const;
+    bool idleLockEligible() const;
+    bool canLockProfile() const;
+    QStringList autoLockLabels() const;
     ProfileListModel* profiles() const;
 
     Q_INVOKABLE void openPicker();
@@ -77,6 +93,15 @@ public:
     Q_INVOKABLE void deleteProfile(const QString& profileId);
     Q_INVOKABLE void clearError();
     Q_INVOKABLE void clearManagerMessage();
+    Q_INVOKABLE void setProfileLockTimeoutMs(quint32 timeoutMs);
+    Q_INVOKABLE void lockProfile();
+    Q_INVOKABLE void setPlaybackActive(bool active);
+    // Forwards activity held back by the throttle timer, if any. No-op
+    // while locked so the expired timestamp survives shutdown unchanged.
+    Q_INVOKABLE void flushPendingActivity();
+    // Runs one idle-expiry evaluation (timer tick / wake path). Returns
+    // true when the idle window had expired and a lock was requested.
+    Q_INVOKABLE bool evaluateIdleLock();
 
 signals:
     void stateChanged();
@@ -89,9 +114,12 @@ private:
     quint64 beginManagerOperation();
     void clearPendingManagerOperation();
     void setLoading(bool loading);
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    void noteUserActivity();
+    void forwardActivityIfDue(qint64 nowMs, bool force);
     void handleProfilesUpdated(const CloudProfilesState& state);
     void handleLoggedOut();
-    void handlePickerState(bool open, const QString& error);
+    void handlePickerState(bool open, bool locked, const QString& error);
     void handleManagerMessage(const QString& message);
     void handleManagerCompleted();
 
@@ -116,6 +144,20 @@ private:
     quint64 m_managerMessageOperationId = 0;
     quint64 m_lastSubmittedOperationId = 0;
     quint64 m_completedManagerOperationId = 0;
+    bool m_locked = false;
+    quint32 m_profileLockTimeoutMs = 0;
+    bool m_canEditProfileLockTimeout = false;
+    bool m_idleLockEligible = false;
+    int m_profileCount = 0;
+    bool m_anyProfileHasPin = false;
+    bool m_playbackActive = false;
+    QStringList m_autoLockLabels;
+    QElapsedTimer m_idleTimer;
+    QElapsedTimer m_mouseMoveTimer;
+    QTimer m_expiryTimer;
+    QTimer m_activityForwardTimer;
+    qint64 m_lastActivityEpochMs = 0;
+    qint64 m_lastForwardedActivityMs = 0;
 };
 
 } // namespace stremio::qt

@@ -314,6 +314,7 @@ impl DiscoverController {
                     &self.ui,
                     crate::models::details::current_filter_revision(),
                     transition.after.revision,
+                    model.ctx.profile.auth.is_some(),
                 );
                 true
             });

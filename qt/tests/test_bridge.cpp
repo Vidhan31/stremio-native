@@ -1178,6 +1178,75 @@ private slots:
         QCOMPARE(details.title(), QStringLiteral("VisionQuest"));
     }
 
+    void detailsUserRatingProjectsAndIgnoresStaleUpdates() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::DetailsController details(&bridge);
+        QSignalSpy streamsSpy(&details, &stremio::qt::DetailsController::streamsChanged);
+
+        stremio::qt::DetailsSyncState fullState;
+        fullState.mediaId = QStringLiteral("tt01");
+        fullState.userRating = stremio::qt::DetailsUserRatingState {
+            .mediaId = QStringLiteral("tt01"),
+            .supported = true,
+            .loading = false,
+            .status = QStringLiteral("liked"),
+            .error = {},
+        };
+        emit bridge.detailsSynced(fullState);
+        QVERIFY(details.userRatingSupported());
+        QCOMPARE(details.userRating(), QStringLiteral("liked"));
+        QVERIFY(!details.userRatingLoading());
+        QVERIFY(details.userRatingError().isEmpty());
+
+        // Loading patch applies without disturbing streams.
+        emit bridge.detailsUserRatingUpdated(stremio::qt::DetailsUserRatingState {
+            .mediaId = QStringLiteral("tt01"),
+            .supported = true,
+            .loading = true,
+            .status = QStringLiteral("liked"),
+            .error = {},
+        });
+        QVERIFY(details.userRatingLoading());
+        QCOMPARE(details.userRating(), QStringLiteral("liked"));
+
+        // A patch for another title is stale and must be ignored.
+        emit bridge.detailsUserRatingUpdated(stremio::qt::DetailsUserRatingState {
+            .mediaId = QStringLiteral("tt99"),
+            .supported = true,
+            .loading = false,
+            .status = QStringLiteral("loved"),
+            .error = {},
+        });
+        QCOMPARE(details.userRating(), QStringLiteral("liked"));
+        QVERIFY(details.userRatingLoading());
+
+        // Error state stays supported so the user can retry.
+        emit bridge.detailsUserRatingUpdated(stremio::qt::DetailsUserRatingState {
+            .mediaId = QStringLiteral("tt01"),
+            .supported = true,
+            .loading = false,
+            .status = QStringLiteral(""),
+            .error = QStringLiteral("Your rating couldn't be updated. Please try again."),
+        });
+        QVERIFY(details.userRatingSupported());
+        QVERIFY(!details.userRatingLoading());
+        QCOMPARE(details.userRatingError(), QStringLiteral("Your rating couldn't be updated. Please try again."));
+        QCOMPARE(streamsSpy.count(), 0);
+
+        // Profile cleanup resets rating state.
+        emit bridge.profileSwitchedCleanup();
+        QVERIFY(!details.userRatingSupported());
+        QCOMPARE(details.userRating(), QStringLiteral(""));
+        QVERIFY(details.userRatingError().isEmpty());
+
+        // Logout also resets it.
+        emit bridge.detailsSynced(fullState);
+        QVERIFY(details.userRatingSupported());
+        emit bridge.loggedOut();
+        QVERIFY(!details.userRatingSupported());
+        QCOMPARE(details.userRating(), QStringLiteral(""));
+    }
+
     void controllersDiscardStaleStateAndKeepSubmittedSearchStable() {
         stremio::qt::BridgeClient bridge;
         stremio::qt::AddonsController addons(&bridge);
@@ -1523,7 +1592,7 @@ private slots:
         QCOMPARE(picker.maxProfiles(), quint32 {5});
         QCOMPARE(picker.activeProfileId(), owner.id);
 
-        emit bridge.profilePickerStateUpdated(true, QString());
+        emit bridge.profilePickerStateUpdated(true, false, QString());
         QVERIFY(picker.open());
 
         emit bridge.profileManagerMessageReceived(QStringLiteral("Profile created"));
@@ -1555,6 +1624,83 @@ private slots:
         QVERIFY(auth.dataExportMessage().isEmpty());
     }
 
+    void profileIdleLockStateAndExpiry() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::ProfilePickerController picker(&bridge);
+
+        stremio::qt::ProfileEntry owner;
+        owner.id = QStringLiteral("master-1");
+        owner.name = QStringLiteral("Main");
+        owner.isMaster = true;
+        owner.selected = true;
+
+        stremio::qt::ProfileEntry kids;
+        kids.id = QStringLiteral("sub-2");
+        kids.name = QStringLiteral("Kids");
+        kids.hasPin = true;
+
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        stremio::qt::CloudProfilesState state;
+        state.profiles = {owner, kids};
+        state.isMasterAccount = true;
+        state.activeProfileId = owner.id;
+        state.profileLockTimeoutMs = 300'000;
+        state.canEditProfileLockTimeout = true;
+        state.idleLockEligible = true;
+        // Last activity 10 minutes ago with a 5-minute timeout (sleep/wake gap).
+        state.profileLockLastActivityMs = nowMs - 600'000;
+        emit bridge.cloudProfilesUpdated(state);
+
+        QVERIFY(picker.idleLockEligible());
+        QVERIFY(picker.canEditProfileLockTimeout());
+        QVERIFY(picker.canLockProfile());
+        QCOMPARE(picker.profileLockTimeoutMs(), quint32 {300'000});
+
+        // Wall-clock expiry fires even though the monotonic timer just started.
+        QVERIFY(picker.evaluateIdleLock());
+
+        // Playback suppresses expiry and refreshes activity.
+        picker.setPlaybackActive(true);
+        QVERIFY(!picker.evaluateIdleLock());
+        picker.setPlaybackActive(false);
+        QVERIFY(!picker.evaluateIdleLock());
+
+        // Locked state is Rust-authoritative; closePicker is refused.
+        emit bridge.profilePickerStateUpdated(true, true, QString());
+        QVERIFY(picker.locked());
+        QVERIFY(picker.open());
+        QVERIFY(!picker.evaluateIdleLock());
+        picker.closePicker();
+        QVERIFY(picker.locked());
+        QVERIFY(picker.open());
+
+        // Unlock refreshes the idle window.
+        emit bridge.profilePickerStateUpdated(false, false, QString());
+        QVERIFY(!picker.locked());
+        QVERIFY(!picker.evaluateIdleLock());
+
+        // Sub-profile snapshot: timeout editor locked to the master.
+        state.isMasterAccount = false;
+        state.canEditProfileLockTimeout = false;
+        emit bridge.cloudProfilesUpdated(state);
+        QVERIFY(!picker.canEditProfileLockTimeout());
+
+        // Disabled timeout never expires.
+        state.profileLockTimeoutMs = 0;
+        state.idleLockEligible = false;
+        emit bridge.cloudProfilesUpdated(state);
+        QVERIFY(!picker.idleLockEligible());
+        QVERIFY(!picker.evaluateIdleLock());
+
+        // Logout drops the stale profile list so lock affordances and
+        // the selected-profile label cannot leak into signed-out UI.
+        QVERIFY(picker.canLockProfile());
+        emit bridge.loggedOut();
+        QVERIFY(!picker.canLockProfile());
+        QCOMPARE(picker.profiles()->count(), 0);
+        QVERIFY(picker.selectedProfileName().isEmpty());
+    }
+
     void profileManagerFailureClearsLoadingAndSurfacesError() {
         // Successful dispatch without a live Rust session, so the
         // pending-operation paths run deterministically. (The suite's
@@ -1564,7 +1710,7 @@ private slots:
         bridge.setForcedDispatchResultForTest(true);
         stremio::qt::ProfilePickerController picker(&bridge);
 
-        emit bridge.profilePickerStateUpdated(true, QString());
+        emit bridge.profilePickerStateUpdated(true, false, QString());
         QVERIFY(picker.open());
 
         // Dispatch succeeds: the operation stays pending (loading,

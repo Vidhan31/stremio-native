@@ -20,6 +20,7 @@ use stremio_core::{
     types::{
         addon::ResourcePath,
         library::LibraryItem,
+        rating::Rating,
         resource::{MetaItem, MetaItemPreview, Video},
     },
 };
@@ -28,7 +29,7 @@ use crate::{
     app_model::AppModel,
     models::{Fingerprint, SyncFingerprint},
     navigation::{DetailsPresentation, NavigationController, NavigationIntent},
-    ui::{DetailsSyncView, EpisodeItemView, UiEvent, UiHandle},
+    ui::{DetailsSyncView, DetailsUserRatingView, EpisodeItemView, UiEvent, UiHandle},
 };
 
 /// Library state resolved by the meta item's actual (preview) ID, which may
@@ -367,6 +368,44 @@ impl DetailsController {
                 action: Action::MetaDetails(ActionMetaDetails::MarkAsWatched(!is_watched)),
             });
         }
+    }
+
+    /// Toggles the native Stremio user rating: selecting the rating that
+    /// is already current clears it (`Rate(None)`), selecting a different
+    /// one sends it. `status` is a canonical lowercase value (`"watched"`,
+    /// `"liked"`, `"loved"`); unknown strings are a no-op.
+    pub fn toggle_user_rating(&self, status: &str) {
+        self.dispatch_user_rating(status, true);
+    }
+
+    /// Sets the native Stremio user rating directly; `""` clears it.
+    /// Unknown strings are a no-op.
+    pub fn set_user_rating(&self, status: &str) {
+        self.dispatch_user_rating(status, false);
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "toggle selects between set and toggle semantics for one command"
+    )]
+    fn dispatch_user_rating(&self, status: &str, toggle: bool) {
+        let Some(requested) = parse_user_rating_status(status) else {
+            return;
+        };
+        let Ok(model) = self.runtime.model() else {
+            return;
+        };
+        let authenticated = model.ctx.profile.auth.is_some();
+        let Some(command) =
+            user_rating_dispatch(&model.meta_details, authenticated, requested, toggle)
+        else {
+            return;
+        };
+        drop(model);
+        self.runtime.dispatch(RuntimeAction {
+            field: Some(crate::app_model::AppModelField::MetaDetails),
+            action: Action::MetaDetails(ActionMetaDetails::Rate(command.rating())),
+        });
     }
 
     /// Opens a metadata link (genre, cast, director) via deep-link routing.
@@ -754,6 +793,23 @@ impl DetailsController {
 
     /// Reprojects the active `MetaDetails` slice into a [`DetailsSyncView`].
     pub fn sync(&self, meta_details: &MetaDetails, membership: &LibraryMembership) {
+        let authenticated = self
+            .runtime
+            .model()
+            .is_ok_and(|model| model.ctx.profile.auth.is_some());
+        self.sync_with_authenticated(meta_details, membership, authenticated);
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "authenticated is one of the two rating-gate inputs"
+    )]
+    fn sync_with_authenticated(
+        &self,
+        meta_details: &MetaDetails,
+        membership: &LibraryMembership,
+        authenticated: bool,
+    ) {
         let filter_revision = current_filter_revision();
         let route_revision = self.navigation.snapshot().revision;
         sync(
@@ -763,6 +819,7 @@ impl DetailsController {
             &self.ui,
             filter_revision,
             route_revision,
+            authenticated,
         );
     }
 
@@ -777,7 +834,10 @@ impl DetailsController {
             .map_or(LibraryMembership::NOT_IN_LIBRARY, |selected| {
                 resolved_library_membership(&model, &selected.meta_path.id)
             });
-        self.sync(&model.meta_details, &membership);
+        // Derive the flag from the model guard already held here instead
+        // of re-reading the model lock inside `sync`.
+        let authenticated = model.ctx.profile.auth.is_some();
+        self.sync_with_authenticated(&model.meta_details, &membership, authenticated);
     }
 }
 
@@ -809,6 +869,7 @@ pub fn open_details_route(
             return false;
         }
         let membership = resolved_library_membership(&model, id);
+        let authenticated = model.ctx.profile.auth.is_some();
         sync(
             &model.meta_details,
             &membership,
@@ -816,6 +877,7 @@ pub fn open_details_route(
             ui,
             filter_revision,
             route_revision,
+            authenticated,
         );
         true
     });
@@ -1098,6 +1160,10 @@ pub(crate) fn projection_fingerprint(
 }
 
 /// Projects `meta_details` into [`UiEvent::DetailsSynced`] via `ui`.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "authenticated mirrors the sync inputs; the rating gate needs it"
+)]
 #[tracing::instrument(skip_all)]
 pub fn sync(
     meta_details: &MetaDetails,
@@ -1106,6 +1172,7 @@ pub fn sync(
     ui: &UiHandle,
     filter_revision: u64,
     route_revision: u64,
+    authenticated: bool,
 ) {
     if let Some(view) = build_sync(
         meta_details,
@@ -1114,6 +1181,7 @@ pub fn sync(
         ui,
         filter_revision,
         route_revision,
+        authenticated,
     ) {
         if view.filter_revision != current_filter_revision()
             || !navigation.snapshot().matches_details_view(
@@ -1154,6 +1222,10 @@ pub fn sync(
     clippy::too_many_lines,
     reason = "this builds one complete details snapshot and coordinates its route-scoped enrichment side effects"
 )]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "authenticated mirrors the sync inputs; the rating gate needs it"
+)]
 pub fn build_sync(
     meta_details: &MetaDetails,
     membership: &LibraryMembership,
@@ -1161,6 +1233,7 @@ pub fn build_sync(
     ui: &UiHandle,
     filter_revision: u64,
     route_revision: u64,
+    authenticated: bool,
 ) -> Option<DetailsSyncView> {
     let selected = meta_details.selected.as_ref()?;
     let selected_id = selected.meta_path.id.as_str();
@@ -1271,6 +1344,7 @@ pub fn build_sync(
             episodes: None,
             filter_revision,
             route_revision,
+            user_rating: build_user_rating_view(meta_details, authenticated),
         });
     }
 
@@ -1543,7 +1617,160 @@ pub fn build_sync(
         episodes: episodes_changed.then_some(episode_views),
         filter_revision,
         route_revision,
+        user_rating: build_user_rating_view(meta_details, authenticated),
     })
+}
+
+/// Friendly rating failure text. The raw upstream `EnvError` must never
+/// reach the UI: rating requests carry the auth token in the URL query.
+const USER_RATING_ERROR_MESSAGE: &str = "Your rating couldn't be updated. Please try again.";
+
+/// Canonical lowercase wire value for an upstream [`Rating`].
+fn rating_status_str(rating: &Rating) -> &'static str {
+    match rating {
+        Rating::Watched => "watched",
+        Rating::Liked => "liked",
+        Rating::Loved => "loved",
+    }
+}
+
+/// One rating command from the UI: clear the current rating, or set a
+/// specific one. Parsing yields `None` for unknown status strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UserRatingCommand {
+    Clear,
+    Set(Rating),
+}
+
+impl UserRatingCommand {
+    fn rating(&self) -> Option<Rating> {
+        match self {
+            Self::Clear => None,
+            Self::Set(rating) => Some(rating.clone()),
+        }
+    }
+}
+
+/// Parses a canonical lowercase rating status (`""` clears).
+fn parse_user_rating_status(status: &str) -> Option<UserRatingCommand> {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "" => Some(UserRatingCommand::Clear),
+        "watched" => Some(UserRatingCommand::Set(Rating::Watched)),
+        "liked" => Some(UserRatingCommand::Set(Rating::Liked)),
+        "loved" => Some(UserRatingCommand::Set(Rating::Loved)),
+        _ => None,
+    }
+}
+
+/// Projects `MetaDetails::rating_info` into a [`DetailsUserRatingView`].
+///
+/// `supported` requires authentication and upstream's `rating_info`
+/// gate to have produced a value (loading, ready, or error all count,
+/// so retry after failure stays possible). A `Ready` status is reported
+/// only when it belongs to the selected title; stale results project
+/// as unrated.
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "authenticated is one of the two rating-gate inputs"
+)]
+pub fn build_user_rating_view(
+    meta_details: &MetaDetails,
+    authenticated: bool,
+) -> DetailsUserRatingView {
+    let selected_id = meta_details
+        .selected
+        .as_ref()
+        .map(|selected| selected.meta_path.id.clone());
+    let mut view = DetailsUserRatingView {
+        media_id: selected_id.clone().unwrap_or_default(),
+        ..DetailsUserRatingView::default()
+    };
+    let (Some(selected_id), Some(rating_info)) = (selected_id.as_ref(), &meta_details.rating_info)
+    else {
+        return view;
+    };
+    if !authenticated {
+        return view;
+    }
+    view.supported = true;
+    match rating_info {
+        Loadable::Loading => view.loading = true,
+        Loadable::Err(_) => USER_RATING_ERROR_MESSAGE.clone_into(&mut view.error),
+        Loadable::Ready(info) => {
+            if info.meta_id == *selected_id {
+                view.status = info
+                    .status
+                    .as_ref()
+                    .map_or_else(String::new, |status| rating_status_str(status).to_owned());
+            }
+        }
+    }
+    view
+}
+
+static LAST_USER_RATING_VIEW: OnceLock<Mutex<Option<DetailsUserRatingView>>> = OnceLock::new();
+
+fn last_user_rating_view() -> &'static Mutex<Option<DetailsUserRatingView>> {
+    LAST_USER_RATING_VIEW.get_or_init(|| Mutex::new(None))
+}
+
+/// Emits [`UiEvent::DetailsUserRatingSynced`] when the projected rating
+/// changed since the last patch, so Ctx-only updates that leave the
+/// rating untouched stay silent.
+pub fn sync_user_rating_patch(ui: &UiHandle, view: DetailsUserRatingView) {
+    {
+        let mut last = last_user_rating_view()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.as_ref() == Some(&view) {
+            return;
+        }
+        *last = Some(view.clone());
+    }
+    ui.emit(UiEvent::DetailsUserRatingSynced(view));
+}
+
+/// Forgets the last emitted rating patch so the next projection always
+/// emits. Called on profile switch and logout.
+pub fn clear_user_rating_sync_state() {
+    *last_user_rating_view()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Decides the `ActionMetaDetails::Rate` payload for a requested rating,
+/// or `None` when the request must be ignored: signed out, nothing
+/// selected, upstream's rating gate closed (`rating_info` is `None`),
+/// or a rating request is already in flight. With `toggle`, requesting
+/// the current rating clears it. A stale `Ready` result counts as
+/// unrated, and an `Err` state allows retry.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "authenticated and toggle are independent decision inputs"
+)]
+fn user_rating_dispatch(
+    meta_details: &MetaDetails,
+    authenticated: bool,
+    requested: UserRatingCommand,
+    toggle: bool,
+) -> Option<UserRatingCommand> {
+    if !authenticated {
+        return None;
+    }
+    let selected = meta_details.selected.as_ref()?;
+    let rating_info = meta_details.rating_info.as_ref()?;
+    if matches!(rating_info, Loadable::Loading) {
+        return None;
+    }
+    let current = match rating_info {
+        Loadable::Ready(info) if info.meta_id == selected.meta_path.id => info.status.clone(),
+        _ => None,
+    };
+    if toggle && requested.rating().is_some() && current == requested.rating() {
+        return Some(UserRatingCommand::Clear);
+    }
+    Some(requested)
 }
 
 #[cfg(test)]
@@ -1565,6 +1792,183 @@ mod tests {
 
         assert!(selected.stream_path.is_none());
         assert!(selected.guess_stream);
+    }
+
+    fn meta_details_with_rating(
+        rating_info: Option<
+            Loadable<stremio_core::types::rating::RatingInfo, stremio_core::runtime::EnvError>,
+        >,
+    ) -> MetaDetails {
+        MetaDetails {
+            selected: Some(DetailsSelected {
+                meta_path: ResourcePath {
+                    resource: "meta".to_owned(),
+                    r#type: "movie".to_owned(),
+                    id: "tt123".to_owned(),
+                    extra: vec![],
+                },
+                stream_path: None,
+                guess_stream: true,
+            }),
+            rating_info,
+            ..MetaDetails::default()
+        }
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "fixture returns the Option<Loadable> shape the projection consumes"
+    )]
+    fn ready_rating(
+        meta_id: &str,
+        status: Option<Rating>,
+    ) -> Option<Loadable<stremio_core::types::rating::RatingInfo, stremio_core::runtime::EnvError>>
+    {
+        Some(Loadable::Ready(stremio_core::types::rating::RatingInfo {
+            meta_id: meta_id.to_owned(),
+            status,
+        }))
+    }
+
+    #[test]
+    fn user_rating_view_projects_supported_ready_status() {
+        let meta_details = meta_details_with_rating(ready_rating("tt123", Some(Rating::Loved)));
+
+        let view = build_user_rating_view(&meta_details, true);
+
+        assert!(view.supported);
+        assert!(!view.loading);
+        assert_eq!(view.media_id, "tt123");
+        assert_eq!(view.status, "loved");
+        assert_eq!(view.error, "");
+    }
+
+    #[test]
+    fn user_rating_view_maps_watched_and_unrated() {
+        let watched = meta_details_with_rating(ready_rating("tt123", Some(Rating::Watched)));
+        assert_eq!(build_user_rating_view(&watched, true).status, "watched");
+
+        let unrated = meta_details_with_rating(ready_rating("tt123", None));
+        let view = build_user_rating_view(&unrated, true);
+        assert!(view.supported);
+        assert_eq!(view.status, "");
+    }
+
+    #[test]
+    fn user_rating_view_unsupported_when_signed_out_or_gate_closed() {
+        let ready = meta_details_with_rating(ready_rating("tt123", Some(Rating::Liked)));
+        assert!(
+            !build_user_rating_view(&ready, false).supported,
+            "signed-out users never see rating controls"
+        );
+
+        let gated = meta_details_with_rating(None);
+        assert!(
+            !build_user_rating_view(&gated, true).supported,
+            "upstream rating_info=None (unsupported id/type) hides controls"
+        );
+    }
+
+    #[test]
+    fn user_rating_view_loading_and_error_stay_supported_without_leaking_raw_error() {
+        use stremio_core::runtime::EnvError;
+
+        let loading = meta_details_with_rating(Some(Loadable::Loading));
+        let view = build_user_rating_view(&loading, true);
+        assert!(view.supported && view.loading);
+
+        let failed = meta_details_with_rating(Some(Loadable::Err(EnvError::Other(
+            "secret-token-url".to_owned(),
+        ))));
+        let view = build_user_rating_view(&failed, true);
+        assert!(view.supported, "error state must keep controls for retry");
+        assert!(!view.loading);
+        assert_ne!(view.error, "");
+        assert!(
+            !view.error.contains("secret-token-url"),
+            "raw upstream error text (may embed auth token) must not be projected"
+        );
+    }
+
+    #[test]
+    fn user_rating_view_never_projects_stale_ready_status() {
+        let stale = meta_details_with_rating(ready_rating("tt999", Some(Rating::Loved)));
+
+        let view = build_user_rating_view(&stale, true);
+
+        assert!(view.supported);
+        assert_eq!(
+            view.status, "",
+            "a rating for another title is unrated here"
+        );
+    }
+
+    #[test]
+    fn user_rating_toggle_and_set_semantics() {
+        use UserRatingCommand::Set;
+
+        let unrated = meta_details_with_rating(ready_rating("tt123", None));
+        assert_eq!(
+            user_rating_dispatch(&unrated, true, Set(Rating::Liked), true),
+            Some(Set(Rating::Liked)),
+            "clicking Liked when unrated sends Liked"
+        );
+
+        let liked = meta_details_with_rating(ready_rating("tt123", Some(Rating::Liked)));
+        assert_eq!(
+            user_rating_dispatch(&liked, true, Set(Rating::Liked), true),
+            Some(UserRatingCommand::Clear),
+            "clicking Liked again clears the rating"
+        );
+        assert_eq!(
+            user_rating_dispatch(&liked, true, Set(Rating::Loved), true),
+            Some(Set(Rating::Loved)),
+            "clicking Loved while Liked upgrades directly"
+        );
+        assert_eq!(
+            user_rating_dispatch(&liked, true, Set(Rating::Liked), false),
+            Some(Set(Rating::Liked)),
+            "direct set re-sends the same rating"
+        );
+
+        assert_eq!(parse_user_rating_status(""), Some(UserRatingCommand::Clear));
+        assert_eq!(parse_user_rating_status("loved"), Some(Set(Rating::Loved)));
+        assert_eq!(parse_user_rating_status("bogus"), None);
+    }
+
+    #[test]
+    fn user_rating_dispatch_guards_and_retry() {
+        use stremio_core::runtime::EnvError;
+
+        use UserRatingCommand::Set;
+
+        let loading = meta_details_with_rating(Some(Loadable::Loading));
+        assert_eq!(
+            user_rating_dispatch(&loading, true, Set(Rating::Liked), true),
+            None,
+            "no double-submit while a rating request is in flight"
+        );
+
+        let failed =
+            meta_details_with_rating(Some(Loadable::Err(EnvError::Other("boom".to_owned()))));
+        assert_eq!(
+            user_rating_dispatch(&failed, true, Set(Rating::Liked), true),
+            Some(Set(Rating::Liked)),
+            "error state allows retry"
+        );
+
+        let ready = meta_details_with_rating(ready_rating("tt123", None));
+        assert_eq!(
+            user_rating_dispatch(&ready, false, Set(Rating::Liked), true),
+            None,
+            "signed-out dispatch is a no-op"
+        );
+        let gated = meta_details_with_rating(None);
+        assert_eq!(
+            user_rating_dispatch(&gated, true, Set(Rating::Liked), true),
+            None,
+            "rating_info=None dispatch is a no-op"
+        );
     }
 
     #[test]
@@ -1784,6 +2188,7 @@ mod tests {
             &ui,
             current_filter_revision(),
             transition.after.revision,
+            true,
         );
 
         let events: Vec<_> = rx.try_iter().collect();
@@ -1910,6 +2315,7 @@ mod tests {
             &ui,
             current_filter_revision(),
             transition.after.revision,
+            true,
         )
         .expect("complete details snapshot");
         assert!(view.is_in_library);

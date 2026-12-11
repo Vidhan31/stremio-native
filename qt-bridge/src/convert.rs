@@ -5,9 +5,9 @@ use client_core::{
     ui::{
         AddonDetailsSyncView, AddonItemView, BoardSectionView, BoardSyncView, CalendarCellView,
         CalendarMediaItemView, CalendarRowView, CalendarSyncView, ContentSettingsItemView,
-        ContentSettingsSyncView, DetailsSyncView, DiscoverSyncView, EpisodeItemView,
-        LibrarySyncView, MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView,
-        SearchSuggestionView, StreamLinkView, UiEvent,
+        ContentSettingsSyncView, DetailsSyncView, DetailsUserRatingView, DiscoverSyncView,
+        EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView, RgbaImage,
+        SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent,
     },
     ui_state::AppUiState,
 };
@@ -228,6 +228,20 @@ pub(crate) fn to_details_sync(view: &DetailsSyncView) -> ffi::DetailsSyncData {
             .collect(),
         filter_revision: view.filter_revision,
         route_revision: view.route_revision,
+        user_rating_supported: view.user_rating.supported,
+        user_rating_loading: view.user_rating.loading,
+        user_rating_status: view.user_rating.status.clone(),
+        user_rating_error: view.user_rating.error.clone(),
+    }
+}
+
+pub(crate) fn to_details_user_rating(view: &DetailsUserRatingView) -> ffi::DetailsUserRatingData {
+    ffi::DetailsUserRatingData {
+        media_id: view.media_id.clone(),
+        supported: view.supported,
+        loading: view.loading,
+        status: view.status.clone(),
+        error: view.error.clone(),
     }
 }
 
@@ -522,6 +536,10 @@ fn dispatch_details_event(receiver: usize, event: &UiEvent) -> bool {
             let data = to_details_sync(view);
             ffi::on_details_synced(receiver, &data);
         }
+        UiEvent::DetailsUserRatingSynced(view) => {
+            let data = to_details_user_rating(view);
+            ffi::on_details_user_rating(receiver, &data);
+        }
         UiEvent::DetailsLibraryFlagsUpdated {
             is_in_library,
             is_watched,
@@ -725,6 +743,10 @@ pub(crate) fn dispatch_ui_event(
                         active_profile_id: snapshot.active_profile_id.clone().unwrap_or_default(),
                         addons_locked: snapshot.addons_locked,
                         can_manage_addons: snapshot.can_manage_addons,
+                        profile_lock_timeout_ms: snapshot.profile_lock_timeout_ms,
+                        can_edit_profile_lock_timeout: snapshot.can_edit_profile_lock_timeout,
+                        idle_lock_eligible: snapshot.idle_lock_eligible,
+                        profile_lock_last_activity_ms: snapshot.profile_lock_last_activity_ms,
                     },
                 );
             }
@@ -734,8 +756,12 @@ pub(crate) fn dispatch_ui_event(
             } => {
                 ffi::on_addon_permissions_changed(receiver, *addons_locked, *can_manage_addons);
             }
-            UiEvent::ProfilePickerState { open, error } => {
-                ffi::on_profile_picker_state(receiver, *open, error);
+            UiEvent::ProfilePickerState {
+                open,
+                locked,
+                error,
+            } => {
+                ffi::on_profile_picker_state(receiver, *open, *locked, error);
             }
             UiEvent::ProfileManagerError(message) => {
                 ffi::on_profile_manager_message(receiver, message);
@@ -771,17 +797,18 @@ mod tests {
         ui::{
             AddonDetailsSyncView, AddonItemView, BoardSectionView, BoardSyncView, CalendarCellView,
             CalendarMediaItemView, CalendarRowView, CalendarSyncView, ContentSettingsItemView,
-            ContentSettingsSyncView, DetailsSyncView, DiscoverFilterOptionView, DiscoverSyncView,
-            EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView, RgbaImage,
-            SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent, UiHandle,
+            ContentSettingsSyncView, DetailsSyncView, DetailsUserRatingView,
+            DiscoverFilterOptionView, DiscoverSyncView, EpisodeItemView, LibrarySyncView,
+            MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView,
+            SearchSuggestionView, StreamLinkView, UiEvent, UiHandle,
         },
     };
 
     use super::{
         AuthPresence, to_addon_details_sync, to_addons_sync, to_auth_state, to_board_sync,
-        to_calendar_sync, to_content_settings_sync, to_details_sync, to_discover_sync,
-        to_library_sync, to_navigation_state, to_player_opening, to_search_results,
-        to_search_suggestion, to_stream_link,
+        to_calendar_sync, to_content_settings_sync, to_details_sync, to_details_user_rating,
+        to_discover_sync, to_library_sync, to_navigation_state, to_player_opening,
+        to_search_results, to_search_suggestion, to_stream_link,
     };
     use crate::bridge_impl::{QtUiSink, bridge_info, ping};
 
@@ -1062,9 +1089,33 @@ mod tests {
             }]),
             filter_revision: 1,
             route_revision: 2,
+            user_rating: client_core::ui::DetailsUserRatingView {
+                media_id: "tt01".to_owned(),
+                supported: true,
+                loading: false,
+                status: "liked".to_owned(),
+                error: String::new(),
+            },
         });
         assert!(details.has_episodes);
         assert!(!details.is_preview);
+        assert!(details.user_rating_supported);
+        assert!(!details.user_rating_loading);
+        assert_eq!(details.user_rating_status, "liked");
+        assert_eq!(details.user_rating_error, "");
+
+        let rating = to_details_user_rating(&DetailsUserRatingView {
+            media_id: "tt01".to_owned(),
+            supported: true,
+            loading: true,
+            status: "loved".to_owned(),
+            error: "nope".to_owned(),
+        });
+        assert_eq!(rating.media_id, "tt01");
+        assert!(rating.supported);
+        assert!(rating.loading);
+        assert_eq!(rating.status, "loved");
+        assert_eq!(rating.error, "nope");
 
         let stream = to_stream_link(&StreamLinkView {
             id: "s1".to_owned(),

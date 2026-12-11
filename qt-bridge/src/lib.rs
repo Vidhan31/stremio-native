@@ -91,6 +91,10 @@ mod bridge_impl {
             active_profile_id: String,
             addons_locked: bool,
             can_manage_addons: bool,
+            profile_lock_timeout_ms: u32,
+            can_edit_profile_lock_timeout: bool,
+            idle_lock_eligible: bool,
+            profile_lock_last_activity_ms: i64,
         }
 
         /// Authentication status and avatar metadata for Qt UI.
@@ -290,6 +294,20 @@ mod bridge_impl {
             episodes: Vec<EpisodeItemData>,
             filter_revision: u64,
             route_revision: u64,
+            user_rating_supported: bool,
+            user_rating_loading: bool,
+            user_rating_status: String,
+            user_rating_error: String,
+        }
+
+        /// Native Stremio user rating patch for the active details title.
+        #[derive(Debug, Clone, PartialEq)]
+        struct DetailsUserRatingData {
+            media_id: String,
+            supported: bool,
+            loading: bool,
+            status: String,
+            error: String,
         }
 
         /// Stream entry shown in the Details stream selector panel.
@@ -458,7 +476,7 @@ mod bridge_impl {
                 addons_locked: bool,
                 can_manage_addons: bool,
             );
-            fn on_profile_picker_state(receiver: usize, open: bool, error: &str);
+            fn on_profile_picker_state(receiver: usize, open: bool, locked: bool, error: &str);
             fn on_profile_manager_message(receiver: usize, message: &str);
             fn on_profile_manager_completed(receiver: usize);
 
@@ -488,6 +506,7 @@ mod bridge_impl {
 
             fn on_details_loading(receiver: usize, loading: bool);
             fn on_details_synced(receiver: usize, data: &DetailsSyncData);
+            fn on_details_user_rating(receiver: usize, data: &DetailsUserRatingData);
             fn on_details_library_flags(
                 receiver: usize,
                 is_in_library: bool,
@@ -549,6 +568,9 @@ mod bridge_impl {
             fn select_profile(&self, profile_id: &str, pin: &str) -> Result<()>;
             fn open_profiles_manager(&self) -> Result<()>;
             fn close_profiles_manager(&self) -> Result<()>;
+            fn set_profile_lock_timeout(&self, timeout_ms: u32) -> Result<()>;
+            fn lock_profile(&self) -> Result<()>;
+            fn record_profile_activity(&self, now_ms: i64, force: bool) -> Result<()>;
             fn select_profile_for_edit(&self, profile_id: &str) -> Result<()>;
             fn create_profile(
                 &self,
@@ -675,6 +697,7 @@ mod bridge_impl {
 
             // Details & Streams
             fn details_toggle_library(&self) -> Result<()>;
+            fn details_toggle_user_rating(&self, status: &str) -> Result<()>;
             fn details_toggle_watched(&self) -> Result<()>;
             fn details_open_link(&self, category: &str, name: &str) -> Result<()>;
             fn details_notifications_changed(&self, enabled: bool) -> Result<()>;
@@ -912,6 +935,18 @@ mod bridge_impl {
 
         fn close_profiles_manager(&self) -> Result<(), String> {
             self.with_controllers(|c| c.profiles.close_profiles_manager())
+        }
+
+        fn set_profile_lock_timeout(&self, timeout_ms: u32) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.set_profile_lock_timeout(timeout_ms))
+        }
+
+        fn lock_profile(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.lock_profile())
+        }
+
+        fn record_profile_activity(&self, now_ms: i64, force: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.profiles.record_profile_activity(now_ms, force))
         }
 
         fn create_profile(
@@ -1261,6 +1296,10 @@ mod bridge_impl {
 
         fn details_toggle_library(&self) -> Result<(), String> {
             self.with_controllers(|c| c.details.toggle_library())
+        }
+
+        fn details_toggle_user_rating(&self, status: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.details.toggle_user_rating(status))
         }
 
         fn details_toggle_watched(&self) -> Result<(), String> {

@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -240,9 +241,10 @@ struct CallbackAccess {
         });
     }
 
-    static void onProfilePickerState(std::size_t receiver, bool open, const QString& error) {
-        postToReceiver(receiver,
-                       [open, error](BridgeClient* client) { client->handleRustProfilePickerState(open, error); });
+    static void onProfilePickerState(std::size_t receiver, bool open, bool locked, const QString& error) {
+        postToReceiver(receiver, [open, locked, error](BridgeClient* client) {
+            client->handleRustProfilePickerState(open, locked, error);
+        });
     }
 
     static void onProfileManagerMessage(std::size_t receiver, const QString& message) {
@@ -337,6 +339,10 @@ struct CallbackAccess {
 
     static void onDetailsSynced(std::size_t receiver, const DetailsSyncState& state) {
         postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustDetailsSynced(state); });
+    }
+
+    static void onDetailsUserRating(std::size_t receiver, const DetailsUserRatingState& rating) {
+        postToReceiver(receiver, [rating](BridgeClient* client) { client->handleRustDetailsUserRating(rating); });
     }
 
     static void onDetailsLibraryFlags(std::size_t receiver, bool isInLibrary, bool isWatched,
@@ -466,7 +472,7 @@ struct BridgeClient::Impl {
     std::optional<float> pendingLogicalWidth;
 
     std::optional<CloudProfilesState> lastProfiles;
-    std::optional<std::pair<bool, QString>> lastPickerState;
+    std::optional<std::tuple<bool, bool, QString>> lastPickerState;
     std::optional<AuthState> lastAuth;
     std::optional<NavigationSnapshotState> lastNav;
     std::optional<BoardSyncState> lastBoard;
@@ -476,6 +482,7 @@ struct BridgeClient::Impl {
     std::optional<CalendarSyncState> lastCalendar;
     std::optional<bool> lastCalendarLoading;
     std::optional<DetailsSyncState> lastDetails;
+    std::optional<DetailsUserRatingState> lastDetailsUserRating;
     std::optional<QVector<StreamEntry>> lastStreams;
     QStringList lastProviders;
     std::optional<std::pair<QString, bool>> lastRankingSettings;
@@ -854,8 +861,9 @@ void BridgeClient::replayProfilesState() const {
         emit const_cast<BridgeClient*>(this)->cloudProfilesUpdated(*m_impl->lastProfiles);
     }
     if (m_impl->lastPickerState.has_value()) {
-        emit const_cast<BridgeClient*>(this)->profilePickerStateUpdated(m_impl->lastPickerState->first,
-                                                                        m_impl->lastPickerState->second);
+        emit const_cast<BridgeClient*>(this)->profilePickerStateUpdated(std::get<0>(*m_impl->lastPickerState),
+                                                                        std::get<1>(*m_impl->lastPickerState),
+                                                                        std::get<2>(*m_impl->lastPickerState));
     }
 }
 
@@ -909,6 +917,9 @@ void BridgeClient::replayCalendarState() const {
 void BridgeClient::replayDetailsState() const {
     if (m_impl->lastDetails.has_value()) {
         emit const_cast<BridgeClient*>(this)->detailsSynced(*m_impl->lastDetails);
+    }
+    if (m_impl->lastDetailsUserRating.has_value()) {
+        emit const_cast<BridgeClient*>(this)->detailsUserRatingUpdated(*m_impl->lastDetailsUserRating);
     }
     if (m_impl->lastStreams.has_value()) {
         emit const_cast<BridgeClient*>(this)->streamsSynced(*m_impl->lastStreams, m_impl->lastProviders);
@@ -1003,6 +1014,7 @@ void BridgeClient::handleRustProfileSwitchedCleanup() {
     m_impl->lastCalendar.reset();
     m_impl->lastCalendarLoading.reset();
     m_impl->lastDetails.reset();
+    m_impl->lastDetailsUserRating.reset();
     m_impl->lastStreams.reset();
     m_impl->lastProviders.clear();
     m_impl->lastSearchResults.reset();
@@ -1024,9 +1036,9 @@ void BridgeClient::handleRustAddonPermissionsUpdated(bool addonsLocked, bool can
     emit addonPermissionsUpdated(addonsLocked, canManageAddons);
 }
 
-void BridgeClient::handleRustProfilePickerState(bool open, const QString& error) {
-    m_impl->lastPickerState = std::make_pair(open, error);
-    emit profilePickerStateUpdated(open, error);
+void BridgeClient::handleRustProfilePickerState(bool open, bool locked, const QString& error) {
+    m_impl->lastPickerState = std::make_tuple(open, locked, error);
+    emit profilePickerStateUpdated(open, locked, error);
 }
 
 void BridgeClient::handleRustProfileManagerMessage(const QString& message) {
@@ -1067,13 +1079,14 @@ void BridgeClient::handleRustGuestLogin() {
 }
 
 void BridgeClient::handleRustLoggedOut() {
+    m_impl->lastDetailsUserRating.reset();
     m_impl->lastContentSettings.reset();
     m_impl->lastContentSettingsError.clear();
     m_impl->lastAuth = AuthState {};
     // A cloud picker left open across logout must not replay as open
     // for a later-created controller; the picker also closes itself
     // on the loggedOut signal below.
-    m_impl->lastPickerState = std::make_pair(false, QString {});
+    m_impl->lastPickerState = std::make_tuple(false, false, QString {});
     StremioImageProvider* provider = nullptr;
     {
         const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
@@ -1162,6 +1175,14 @@ void BridgeClient::handleRustDetailsLoading(bool loading) {
 void BridgeClient::handleRustDetailsSynced(const DetailsSyncState& state) {
     m_impl->lastDetails = state;
     emit detailsSynced(state);
+}
+
+void BridgeClient::handleRustDetailsUserRating(const DetailsUserRatingState& rating) {
+    m_impl->lastDetailsUserRating = rating;
+    if (m_impl->lastDetails.has_value() && m_impl->lastDetails->mediaId == rating.mediaId) {
+        m_impl->lastDetails->userRating = rating;
+    }
+    emit detailsUserRatingUpdated(rating);
 }
 
 void BridgeClient::handleRustDetailsLibraryFlags(bool isInLibrary, bool isWatched, bool notificationsEnabled) {
@@ -1349,6 +1370,10 @@ void on_cloud_profiles_updated(std::size_t receiver, const CloudProfilesData& da
     state.activeProfileId = stremio::qt::toQString(data.active_profile_id);
     state.addonsLocked = data.addons_locked;
     state.canManageAddons = data.can_manage_addons;
+    state.profileLockTimeoutMs = data.profile_lock_timeout_ms;
+    state.canEditProfileLockTimeout = data.can_edit_profile_lock_timeout;
+    state.idleLockEligible = data.idle_lock_eligible;
+    state.profileLockLastActivityMs = data.profile_lock_last_activity_ms;
     stremio::qt::CallbackAccess::onCloudProfiles(receiver, state);
 }
 
@@ -1356,8 +1381,8 @@ void on_addon_permissions_changed(std::size_t receiver, bool addons_locked, bool
     stremio::qt::CallbackAccess::onAddonPermissions(receiver, addons_locked, can_manage_addons);
 }
 
-void on_profile_picker_state(std::size_t receiver, bool open, rust::Str error) {
-    stremio::qt::CallbackAccess::onProfilePickerState(receiver, open, stremio::qt::toQString(error));
+void on_profile_picker_state(std::size_t receiver, bool open, bool locked, rust::Str error) {
+    stremio::qt::CallbackAccess::onProfilePickerState(receiver, open, locked, stremio::qt::toQString(error));
 }
 
 void on_profile_manager_message(std::size_t receiver, rust::Str message) {
@@ -1614,7 +1639,25 @@ void on_details_synced(std::size_t receiver, const DetailsSyncData& data) {
                                                      .episodes = std::move(episodes),
                                                      .filterRevision = data.filter_revision,
                                                      .routeRevision = data.route_revision,
+                                                     .userRating =
+                                                         stremio::qt::DetailsUserRatingState {
+                                                             .mediaId = stremio::qt::toQString(data.media_id),
+                                                             .supported = data.user_rating_supported,
+                                                             .loading = data.user_rating_loading,
+                                                             .status = stremio::qt::toQString(data.user_rating_status),
+                                                             .error = stremio::qt::toQString(data.user_rating_error),
+                                                         },
                                                  });
+}
+
+void on_details_user_rating(std::size_t receiver, const DetailsUserRatingData& data) {
+    stremio::qt::CallbackAccess::onDetailsUserRating(receiver, stremio::qt::DetailsUserRatingState {
+                                                                   .mediaId = stremio::qt::toQString(data.media_id),
+                                                                   .supported = data.supported,
+                                                                   .loading = data.loading,
+                                                                   .status = stremio::qt::toQString(data.status),
+                                                                   .error = stremio::qt::toQString(data.error),
+                                                               });
 }
 
 void on_details_library_flags(std::size_t receiver, bool is_in_library, bool is_watched, bool notifications_enabled) {
