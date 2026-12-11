@@ -1240,8 +1240,10 @@ fn reset_content_settings_sync(ui: &UiHandle, ui_state: &AppUiState) {
 /// The sync-error target for the profile currently being edited,
 /// normalized against the live model (the active profile's own id
 /// resolves to the active sentinel). Upstream push completions carry no
-/// profile id for cloud pushes, so the target being edited when the
-/// completion surfaces is the failed/succeeded profile.
+/// profile id for cloud pushes, so this decides only which recorded
+/// error is visible when a completion surfaces; the failed/succeeded
+/// profile comes from the identity retained at submission time (see
+/// [`submitted_cloud_save_target`]).
 fn current_error_target(
     runtime: &Runtime<DesktopEnv, AppModel>,
     ui_state: &AppUiState,
@@ -1250,6 +1252,25 @@ fn current_error_target(
     match runtime.model() {
         Ok(model) => models::content_settings::effective_error_target(&model, target.as_deref()),
         Err(_) => target,
+    }
+}
+
+/// The profile identity submitted with the oldest unconsumed cloud save,
+/// falling back to the current editor target for a completion from a
+/// save recorded outside the content-settings controller (or none).
+fn submitted_cloud_save_target(
+    runtime: &Runtime<DesktopEnv, AppModel>,
+    ui_state: &AppUiState,
+    current_target: &models::content_settings::SyncErrorTarget,
+) -> models::content_settings::SyncErrorTarget {
+    let Some(submitted) = ui_state.take_content_settings_cloud_save() else {
+        return current_target.clone();
+    };
+    // Re-normalize against the live model: a profile switched into the
+    // active seat since submission resolves to the active sentinel.
+    match runtime.model() {
+        Ok(model) => models::content_settings::effective_error_target(&model, submitted.as_deref()),
+        Err(_) => submitted,
     }
 }
 
@@ -1280,10 +1301,14 @@ fn handle_core_event(
 
     match &event {
         Event::ContentSettingsPushedToAPI => {
-            // Clear only this target's cloud error; a device-save error
-            // for the same profile is still unsaved locally and remains.
+            // Clear only the submitted save's cloud error; a device-save
+            // error for the same profile is still unsaved locally and
+            // remains. The editor target only decides what is visible.
             let current = current_error_target(runtime, ui_state);
-            if let Some(visible) = models::content_settings::clear_cloud_sync_error(&current) {
+            let submitted = submitted_cloud_save_target(runtime, ui_state, &current);
+            if let Some(visible) =
+                models::content_settings::clear_cloud_sync_error_for(&submitted, &current)
+            {
                 ui.emit(UiEvent::ContentSettingsSyncError(visible));
             }
         }
@@ -1581,11 +1606,12 @@ fn handle_core_event(
                     ),
                 };
                 tracing::warn!(%message, "content settings cloud sync failed");
-                let failed_target = current_error_target(runtime, ui_state);
+                let current = current_error_target(runtime, ui_state);
+                let failed_target = submitted_cloud_save_target(runtime, ui_state, &current);
                 let visible = models::content_settings::record_cloud_sync_error(
                     message,
-                    failed_target.clone(),
-                    &failed_target,
+                    failed_target,
+                    &current,
                 );
                 ui.emit(UiEvent::ContentSettingsSyncError(visible));
             }
@@ -2565,6 +2591,102 @@ mod tests {
             &recorded[4],
             UiEvent::ContentSettingsSyncError(message) if message.is_empty()
         ));
+        crate::models::content_settings::clear_sync_state();
+    }
+
+    #[test]
+    fn cloud_completions_bind_to_submitted_profile_not_current_editor() {
+        let _sync_guard = crate::models::content_settings::SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::models::content_settings::clear_sync_state();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ui = UiHandle::new(RecordingSink(Arc::clone(&events)));
+        let ui_state = Arc::new(AppUiState::new());
+        let runtime = test_runtime();
+        let navigation = crate::navigation::NavigationController::new(0);
+        let playback_selections = Arc::new(crate::playback::PlaybackSelections::default());
+        let community_addons = crate::community_addons::CommunityAddonsController::new();
+        let dispatch = |event: &Event| {
+            handle_core_event(
+                event,
+                &runtime,
+                &ui,
+                &ui_state,
+                &navigation,
+                &playback_selections,
+                &community_addons,
+            );
+        };
+        let sub = Some("sub-1".to_owned());
+        let last_visible = |events: &Arc<Mutex<Vec<UiEvent>>>| {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            recorded.last().map(|event| match event {
+                UiEvent::ContentSettingsSyncError(message) => message.clone(),
+                other => panic!("expected sync error event, got {other:?}"),
+            })
+        };
+        let cloud_error = |message: &str| Event::Error {
+            error: CtxError::API(APIError {
+                code: 2,
+                message: message.to_owned(),
+            }),
+            source: Box::new(Event::ContentSettingsPushedToAPI),
+        };
+
+        // The editor target is the active profile (None) when both
+        // completions surface, but the saves were submitted for a
+        // sub-profile and then the active profile respectively.
+        ui_state.note_content_settings_cloud_save(sub.clone());
+        dispatch(&cloud_error("sub boom"));
+        assert_eq!(
+            crate::models::content_settings::visible_sync_error(&sub),
+            "Could not sync catalog customization: sub boom",
+            "failure is recorded against the submitted sub-profile"
+        );
+        assert_eq!(
+            last_visible(&events).as_deref(),
+            Some(""),
+            "the sub-profile failure is not visible on the active profile"
+        );
+
+        ui_state.note_content_settings_cloud_save(None);
+        dispatch(&cloud_error("active boom"));
+        assert_eq!(
+            crate::models::content_settings::visible_sync_error(&None),
+            "Could not sync catalog customization: active boom"
+        );
+        assert_eq!(
+            crate::models::content_settings::visible_sync_error(&sub),
+            "Could not sync catalog customization: sub boom",
+            "active failure does not overwrite the sub-profile failure"
+        );
+
+        // A successful sub-profile save clears only that profile's
+        // error; the visible error is still the active profile's.
+        ui_state.note_content_settings_cloud_save(sub.clone());
+        dispatch(&Event::ContentSettingsPushedToAPI);
+        assert_eq!(
+            crate::models::content_settings::visible_sync_error(&sub),
+            "",
+            "submitted sub-profile success clears its own error"
+        );
+        assert_eq!(
+            last_visible(&events).as_deref(),
+            Some("Could not sync catalog customization: active boom"),
+            "visibility still follows the current editor target"
+        );
+
+        // With nothing outstanding, a completion falls back to the
+        // current editor target as before.
+        dispatch(&Event::ContentSettingsPushedToAPI);
+        assert_eq!(
+            crate::models::content_settings::visible_sync_error(&None),
+            "",
+            "unrecorded completion clears the current target"
+        );
         crate::models::content_settings::clear_sync_state();
     }
 }

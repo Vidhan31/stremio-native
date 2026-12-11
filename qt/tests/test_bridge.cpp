@@ -833,6 +833,32 @@ private slots:
         emit bridge.contentSettingsSynced(grown);
         QCOMPARE(changedSpy.count(), changesAfterGrowth);
 
+        // A multi-row structural change notifies every row: two
+        // insertions at the front flip canMoveUp for the previous first
+        // row (now at index 2), which edge-only dirty tracking misses.
+        const int changesBeforeFrontGrowth = changedSpy.count();
+        stremio::qt::ContentSettingsSyncState frontGrown = grown;
+        frontGrown.items.insert(
+            0, makeItem(QStringLiteral("Board|https://addon-a.example/manifest.json|movie|front-one"),
+                        QStringLiteral("Board"), 0, true, QString(), QStringLiteral("Front One"),
+                        QStringLiteral("Addon A"), QStringLiteral("movie"), QStringLiteral("front-one")));
+        frontGrown.items.insert(
+            1, makeItem(QStringLiteral("Board|https://addon-a.example/manifest.json|movie|front-two"),
+                        QStringLiteral("Board"), 1, true, QString(), QStringLiteral("Front Two"),
+                        QStringLiteral("Addon A"), QStringLiteral("movie"), QStringLiteral("front-two")));
+        frontGrown.boardTotal = 6;
+        frontGrown.boardVisible = 5;
+        emit bridge.contentSettingsSynced(frontGrown);
+        QCOMPARE(model->count(), 6);
+        QList<int> notifiedRows;
+        for (int i = changesBeforeFrontGrowth; i < changedSpy.count(); ++i) {
+            notifiedRows.append(changedSpy.at(i).at(0).value<QModelIndex>().row());
+        }
+        for (int row = 0; row < model->count(); ++row) {
+            QVERIFY2(notifiedRows.contains(row), "structural change must dirty every row");
+        }
+        QVERIFY(model->data(model->index(2), stremio::qt::ContentSettingsModel::CanMoveUpRole).toBool());
+
         // Mutation invokables dispatch through the bridge (forced in tests).
         const QString firstKey = model->data(model->index(0), stremio::qt::ContentSettingsModel::KeyRole).toString();
         controller.moveItemDown(firstKey);

@@ -214,8 +214,22 @@ pub fn record_device_sync_error(message: String, current_target: &SyncErrorTarge
 /// profile can remain). Returns `None` when no cloud error belonged to
 /// that target, so a push for one profile never clears another's error.
 pub fn clear_cloud_sync_error(current_target: &SyncErrorTarget) -> Option<String> {
+    clear_cloud_sync_error_for(current_target, current_target)
+}
+
+/// Clears the cloud error belonging to `error_target` — the profile the
+/// completed save was submitted for — after its successful cloud push,
+/// returning the error now visible for `current_target` (the profile
+/// being edited when the completion surfaces). A device error for the
+/// current profile can remain. Returns `None` when no cloud error
+/// belonged to `error_target`, so a push for one profile never clears
+/// another's error.
+pub fn clear_cloud_sync_error_for(
+    error_target: &SyncErrorTarget,
+    current_target: &SyncErrorTarget,
+) -> Option<String> {
     let mut guard = lock_sync_error_state();
-    guard.cloud.remove(current_target)?;
+    guard.cloud.remove(error_target)?;
     Some(guard.visible_for(current_target))
 }
 
@@ -853,6 +867,29 @@ impl ContentSettingsController {
     }
 
     fn dispatch(&self, action: ActionCtx) {
+        // Upstream cloud completions carry no profile id: retain the
+        // active-profile identity submitted with this save so its
+        // completion is recorded against it even if the editor target
+        // has moved on by the time the completion surfaces. A push
+        // always completes (success effect or an error event); content
+        // edits only complete a cloud push when signed in and entitled,
+        // mirroring upstream's `catalog_weights_sync_effects` gate.
+        let submitted = match &action {
+            ActionCtx::PushContentSettingsToAPI => Some(None),
+            ActionCtx::UpdateContentPosition { .. }
+            | ActionCtx::UpdateContentVisibility { .. }
+            | ActionCtx::UpdateContentTitle { .. }
+                if self.runtime.model().is_ok_and(|model| {
+                    model.ctx.profile.auth_key().is_some() && can_customize(&model.ctx.profile)
+                }) =>
+            {
+                Some(None)
+            }
+            _ => None,
+        };
+        if let Some(target) = submitted {
+            self.ui_state.note_content_settings_cloud_save(target);
+        }
         self.runtime.dispatch(RuntimeAction {
             field: Some(AppModelField::Ctx),
             action: Action::Ctx(action),
@@ -860,6 +897,27 @@ impl ContentSettingsController {
     }
 
     fn dispatch_for_profile(&self, action: ActionProfilesManager) {
+        // As in `dispatch`, retain the submitted sub-profile id for its
+        // (id-less) upstream `save_profile_catalog_weights` completion.
+        // That completion only happens with a signed-in master account,
+        // mirroring upstream's `sync_catalog_weights_to_api` gate.
+        let submitted = match &action {
+            ActionProfilesManager::UpdateContentSettingsForProfile { profile_id, .. }
+            | ActionProfilesManager::UpdateContentPositionForProfile { profile_id, .. }
+            | ActionProfilesManager::UpdateContentVisibilityForProfile { profile_id, .. }
+            | ActionProfilesManager::UpdateContentTitleForProfile { profile_id, .. }
+                if self
+                    .runtime
+                    .model()
+                    .is_ok_and(|model| model.ctx.profile.auth_key().is_some()) =>
+            {
+                Some(Some(profile_id.0.clone()))
+            }
+            _ => None,
+        };
+        if let Some(target) = submitted {
+            self.ui_state.note_content_settings_cloud_save(target);
+        }
         self.runtime.dispatch(RuntimeAction {
             field: Some(AppModelField::ProfilesManager),
             action: Action::ProfilesManager(action),
@@ -1991,6 +2049,16 @@ mod tests {
         );
         drop(model);
 
+        // Each sub-profile edit submitted a cloud save for sub-1, in
+        // order, so their id-less completions bind to that profile.
+        for _ in 0..3 {
+            assert_eq!(
+                ui_state.take_content_settings_cloud_save(),
+                Some(Some("sub-1".to_owned()))
+            );
+        }
+        assert_eq!(ui_state.take_content_settings_cloud_save(), None);
+
         // Unknown targets are ignored; targeting the active id and
         // clearing both resolve back to the active profile.
         controller.set_target_profile("nope");
@@ -2193,6 +2261,33 @@ mod tests {
         assert_eq!(visible_sync_error(&None), "");
         assert_eq!(visible_sync_error(&sub), "");
         assert!(!clear_sync_state());
+    }
+
+    #[test]
+    fn clear_cloud_sync_error_for_clears_submitted_and_reports_current() {
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sync_state();
+        let sub = Some("sub-1".to_owned());
+        record_cloud_sync_error("sub boom".to_owned(), sub.clone(), &sub);
+        record_cloud_sync_error("active boom".to_owned(), None, &None);
+
+        // The submitted (sub-profile) success clears only its own
+        // error, while the returned visible error is the current
+        // (active) target's.
+        assert_eq!(
+            clear_cloud_sync_error_for(&sub, &None),
+            Some("active boom".to_owned())
+        );
+        assert_eq!(visible_sync_error(&sub), "");
+        assert_eq!(visible_sync_error(&None), "active boom");
+        assert_eq!(
+            clear_cloud_sync_error_for(&sub, &None),
+            None,
+            "a second sub-profile success finds nothing left to clear"
+        );
+        clear_sync_state();
     }
 
     #[test]

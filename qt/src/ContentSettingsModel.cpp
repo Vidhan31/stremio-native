@@ -143,9 +143,11 @@ void ContentSettingsModel::rebuildVisible() {
 
 // Keyed diff of the visible rows. Removals run back-to-front, reorders use
 // beginMoveRows, insertions run front-to-back, and only rows whose field
-// values (or derived move roles) actually changed emit dataChanged. The
-// model is never reset, so scroll position and delegate focus survive
-// rapid Move Up / toggle interactions from a customization dialog.
+// values actually changed emit dataChanged — except on structural changes,
+// where every row is dirtied because the derived move roles depend on the
+// final index and list size. The model is never reset, so scroll position
+// and delegate focus survive rapid Move Up / toggle interactions from a
+// customization dialog.
 void ContentSettingsModel::applyVisibleItems(const QVector<ContentSettingsItemEntry>& next, bool moveContextChanged) {
     const int previousCount = count();
     QSet<int> dirtyRows;
@@ -201,19 +203,16 @@ void ContentSettingsModel::applyVisibleItems(const QVector<ContentSettingsItemEn
         }
     }
 
-    if (moveContextChanged) {
+    if (moveContextChanged || structuralChange) {
+        // canMoveUp/canMoveDown depend on a row's final index and the
+        // list size, so any structural change can flip them for rows
+        // far from the edges too (e.g. two insertions at the front move
+        // the previous first row to index 2). Dirty every row so all
+        // delegates re-read those roles; non-structural updates above
+        // keep the field-level dirty tracking.
         for (int i = 0; i < m_visibleItems.size(); ++i) {
             dirtyRows.insert(i);
         }
-    } else if (structuralChange && !m_visibleItems.isEmpty()) {
-        // Edge rows flip their canMove roles when the list grows or shrinks.
-        // The previous first/last rows now sit at index 1 / size-2 when the
-        // list grows (or a row moves onto/off an edge), so dirty their
-        // neighbours too; newly inserted rows are unaffected either way.
-        dirtyRows.insert(0);
-        dirtyRows.insert(1);
-        dirtyRows.insert(m_visibleItems.size() - 2);
-        dirtyRows.insert(m_visibleItems.size() - 1);
     }
 
     const QList<int> sortedDirty = dirtyRows.values();
