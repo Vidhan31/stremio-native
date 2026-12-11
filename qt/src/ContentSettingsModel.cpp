@@ -207,7 +207,12 @@ void ContentSettingsModel::applyVisibleItems(const QVector<ContentSettingsItemEn
         }
     } else if (structuralChange && !m_visibleItems.isEmpty()) {
         // Edge rows flip their canMove roles when the list grows or shrinks.
+        // The previous first/last rows now sit at index 1 / size-2 when the
+        // list grows (or a row moves onto/off an edge), so dirty their
+        // neighbours too; newly inserted rows are unaffected either way.
         dirtyRows.insert(0);
+        dirtyRows.insert(1);
+        dirtyRows.insert(m_visibleItems.size() - 2);
         dirtyRows.insert(m_visibleItems.size() - 1);
     }
 

@@ -14,7 +14,15 @@ ColumnLayout {
     property string editingKey: ""
     property string pendingMoveKey: ""
     property string pendingMoveName: ""
-    property string lastSyncedSearch: ""
+    property string lastSyncedSearch: ContentSettingsController.searchQuery
+
+    Component.onCompleted: {
+        // The controller's query survives the pane (it is only cleared on
+        // profile reset), and the model is already filtered by it: seed
+        // the field from it so the restored text matches the list.
+        paneRoot.lastSyncedSearch = ContentSettingsController.searchQuery;
+        searchField.text = ContentSettingsController.searchQuery;
+    }
 
     readonly property bool signedOut: !ContentSettingsController.authenticated
     readonly property bool notEntitled: ContentSettingsController.authenticated &&

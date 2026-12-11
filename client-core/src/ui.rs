@@ -369,8 +369,9 @@ pub struct SettingsSyncView {
 /// active profile's content settings bucket.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContentSettingsItemView {
-    /// Canonical opaque [`ContentSettingsKey`] string; frontends treat it as
-    /// an opaque identifier and never construct or parse it.
+    /// Canonical opaque [`stremio_core::types::content_settings::ContentSettingsKey`]
+    /// string; frontends treat it as an opaque identifier and never construct
+    /// or parse it.
     pub key: String,
     /// Owning group: `"Board"`, `"Search"`, or `"Streams"`.
     pub group: String,
@@ -381,7 +382,7 @@ pub struct ContentSettingsItemView {
     /// User-assigned custom title, empty when unset (reset state).
     pub custom_title: String,
     /// Manifest-provided default title (catalog name, falling back to the
-    /// addon name for catalogs; the addon name for stream addons).
+    /// catalog id for catalogs; the addon name for stream addons).
     pub default_title: String,
     /// Title to display: the custom title when set, otherwise the default.
     pub effective_title: String,

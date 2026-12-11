@@ -33,6 +33,12 @@ use crate::{
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 
+/// Board projections dedupe through the process-wide fingerprint above, so
+/// every test that syncs (or clears) board state must hold this lock for
+/// its whole sequence; concurrent tests would clear each other's state.
+#[cfg(test)]
+pub(crate) static BOARD_SYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn clear_sync_state() {
     if let Some(state) = LAST_SYNC_STATE.get() {
         *state
@@ -549,7 +555,7 @@ pub fn emit_cleared_sync(
 mod tests {
     use stremio_core::models::catalogs_with_extra::{CatalogsWithExtra, Selected};
 
-    use super::{build_sync, clear_sync_state, first_sync_complete};
+    use super::{BOARD_SYNC_TEST_LOCK, build_sync, clear_sync_state, first_sync_complete};
     use crate::ui_state::AppUiState;
 
     #[test]
@@ -611,6 +617,12 @@ mod tests {
 
         use crate::{app_model::AppModel, models::fixture_addon};
 
+        // Hold the shared lock across the whole clear/build/rename/build
+        // sequence: another board test clearing the fingerprint mid-way
+        // would break the identical-projection deduction below.
+        let _board_guard = BOARD_SYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let addon = fixture_addon(
             "https://addon-a.example/manifest.json",
             "Addon A",

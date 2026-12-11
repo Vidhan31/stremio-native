@@ -8,8 +8,10 @@
 
 use std::{
     collections::HashMap,
-    str::FromStr,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use core_env::DesktopEnv;
@@ -35,40 +37,204 @@ use crate::{
 };
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
-static LAST_SYNC_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
-/// Clears the projection fingerprint (and any recorded sync error) so the
+/// Bumped on every [`clear_sync_state`] and folded into
+/// [`state_fingerprint`], so an identity cleanup invalidates the event
+/// loop's loop-local fingerprint even when the new profile's inputs
+/// happen to fingerprint identically (including a same-profile reset).
+static SYNC_STATE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Content-settings projections and sync errors dedupe through the
+/// process-wide state above, so every test that builds a projection or
+/// touches the error slot must hold this lock for its whole sequence;
+/// concurrent tests would clear or overwrite each other's state.
+#[cfg(test)]
+pub(crate) static SYNC_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// The profile a sync error belongs to: `None` is the active profile (the
+/// active identity only changes through a reset that clears all errors),
+/// `Some(id)` is a sub-profile the master account was editing.
+pub type SyncErrorTarget = Option<String>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SyncErrorKind {
+    Cloud,
+    Device,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedSyncError {
+    message: String,
+    target: SyncErrorTarget,
+    seq: u64,
+}
+
+/// Recorded sync errors, kept per kind and per target profile so a
+/// failure for one profile neither hides nor overwrites another's, and
+/// a device-save failure is never cleared by a cloud success.
+#[derive(Default)]
+struct SyncErrorState {
+    cloud: HashMap<SyncErrorTarget, TrackedSyncError>,
+    device: HashMap<SyncErrorTarget, TrackedSyncError>,
+    next_seq: u64,
+}
+
+static LAST_SYNC_ERROR: OnceLock<Mutex<SyncErrorState>> = OnceLock::new();
+
+impl SyncErrorState {
+    fn errors(&self) -> impl Iterator<Item = (SyncErrorKind, &TrackedSyncError)> {
+        self.cloud
+            .values()
+            .map(|error| (SyncErrorKind::Cloud, error))
+            .chain(
+                self.device
+                    .values()
+                    .map(|error| (SyncErrorKind::Device, error)),
+            )
+    }
+
+    /// The error to show for `target`: the most recently recorded error
+    /// belonging to it, or empty. Errors for other targets stay hidden
+    /// until their profile is targeted again.
+    fn visible_for(&self, target: &SyncErrorTarget) -> String {
+        self.errors()
+            .filter(|(_, error)| &error.target == target)
+            .max_by_key(|(_, error)| error.seq)
+            .map_or_else(String::new, |(_, error)| error.message.clone())
+    }
+
+    /// The failure Retry should act on: the latest error for the profile
+    /// currently being viewed, falling back to the latest recorded error
+    /// overall (a banner can be clicked just before a target switch
+    /// hides it). Never a profile other than the one that failed.
+    fn retry_candidate(
+        &self,
+        current: &SyncErrorTarget,
+    ) -> Option<(SyncErrorKind, SyncErrorTarget)> {
+        let mut matching: Option<(u64, SyncErrorKind, SyncErrorTarget)> = None;
+        let mut overall: Option<(u64, SyncErrorKind, SyncErrorTarget)> = None;
+        for (kind, error) in self.errors() {
+            let candidate = (error.seq, kind, error.target.clone());
+            if overall.as_ref().is_none_or(|best| candidate.0 > best.0) {
+                overall = Some(candidate.clone());
+            }
+            if &error.target == current && matching.as_ref().is_none_or(|best| candidate.0 > best.0)
+            {
+                matching = Some(candidate);
+            }
+        }
+        matching.or(overall).map(|(_, kind, target)| (kind, target))
+    }
+
+    fn record(
+        &mut self,
+        kind: SyncErrorKind,
+        message: String,
+        target: SyncErrorTarget,
+    ) -> TrackedSyncError {
+        self.next_seq += 1;
+        let error = TrackedSyncError {
+            message,
+            target,
+            seq: self.next_seq,
+        };
+        match kind {
+            SyncErrorKind::Cloud => {
+                self.cloud.insert(error.target.clone(), error.clone());
+            }
+            SyncErrorKind::Device => {
+                self.device.insert(error.target.clone(), error.clone());
+            }
+        }
+        error
+    }
+}
+
+fn lock_sync_error_state() -> std::sync::MutexGuard<'static, SyncErrorState> {
+    LAST_SYNC_ERROR
+        .get_or_init(|| Mutex::new(SyncErrorState::default()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Clears the projection fingerprint (and any recorded sync errors) so the
 /// next projection emits afresh. Call on profile switches and logout, where
-/// identical-looking settings belong to a different profile.
-pub fn clear_sync_state() {
+/// identical-looking settings belong to a different profile. Returns
+/// whether a sync error was recorded.
+pub fn clear_sync_state() -> bool {
+    SYNC_STATE_EPOCH.fetch_add(1, Ordering::AcqRel);
     if let Some(state) = LAST_SYNC_STATE.get() {
         *state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
-    clear_sync_error();
+    let mut guard = lock_sync_error_state();
+    let had_error = !guard.cloud.is_empty() || !guard.device.is_empty();
+    *guard = SyncErrorState::default();
+    had_error
 }
 
-/// Records a sync error message, returning whether it changed.
-pub fn note_sync_error(message: String) -> bool {
-    let state = LAST_SYNC_ERROR.get_or_init(|| Mutex::new(None));
-    let mut guard = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let changed = guard.as_ref() != Some(&message);
-    *guard = Some(message);
-    changed
+/// Normalizes an edit target against the model: the active profile (or
+/// its own id) resolves to the `None` sentinel, any other profile keeps
+/// its id.
+#[must_use]
+pub fn effective_error_target(model: &AppModel, target: Option<&str>) -> SyncErrorTarget {
+    target
+        .filter(|id| is_other_target(model, id))
+        .map(str::to_owned)
 }
 
-/// Clears any recorded sync error, returning whether one was present.
-pub fn clear_sync_error() -> bool {
-    let Some(state) = LAST_SYNC_ERROR.get() else {
-        return false;
-    };
-    let mut guard = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.take().is_some()
+/// Records a failed cloud push for `error_target` and returns the error
+/// now visible for `current_target`. Every call is a new failed attempt,
+/// so the visible message is returned even when it repeats the previous
+/// one: the frontend suppresses it while the banner is up, and a failure
+/// after the user dismissed the banner re-emits instead of being
+/// swallowed by a message-text comparison.
+pub fn record_cloud_sync_error(
+    message: String,
+    error_target: SyncErrorTarget,
+    current_target: &SyncErrorTarget,
+) -> String {
+    let mut guard = lock_sync_error_state();
+    guard.record(SyncErrorKind::Cloud, message, error_target);
+    guard.visible_for(current_target)
+}
+
+/// Records a failed on-device bucket save (always the active profile's
+/// bucket) and returns the error now visible for `current_target`; see
+/// [`record_cloud_sync_error`] for the per-attempt emission rule.
+pub fn record_device_sync_error(message: String, current_target: &SyncErrorTarget) -> String {
+    let mut guard = lock_sync_error_state();
+    guard.record(SyncErrorKind::Device, message, None);
+    guard.visible_for(current_target)
+}
+
+/// Clears the cloud error for `current_target` after a successful cloud
+/// push, returning the error now visible (a device error for the same
+/// profile can remain). Returns `None` when no cloud error belonged to
+/// that target, so a push for one profile never clears another's error.
+pub fn clear_cloud_sync_error(current_target: &SyncErrorTarget) -> Option<String> {
+    let mut guard = lock_sync_error_state();
+    guard.cloud.remove(current_target)?;
+    Some(guard.visible_for(current_target))
+}
+
+/// Clears the device-save error after a successful storage push,
+/// returning the error now visible (a cloud error for the same profile
+/// can remain). Returns `None` when no device error was recorded.
+pub fn clear_device_sync_error(current_target: &SyncErrorTarget) -> Option<String> {
+    let mut guard = lock_sync_error_state();
+    // Device saves only ever belong to the active profile.
+    guard.device.remove(&None)?;
+    Some(guard.visible_for(current_target))
+}
+
+/// The error currently visible for `target` (empty when none), used to
+/// hide one profile's error while another is targeted and restore it on
+/// return.
+#[must_use]
+pub fn visible_sync_error(target: &SyncErrorTarget) -> String {
+    lock_sync_error_state().visible_for(target)
 }
 
 /// Whether `profile` may edit content settings, mirroring upstream's gate:
@@ -127,12 +293,26 @@ pub fn state_fingerprint(
     addons: &[Descriptor],
     customize_allowed: bool,
     authenticated: bool,
+    profile_id: &str,
 ) -> SyncFingerprint {
     let mut fingerprint = Fingerprint::new();
     fingerprint.bool(customize_allowed);
     fingerprint.bool(authenticated);
+    fingerprint.u64(SYNC_STATE_EPOCH.load(Ordering::Acquire));
+    // A profile switch must re-project even when the new profile's
+    // addons and bucket happen to fingerprint identically to the old
+    // one's: the snapshot belongs to a different identity.
+    fingerprint.str(profile_id);
     for addon in addons {
         fingerprint.str(addon.transport_url.as_str());
+        // Manifest renames change the titles projected into the editor
+        // (and onto Board/Search) without touching any key identity.
+        fingerprint.str(&addon.manifest.name);
+        for catalog in &addon.manifest.catalogs {
+            fingerprint.str(&catalog.id);
+            fingerprint.str(&catalog.r#type);
+            fingerprint.optional_str(catalog.name.as_deref());
+        }
     }
     let mut items: Vec<(&ContentSettingsKey, &ContentSettings)> =
         content_settings.items.iter().collect();
@@ -187,10 +367,11 @@ pub fn build_sync(
                 let Some(catalog) = addon.manifest.find_catalog(id, r#type) else {
                     continue;
                 };
-                let default = catalog
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| addon.manifest.name.clone());
+                // Mirror the Board/Search projection fallback in
+                // `catalog_effective_titles`: an unnamed catalog defaults
+                // to its id, not the addon name (the addon name remains
+                // the Streams default below).
+                let default = catalog.name.clone().unwrap_or_else(|| id.clone());
                 (r#type.clone(), id.clone(), default)
             }
             _ => (String::new(), String::new(), addon.manifest.name.clone()),
@@ -379,11 +560,17 @@ pub fn snapshot_for_sync(
 #[must_use]
 pub fn target_state_fingerprint(model: &AppModel, target_id: &str) -> SyncFingerprint {
     let snapshot = snapshot_for_sync(model, Some(target_id));
+    let active_profile_id = model
+        .ctx
+        .profile
+        .uid()
+        .map_or_else(String::new, |uid| uid.0);
     let inner = state_fingerprint(
         &snapshot.bucket,
         &snapshot.addons,
         snapshot.customize_allowed,
         snapshot.authenticated,
+        &active_profile_id,
     );
     let mut fingerprint = Fingerprint::new();
     fingerprint.str(target_id);
@@ -403,18 +590,74 @@ pub fn sync_from_runtime(
         .model()
         .ok()
         .map(|model| snapshot_for_sync(&model, target.as_deref()));
-    if let Some(snapshot) = snapshot
-        && let Some(view) = build_sync(
+    if let Some(snapshot) = snapshot {
+        // Show only the targeted profile's sync error: switching target
+        // hides another profile's failure and returning restores it.
+        let target_key = if snapshot.target_profile_id.is_empty() {
+            None
+        } else {
+            Some(snapshot.target_profile_id.clone())
+        };
+        ui.emit(UiEvent::ContentSettingsSyncError(visible_sync_error(
+            &target_key,
+        )));
+        if let Some(view) = build_sync(
             &snapshot.addons,
             &snapshot.bucket,
             snapshot.customize_allowed,
             snapshot.authenticated,
             &snapshot.target_profile_id,
             &snapshot.target_profile_name,
-        )
-    {
-        ui.emit(UiEvent::ContentSettingsSynced(view));
+        ) {
+            ui.emit(UiEvent::ContentSettingsSynced(view));
+        }
     }
+}
+
+/// Resolves an opaque key string back to the typed key a bucket issued it
+/// from, by exact reproduction of its `Display` form.
+///
+/// The upstream `FromStr` splits on `|` and silently drops trailing
+/// segments, so a catalog id (or type) containing `|` would resolve to a
+/// truncated — possibly different — key. Matching the full issued string
+/// preserves such ids, while a string reproduced by two distinct keys
+/// (possible when `|` appears in a type or id) is ambiguous and rejected
+/// rather than applied to an arbitrary row.
+fn resolve_issued_key<'a>(
+    items: &'a HashMap<ContentSettingsKey, ContentSettings>,
+    key: &str,
+) -> Option<&'a ContentSettingsKey> {
+    let mut matches = items
+        .keys()
+        .filter(|candidate| candidate.to_string() == key);
+    let resolved = matches.next()?;
+    if matches.next().is_some() {
+        tracing::warn!("ignoring ambiguous content settings key");
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Picks the entry whose re-dispatch retries the on-device bucket write:
+/// upstream writes the bucket to storage only as an effect of a content
+/// mutation (`ContentSettingsChanged`), and exposes no standalone
+/// push-to-storage action. Re-dispatching the first entry at its current
+/// normalized position leaves the ordering unchanged while re-running
+/// that write (and the cloud push). Returns `None` for an empty bucket.
+fn device_retry_touch(bucket: &ContentSettingsBucket) -> Option<(ContentSettingsKey, usize)> {
+    let mut entries: Vec<(&ContentSettingsKey, &ContentSettings)> = bucket.items.iter().collect();
+    entries.sort_by(|(a_key, a), (b_key, b)| {
+        group_order(&a.group)
+            .cmp(&group_order(&b.group))
+            .then_with(|| a.position.cmp(&b.position))
+            .then_with(|| a_key.to_string().cmp(&b_key.to_string()))
+    });
+    let &(key, settings) = entries.first()?;
+    let position = entries
+        .iter()
+        .filter(|(_, item)| item.group == settings.group)
+        .position(|(candidate, _)| *candidate == key)?;
+    Some((key.clone(), position))
 }
 
 /// Controller for catalog and stream-addon customization of the active
@@ -553,32 +796,59 @@ impl ContentSettingsController {
         }
     }
 
-    /// Re-pushes the full bucket to the cloud API for manual recovery after
-    /// a failed automatic push. In sub-profile mode this re-saves that
-    /// profile's current weights (upstream has no separate push action
-    /// for non-active profiles).
+    /// Retries whichever sync failed: a cloud push is re-sent for the
+    /// profile whose save originally failed (never whichever profile is
+    /// targeted now), and a failed on-device save re-runs the local
+    /// write. When the failed profile is no longer available nothing is
+    /// dispatched — in particular not a push of the active bucket.
     pub fn retry_sync(&self) {
-        let target_weights = self.runtime.model().ok().and_then(|model| {
-            let target_id = self.ui_state.content_settings_edit_target()?;
-            if !is_other_target(&model, &target_id) {
-                return None;
+        let Ok(model) = self.runtime.model() else {
+            return;
+        };
+        let current = effective_error_target(
+            &model,
+            self.ui_state.content_settings_edit_target().as_deref(),
+        );
+        let candidate = lock_sync_error_state().retry_candidate(&current);
+        match candidate {
+            Some((SyncErrorKind::Cloud, Some(target_id))) => {
+                let weights = model
+                    .profiles_manager
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id.0 == target_id)
+                    .and_then(|profile| profile.content_settings.as_ref())
+                    .map(ContentSettingsBucket::to_catalog_weights);
+                drop(model);
+                match weights {
+                    Some(catalog_weights) => {
+                        self.dispatch_for_profile(
+                            ActionProfilesManager::UpdateContentSettingsForProfile {
+                                profile_id: UserId(target_id),
+                                catalog_weights,
+                            },
+                        );
+                    }
+                    None => {
+                        tracing::warn!(
+                            profile_id = target_id,
+                            "not retrying content settings sync: failed profile is unavailable"
+                        );
+                    }
+                }
             }
-            model
-                .profiles_manager
-                .profiles
-                .iter()
-                .find(|profile| profile.id.0 == target_id)
-                .and_then(|profile| profile.content_settings.as_ref())
-                .map(|bucket| (UserId(target_id), bucket.to_catalog_weights()))
-        });
-        match target_weights {
-            Some((profile_id, catalog_weights)) => {
-                self.dispatch_for_profile(ActionProfilesManager::UpdateContentSettingsForProfile {
-                    profile_id,
-                    catalog_weights,
-                });
+            Some((SyncErrorKind::Cloud, None)) => {
+                drop(model);
+                self.dispatch(ActionCtx::PushContentSettingsToAPI);
             }
-            None => self.dispatch(ActionCtx::PushContentSettingsToAPI),
+            Some((SyncErrorKind::Device, _)) => {
+                let touch = device_retry_touch(&model.ctx.content_settings);
+                drop(model);
+                if let Some((key, position)) = touch {
+                    self.dispatch(ActionCtx::UpdateContentPosition { key, position });
+                }
+            }
+            None => {}
         }
     }
 
@@ -596,22 +866,16 @@ impl ContentSettingsController {
         });
     }
 
-    /// Parses the opaque key string and confirms the edit target (active
-    /// profile, or the targeted sub-profile) is entitled and still carries
-    /// that entry. Returns the parsed key, the stored settings, the
-    /// entry's group size for bounds checks, and the target profile id
-    /// (`None` for the active profile).
+    /// Resolves the opaque key string against the edit target's bucket
+    /// (active profile, or the targeted sub-profile), confirming the
+    /// target is entitled and still carries that entry. Returns the
+    /// issued key, the stored settings, the entry's group size for
+    /// bounds checks, and the target profile id (`None` for the active
+    /// profile).
     fn validated_item(
         &self,
         key: &str,
     ) -> Option<(ContentSettingsKey, ContentSettings, usize, Option<UserId>)> {
-        let parsed = match ContentSettingsKey::from_str(key) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                tracing::warn!(%error, "ignoring malformed content settings key");
-                return None;
-            }
-        };
         let model = self.runtime.model().ok()?;
         if !can_customize(&model.ctx.profile) {
             tracing::debug!("ignoring content settings edit for a non-entitled profile");
@@ -633,15 +897,17 @@ impl ContentSettingsController {
                 tracing::debug!("ignoring edit for a sub-profile whose addons are not fetched");
                 return None;
             }
-            let item = bucket.items.get(&parsed)?.clone();
+            let resolved = resolve_issued_key(&bucket.items, key)?.clone();
+            let item = bucket.items.get(&resolved)?.clone();
             let group_len = bucket
                 .items
                 .values()
                 .filter(|settings| settings.group == item.group)
                 .count();
-            return Some((parsed, item, group_len, Some(UserId(target_id))));
+            return Some((resolved, item, group_len, Some(UserId(target_id))));
         }
-        let item = model.ctx.content_settings.items.get(&parsed)?.clone();
+        let resolved = resolve_issued_key(&model.ctx.content_settings.items, key)?.clone();
+        let item = model.ctx.content_settings.items.get(&resolved)?.clone();
         let group_len = model
             .ctx
             .content_settings
@@ -649,7 +915,7 @@ impl ContentSettingsController {
             .values()
             .filter(|settings| settings.group == item.group)
             .count();
-        Some((parsed, item, group_len, None))
+        Some((resolved, item, group_len, None))
     }
 }
 
@@ -782,7 +1048,194 @@ mod tests {
     }
 
     #[test]
+    fn state_fingerprint_distinguishes_profile_and_manifest_names() {
+        // Holding the lock keeps concurrent tests' clear_sync_state()
+        // epoch bumps from changing fingerprints mid-sequence.
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let addon = addon_descriptor(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([{"id": "top", "type": "movie", "name": "Top Movies"}]),
+        );
+        let bucket = bucket_with(vec![catalog_item(
+            ContentSettingsGroup::Board,
+            0,
+            false,
+            None,
+        )]);
+        let fingerprint = |profile_id: &str, addons: &[Descriptor]| {
+            state_fingerprint(&bucket, addons, true, true, profile_id)
+        };
+
+        assert_eq!(
+            fingerprint("user-1", std::slice::from_ref(&addon)),
+            fingerprint("user-1", std::slice::from_ref(&addon)),
+            "identical inputs deduplicate within a profile"
+        );
+        assert_ne!(
+            fingerprint("user-1", std::slice::from_ref(&addon)),
+            fingerprint("user-2", std::slice::from_ref(&addon)),
+            "a profile switch re-projects even for identical addons and bucket"
+        );
+        let renamed_addon = addon_descriptor(
+            "https://addon-a.example/manifest.json",
+            "Addon Renamed",
+            serde_json::json!([{"id": "top", "type": "movie", "name": "Top Movies"}]),
+        );
+        assert_ne!(
+            fingerprint("user-1", std::slice::from_ref(&addon)),
+            fingerprint("user-1", std::slice::from_ref(&renamed_addon)),
+            "an addon rename re-projects"
+        );
+        let renamed_catalog = addon_descriptor(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([{"id": "top", "type": "movie", "name": "Other Movies"}]),
+        );
+        assert_ne!(
+            fingerprint("user-1", std::slice::from_ref(&addon)),
+            fingerprint("user-1", std::slice::from_ref(&renamed_catalog)),
+            "a catalog rename re-projects even though its id is unchanged"
+        );
+
+        let before_reset = fingerprint("user-1", std::slice::from_ref(&addon));
+        clear_sync_state();
+        assert_ne!(
+            before_reset,
+            fingerprint("user-1", std::slice::from_ref(&addon)),
+            "identity cleanup invalidates the loop fingerprint for a fresh projection"
+        );
+    }
+
+    #[test]
+    fn build_sync_unnamed_catalog_defaults_to_catalog_id() {
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_sync_state();
+        let addon = addon_descriptor(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([{"id": "top", "type": "movie"}]),
+        );
+        let key = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &addon,
+            &addon.manifest.catalogs[0],
+        ));
+        let bucket = bucket_with(vec![(
+            key,
+            ContentSettings {
+                group: ContentSettingsGroup::Board,
+                position: 0,
+                hidden: false,
+                title: None,
+            },
+        )]);
+        let view = build_sync(std::slice::from_ref(&addon), &bucket, true, true, "", "")
+            .expect("projection emits");
+        assert_eq!(
+            view.items[0].default_title, "top",
+            "unnamed catalog defaults to its id, matching Board/Search titles"
+        );
+        assert_eq!(view.items[0].effective_title, "top");
+    }
+
+    #[test]
+    fn pipe_in_catalog_id_resolves_exactly_and_ambiguity_is_rejected() {
+        let addon = crate::models::fixture_addon(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([{"id": "a|b", "type": "movie", "name": "Pipe"}]),
+        );
+        let pipe_key = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &addon,
+            &addon.manifest.catalogs[0],
+        ));
+        let settings = |title: Option<&str>| ContentSettings {
+            group: ContentSettingsGroup::Board,
+            position: 0,
+            hidden: false,
+            title: title.map(str::to_owned),
+        };
+        let mut profile = entitled_profile(true);
+        profile.addons = vec![addon.clone()];
+        let (runtime, controller) = runtime_controller(
+            profile,
+            bucket_with(vec![(pipe_key.clone(), settings(None))]),
+        );
+
+        // The issued string for this key has five `|`-separated segments;
+        // lossy upstream parsing would look up id `a` and miss the entry.
+        controller.set_title(&pipe_key.to_string(), "Renamed");
+        let bucket = wait_for_bucket(&runtime, |bucket| {
+            bucket
+                .items
+                .get(&pipe_key)
+                .is_some_and(|item| item.title.as_deref() == Some("Renamed"))
+        });
+        assert_eq!(
+            bucket
+                .items
+                .get(&pipe_key)
+                .and_then(|item| item.title.as_deref()),
+            Some("Renamed"),
+            "pipe-bearing catalog id resolves to its own row"
+        );
+
+        // A second key whose issued string collides with the first
+        // (`movie|a` + `b` vs `movie` + `a|b`) makes the string ambiguous:
+        // the edit must be rejected instead of landing on either row.
+        let colliding_key = ContentSettingsKey {
+            group: ContentSettingsGroup::Board,
+            transport_url: addon.transport_url.clone(),
+            r#type: Some("movie|a".to_owned()),
+            id: Some("b".to_owned()),
+        };
+        assert_eq!(colliding_key.to_string(), pipe_key.to_string());
+        let mut profile = entitled_profile(true);
+        profile.addons = vec![addon];
+        let (runtime, controller) = runtime_controller(
+            profile,
+            bucket_with(vec![
+                (pipe_key.clone(), settings(None)),
+                (colliding_key.clone(), settings(None)),
+            ]),
+        );
+        controller.set_title(&pipe_key.to_string(), "Nope");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let bucket = runtime
+            .model()
+            .expect("runtime model readable")
+            .ctx
+            .content_settings
+            .clone();
+        assert_eq!(
+            bucket
+                .items
+                .get(&pipe_key)
+                .and_then(|item| item.title.clone()),
+            None,
+            "ambiguous key does not edit the pipe-id row"
+        );
+        assert_eq!(
+            bucket
+                .items
+                .get(&colliding_key)
+                .and_then(|item| item.title.clone()),
+            None,
+            "ambiguous key does not edit the colliding row"
+        );
+    }
+
+    #[test]
     fn build_sync_projects_groups_titles_counts_and_drops_orphans() {
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         clear_sync_state();
         let addon = addon_descriptor(
             "https://addon-a.example/manifest.json",
@@ -871,6 +1324,9 @@ mod tests {
 
     #[test]
     fn build_sync_guest_projection_is_not_customizable() {
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         clear_sync_state();
         let view = build_sync(&[], &ContentSettingsBucket::default(), false, false, "", "")
             .expect("guest projection emits");
@@ -881,13 +1337,17 @@ mod tests {
 
     #[test]
     fn clear_sync_state_resets_projection_and_error() {
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Profile-switch reset: a recorded error is dropped and the next
         // projection emits again instead of deduplicating against the
         // previous profile's fingerprint.
         clear_sync_state();
-        note_sync_error("stale".to_owned());
-        clear_sync_state();
-        assert!(!clear_sync_error(), "reset drops the recorded error");
+        record_cloud_sync_error("stale".to_owned(), None, &None);
+        assert!(clear_sync_state(), "reset reports the recorded error");
+        assert_eq!(visible_sync_error(&None), "", "reset drops recorded errors");
+        assert!(!clear_sync_state(), "second reset finds nothing");
         let view = build_sync(&[], &ContentSettingsBucket::default(), false, false, "", "");
         assert!(view.is_some(), "projection re-emits after reset");
     }
@@ -979,6 +1439,9 @@ mod tests {
         reason = "one runtime sequence covers all three groups plus the logout path"
     )]
     fn runtime_mutations_apply_across_groups_and_logout_disables() {
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let addon = crate::models::fixture_addon(
             "https://addon-a.example/manifest.json",
             "Addon A",
@@ -1355,6 +1818,9 @@ mod tests {
     fn runtime_subprofile_edits_apply_without_touching_active() {
         use stremio_core::types::profile::UserProfile;
 
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let master_addon = crate::models::fixture_addon(
             "https://addon-master.example/manifest.json",
             "Master Addon",
@@ -1561,6 +2027,9 @@ mod tests {
     fn subprofile_edits_rejected_for_non_master_accounts() {
         use stremio_core::types::profile::UserProfile;
 
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sub_addon = crate::models::fixture_addon(
             "https://addon-sub.example/manifest.json",
             "Sub Addon",
@@ -1622,14 +2091,163 @@ mod tests {
     }
 
     #[test]
-    fn sync_error_state_tracks_and_clears() {
+    fn sync_error_state_separates_kinds_targets_and_attempts() {
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         clear_sync_state();
-        assert!(note_sync_error("boom".to_owned()));
-        assert!(
-            !note_sync_error("boom".to_owned()),
-            "identical error is not a change"
+        let sub = Some("sub-1".to_owned());
+
+        // Device and cloud failures are tracked separately: a cloud
+        // success clears only the cloud slot, leaving the device error
+        // (still unsaved locally) visible.
+        assert_eq!(
+            record_device_sync_error("device boom".to_owned(), &None),
+            "device boom"
         );
-        assert!(clear_sync_error());
-        assert!(!clear_sync_error(), "second clear finds nothing");
+        assert_eq!(
+            record_cloud_sync_error("cloud boom".to_owned(), None, &None),
+            "cloud boom",
+            "the newest failure for the target is visible"
+        );
+        assert_eq!(
+            clear_cloud_sync_error(&None),
+            Some("device boom".to_owned()),
+            "cloud success does not clear the device-save error"
+        );
+        assert_eq!(clear_cloud_sync_error(&None), None);
+
+        // Deduplication is by attempt, not message text: recording the
+        // same failure again returns it again, so a failure after the
+        // user dismissed the banner is emitted instead of swallowed.
+        assert_eq!(
+            record_cloud_sync_error("cloud boom".to_owned(), None, &None),
+            "cloud boom"
+        );
+        assert_eq!(
+            record_cloud_sync_error("cloud boom".to_owned(), None, &None),
+            "cloud boom"
+        );
+
+        // Errors are bound to their profile: a sub-profile failure is
+        // hidden while the active profile is targeted, and a cloud
+        // success for the active profile does not clear it.
+        assert_eq!(
+            record_cloud_sync_error("sub boom".to_owned(), sub.clone(), &sub),
+            "sub boom"
+        );
+        assert_eq!(
+            visible_sync_error(&None),
+            "cloud boom",
+            "sub-profile error stays hidden on the active profile without overwriting its own"
+        );
+        assert_eq!(visible_sync_error(&sub), "sub boom");
+        assert_eq!(
+            clear_cloud_sync_error(&None),
+            Some("device boom".to_owned()),
+            "clearing the active cloud error reveals its device error"
+        );
+        assert_eq!(
+            visible_sync_error(&sub),
+            "sub boom",
+            "active-profile success does not clear the sub-profile error"
+        );
+
+        // Retry candidate selection: the latest failure for the viewed
+        // profile wins; with none for it, the latest failure overall is
+        // the bound target (never a substitute profile).
+        let mut state = SyncErrorState::default();
+        state.cloud.insert(
+            sub.clone(),
+            TrackedSyncError {
+                message: "sub cloud".to_owned(),
+                target: sub.clone(),
+                seq: 1,
+            },
+        );
+        state.device.insert(
+            None,
+            TrackedSyncError {
+                message: "active device".to_owned(),
+                target: None,
+                seq: 2,
+            },
+        );
+        assert_eq!(
+            state.retry_candidate(&sub),
+            Some((SyncErrorKind::Cloud, sub.clone())),
+            "retry for the viewed sub-profile targets its cloud failure"
+        );
+        assert_eq!(
+            state.retry_candidate(&None),
+            Some((SyncErrorKind::Device, None)),
+            "retry for the active profile targets its device failure"
+        );
+        assert_eq!(
+            state.retry_candidate(&Some("other-9".to_owned())),
+            Some((SyncErrorKind::Device, None)),
+            "with no failure for the viewed profile, retry binds to the latest failed profile"
+        );
+
+        assert!(clear_sync_state());
+        assert_eq!(visible_sync_error(&None), "");
+        assert_eq!(visible_sync_error(&sub), "");
+        assert!(!clear_sync_state());
+    }
+
+    #[test]
+    fn device_retry_redispatches_entry_to_rewrite_local_bucket() {
+        let _sync_guard = SYNC_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let addon = crate::models::fixture_addon(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([
+                {"id": "top", "type": "movie", "name": "Top Movies"},
+                {"id": "shows", "type": "series", "name": "Shows"},
+            ]),
+        );
+        let top_key = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &addon,
+            &addon.manifest.catalogs[0],
+        ));
+        let shows_key = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &addon,
+            &addon.manifest.catalogs[1],
+        ));
+        // Non-contiguous stored positions: the retry touch re-dispatches
+        // the first entry at its normalized index, which upstream
+        // renormalizes to [0, 1] while re-running the storage write.
+        let settings = |position: usize| ContentSettings {
+            group: ContentSettingsGroup::Board,
+            position,
+            hidden: false,
+            title: None,
+        };
+        let bucket = bucket_with(vec![
+            (top_key.clone(), settings(5)),
+            (shows_key.clone(), settings(9)),
+        ]);
+        let mut profile = entitled_profile(true);
+        profile.addons = vec![addon];
+        let (runtime, controller) = runtime_controller(profile, bucket);
+
+        record_device_sync_error("device boom".to_owned(), &None);
+        controller.retry_sync();
+
+        let bucket = wait_for_bucket(&runtime, |bucket| {
+            group_positions(bucket, &ContentSettingsGroup::Board)
+                .iter()
+                .map(|(_, position, _, _)| *position)
+                .collect::<Vec<_>>()
+                == [0, 1]
+        });
+        let board = group_positions(&bucket, &ContentSettingsGroup::Board);
+        assert_eq!(board[0].0, top_key.to_string(), "order unchanged");
+        assert_eq!(board[1].0, shows_key.to_string(), "order unchanged");
+        clear_sync_state();
     }
 }

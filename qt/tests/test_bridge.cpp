@@ -809,6 +809,30 @@ private slots:
                  QStringLiteral("Board|https://addon-a.example/manifest.json|series|shows"));
         QVERIFY(!model->data(model->index(2), stremio::qt::ContentSettingsModel::CanMoveDownRole).toBool());
 
+        // Growing the list notifies the previous last row, whose
+        // canMoveDown role flips, and an identical re-emit stays silent.
+        const int changesBeforeGrowth = changedSpy.count();
+        stremio::qt::ContentSettingsSyncState grown = reordered;
+        grown.items.insert(3, makeItem(QStringLiteral("Board|https://addon-a.example/manifest.json|movie|extra"),
+                                       QStringLiteral("Board"), 3, true, QString(), QStringLiteral("Extra Movies"),
+                                       QStringLiteral("Addon A"), QStringLiteral("movie"), QStringLiteral("extra")));
+        grown.boardTotal = 4;
+        grown.boardVisible = 3;
+        emit bridge.contentSettingsSynced(grown);
+        QCOMPARE(model->count(), 4);
+        bool previousLastNotified = false;
+        for (int i = changesBeforeGrowth; i < changedSpy.count(); ++i) {
+            const QModelIndex changedIndex = changedSpy.at(i).at(0).value<QModelIndex>();
+            if (changedIndex.row() == 2) {
+                previousLastNotified = true;
+            }
+        }
+        QVERIFY(previousLastNotified);
+        QVERIFY(model->data(model->index(2), stremio::qt::ContentSettingsModel::CanMoveDownRole).toBool());
+        const int changesAfterGrowth = changedSpy.count();
+        emit bridge.contentSettingsSynced(grown);
+        QCOMPARE(changedSpy.count(), changesAfterGrowth);
+
         // Mutation invokables dispatch through the bridge (forced in tests).
         const QString firstKey = model->data(model->index(0), stremio::qt::ContentSettingsModel::KeyRole).toString();
         controller.moveItemDown(firstKey);
@@ -938,6 +962,10 @@ private slots:
         emit bridge->contentSettingsSynced(state);
         QVERIFY(controller->canCustomize());
 
+        // A query restored in the controller before the pane is created
+        // must seed the pane's search field, matching the filtered list.
+        controller->setSearchQuery(QStringLiteral("shows"));
+
         QQuickWindow window;
         window.resize(1280, 800);
         QQmlComponent component(&engine, QUrl(QStringLiteral("qrc:/qt/qml/Stremio/CatalogCustomizationDialog.qml")));
@@ -955,15 +983,22 @@ private slots:
         QCOMPARE(controller->targetProfileName(), QStringLiteral("Kids"));
         QTRY_VERIFY(dialog->property("opened").toBool());
 
-        // The pane lists both Board rows through the incremental model.
-        bool listsTwoItems = false;
+        // The pane lists the one Board row matching the restored query
+        // through the incremental model, and its search field shows it.
+        bool listsOneItem = false;
+        bool searchFieldShowsQuery = false;
         for (QObject* child : dialog->findChildren<QObject*>()) {
             if (QString::fromLatin1(child->metaObject()->className()).contains(QStringLiteral("ListView")) &&
-                child->property("count").toInt() == 2) {
-                listsTwoItems = true;
+                child->property("count").toInt() == 1) {
+                listsOneItem = true;
+            }
+            if (child->property("placeholderText").toString() == QStringLiteral("Search catalogs") &&
+                child->property("text").toString() == QStringLiteral("shows")) {
+                searchFieldShowsQuery = true;
             }
         }
-        QVERIFY(listsTwoItems);
+        QVERIFY(listsOneItem);
+        QVERIFY(searchFieldShowsQuery);
 
         controller->close();
         QVERIFY(!controller->dialogOpen());
