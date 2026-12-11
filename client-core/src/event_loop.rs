@@ -834,12 +834,29 @@ pub fn start_event_loop(
                             last_profiles_snapshot = Some(snapshot.clone());
                             ui.emit(UiEvent::CloudProfilesUpdated(snapshot.clone()));
                         }
+                        // Cold-start idle lock: a persisted last-activity
+                        // older than the timeout (app closed past the
+                        // window) locks on this first eligible snapshot.
+                        // Fresh logins stamp activity on authentication,
+                        // so this cannot fire for a just-signed-in user.
+                        ui_state.note_profile_activity(snapshot.profile_lock_last_activity_ms);
+                        if snapshot.idle_lock_eligible
+                            && !ui_state.profile_picker_locked()
+                            && models::profiles_manager::idle_lock_expired(
+                                models::profiles_manager::now_ms(),
+                                snapshot.profile_lock_timeout_ms,
+                                ui_state.profile_lock_last_activity_ms(),
+                            )
+                        {
+                            models::profiles_manager::lock_profile_idle(&runtime, &ui, &ui_state);
+                        }
                         if !profiles_picker_checked {
                             profiles_picker_checked = true;
                             if snapshot.profiles.len() > 1 {
                                 ui_state.set_profile_picker_open(true);
                                 ui.emit(UiEvent::ProfilePickerState {
                                     open: true,
+                                    locked: ui_state.profile_picker_locked(),
                                     error: String::new(),
                                 });
                             }
@@ -1377,8 +1394,17 @@ fn handle_core_event(
             let transition = navigation.dispatch(NavigationIntent::SelectTab(Tab::Board));
             ui.emit(UiEvent::NavigationChanged(transition.after));
             ui_state.set_profile_picker_open(false);
+            // A completed switch is also the PIN-verified unlock path.
+            ui_state.set_profile_picker_locked(false);
+            models::profiles_manager::record_profile_activity(
+                runtime,
+                ui_state,
+                models::profiles_manager::now_ms(),
+                true,
+            );
             ui.emit(UiEvent::ProfilePickerState {
                 open: false,
+                locked: false,
                 error: String::new(),
             });
             ui_state.begin_profile_addons_sync();
@@ -1478,6 +1504,8 @@ fn handle_core_event(
             // (guest) scope from the live identity on every transition.
             spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
             ui_state.set_profile_picker_open(false);
+            ui_state.set_profile_picker_locked(false);
+            models::profiles_manager::clear_profile_lock_activity(runtime, ui_state);
             let _ = ui_state.consume_profile_manager_operation();
             if ui_state.take_pending_sync() {
                 crate::app_session::dispatch_sync_now_actions(runtime, ui_state);
@@ -1506,10 +1534,19 @@ fn handle_core_event(
                             .profiles
                             .len()
                     });
+                    // Fresh sign-in starts a full idle window, unlocked.
+                    ui_state.set_profile_picker_locked(false);
+                    models::profiles_manager::record_profile_activity(
+                        runtime,
+                        ui_state,
+                        models::profiles_manager::now_ms(),
+                        true,
+                    );
                     if profile_count > 1 {
                         ui_state.set_profile_picker_open(true);
                         ui.emit(UiEvent::ProfilePickerState {
                             open: true,
+                            locked: false,
                             error: String::new(),
                         });
                     }
@@ -1524,6 +1561,9 @@ fn handle_core_event(
             }
         }
         Event::UserAccountDeleted { .. } => {
+            ui_state.set_profile_picker_locked(false);
+            ui_state.set_profile_picker_open(false);
+            models::profiles_manager::clear_profile_lock_activity(runtime, ui_state);
             community_addons.reset_for_logout();
             reset_content_settings_sync(ui, ui_state);
             spawn_secure_settings_rebind(ui, live_profile_scope(runtime));

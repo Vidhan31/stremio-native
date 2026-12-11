@@ -752,7 +752,11 @@ pub(crate) fn dispatch_ui_event(
             } => {
                 ffi::on_addon_permissions_changed(receiver, *addons_locked, *can_manage_addons);
             }
-            UiEvent::ProfilePickerState { open, error } => {
+            UiEvent::ProfilePickerState {
+                open,
+                locked: _,
+                error,
+            } => {
                 ffi::on_profile_picker_state(receiver, *open, error);
             }
             UiEvent::ProfileManagerError(message) => {

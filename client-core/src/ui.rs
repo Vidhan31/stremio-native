@@ -387,6 +387,8 @@ pub struct SettingsSyncView {
     pub player_seek_step_seconds: f32,
     pub player_subtitle_size_percent: f32,
     pub player_subtitle_offset_percent: f32,
+    /// Idle auto-lock timeout in milliseconds; `0` means disabled.
+    pub profile_lock_timeout_ms: u32,
 }
 
 /// One user-customizable catalog or stream-addon entry, projected from the
@@ -529,6 +531,16 @@ pub struct CloudProfilesSnapshot {
     pub addons_locked: bool,
     /// The active profile may manage its own add-ons.
     pub can_manage_addons: bool,
+    /// Idle auto-lock timeout in milliseconds; `0` means disabled
+    /// (upstream `None` or `Some(0)`).
+    pub profile_lock_timeout_ms: u32,
+    /// Only the master account may change the auto-lock timeout.
+    pub can_edit_profile_lock_timeout: bool,
+    /// Auto-lock can engage: authenticated, timeout set, and more than
+    /// one profile or at least one PIN-protected profile exists.
+    pub idle_lock_eligible: bool,
+    /// Unix epoch ms of the last persisted profile activity; `0` if none.
+    pub profile_lock_last_activity_ms: i64,
 }
 
 /// Theme / appearance payload emitted by `client-core` customization loaders.
@@ -1161,8 +1173,11 @@ pub enum UiEvent {
         can_manage_addons: bool,
     },
     /// Cloud profile picker visibility and error message changed.
+    /// `locked` is the idle/manual lock: while true the picker cannot be
+    /// dismissed and profile management is unavailable.
     ProfilePickerState {
         open: bool,
+        locked: bool,
         error: String,
     },
     /// Cloud profile manager error or status text changed.

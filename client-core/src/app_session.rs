@@ -1771,6 +1771,15 @@ impl AppSession {
     /// Shuts down updaters, background tasks, MPV, `stream-server`, and Turso checkpoints.
     /// Shuts down background tasks, the embedded server, and checkpoints the database.
     pub fn shutdown(self) -> anyhow::Result<()> {
+        // Flush the latest idle-lock activity once (throttled writes may
+        // lag up to a minute) so a cold restart measures from actual
+        // last activity rather than the last persisted tick.
+        crate::models::profiles_manager::record_profile_activity(
+            &self.runtime,
+            &self.ui_state,
+            crate::models::profiles_manager::now_ms(),
+            true,
+        );
         self.updater.shutdown();
         self.command_task.abort();
         self.event_loop_task.abort();

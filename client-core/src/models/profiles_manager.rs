@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use core_env::DesktopEnv;
 use stremio_core::{
     models::ctx::Ctx,
@@ -18,7 +19,7 @@ use stremio_core::{
         Runtime, RuntimeAction,
         msg::{Action, ActionCtx, ActionLoad, ActionProfilesManager},
     },
-    types::profile::{Profile, User, UserId, UserProfile},
+    types::profile::{Profile, Settings, User, UserId, UserProfile},
 };
 
 use crate::{
@@ -53,21 +54,31 @@ impl ProfilesManagerController {
 
     /// Opens the cloud profiles manager and asks upstream to load the
     /// full `ProfilesManager` state (per-profile add-ons and content
-    /// settings) for the manage view.
+    /// settings) for the manage view. While idle-locked, the picker
+    /// opens in lock mode only: the manage model is not loaded, so no
+    /// management surface exists behind the lock screen.
     pub fn open_profiles_manager(&self) {
-        self.runtime.dispatch(RuntimeAction {
-            field: Some(AppModelField::ProfilesManager),
-            action: Action::Load(ActionLoad::ProfilesManager(None)),
-        });
+        let locked = self.ui_state.profile_picker_locked();
+        if !locked {
+            self.runtime.dispatch(RuntimeAction {
+                field: Some(AppModelField::ProfilesManager),
+                action: Action::Load(ActionLoad::ProfilesManager(None)),
+            });
+        }
         self.ui_state.set_profile_picker_open(true);
         self.ui.emit(UiEvent::ProfilePickerState {
             open: true,
+            locked,
             error: String::new(),
         });
     }
 
     /// Closes the cloud profiles manager, unloading the upstream model.
+    /// Refused while idle-locked: the lock screen cannot be dismissed.
     pub fn close_profiles_manager(&self) {
+        if self.ui_state.profile_picker_locked() {
+            return;
+        }
         self.runtime.dispatch(RuntimeAction {
             field: Some(AppModelField::ProfilesManager),
             action: Action::Unload,
@@ -76,7 +87,71 @@ impl ProfilesManagerController {
         let _ = self.ui_state.consume_profile_manager_operation();
         self.ui.emit(UiEvent::ProfilePickerState {
             open: false,
+            locked: false,
             error: String::new(),
+        });
+    }
+
+    /// Engages the idle/manual profile lock when the account has more
+    /// than one profile or any PIN-protected profile. Works even with
+    /// the auto-lock timeout disabled (manual lock from the UI).
+    pub fn lock_profile(&self) {
+        lock_profile_idle(&self.runtime, &self.ui, &self.ui_state);
+    }
+
+    /// Records user activity for the idle lock, persisting it to
+    /// `Settings::profile_lock_last_activity` (throttled unless forced).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "force selects between throttled and immediate persistence"
+    )]
+    pub fn record_profile_activity(&self, now_ms: i64, force: bool) {
+        record_profile_activity(&self.runtime, &self.ui_state, now_ms, force);
+    }
+
+    /// Changes the device-wide idle auto-lock timeout (master account
+    /// only; upstream reverts the field for sub-profiles). Enabling a
+    /// timeout stamps the current time as last activity so a stale
+    /// timestamp never locks the user immediately.
+    pub fn set_profile_lock_timeout(&self, timeout_ms: u32) {
+        if self.ui_state.profile_picker_locked() {
+            return;
+        }
+        let action = self.runtime.model().ok().and_then(|model| {
+            let auth = model.ctx.profile.auth.as_ref()?;
+            if !auth.user.is_master_account() {
+                return None;
+            }
+            let mut settings = model.ctx.profile.settings.clone();
+            let was_enabled = profile_lock_timeout_ms(&settings) > 0;
+            settings.profile_lock_timeout = Some(timeout_ms);
+            let stamp_now = !was_enabled && timeout_ms > 0;
+            if stamp_now {
+                settings.profile_lock_last_activity = Some(Utc::now());
+            }
+            Some((settings, stamp_now))
+        });
+        let Some((settings, stamp_now)) = action else {
+            if self
+                .runtime
+                .model()
+                .is_ok_and(|model| model.ctx.profile.auth.is_some())
+            {
+                self.ui.emit(UiEvent::ProfileManagerError(
+                    "Only the master account can change auto-lock.".to_owned(),
+                ));
+            }
+            return;
+        };
+        if stamp_now {
+            let now = now_ms();
+            self.ui_state.note_profile_activity(now);
+            self.ui_state.note_profile_lock_persisted(now);
+        }
+        self.ui.emit(UiEvent::ProfileManagerError(String::new()));
+        self.runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::Ctx),
+            action: Action::Ctx(ActionCtx::UpdateSettings(settings)),
         });
     }
 
@@ -86,6 +161,44 @@ impl ProfilesManagerController {
     /// surfaces as an `Event::Error` for `Event::ProfileSwitched` in
     /// the event loop, which keeps the picker open with the error.
     pub fn switch_profile(&self, profile_id: &str, pin: &str) {
+        if self.ui_state.profile_picker_locked()
+            && let Some(plan) = self
+                .runtime
+                .model()
+                .ok()
+                .and_then(|model| plan_locked_selection(&model.ctx.profile, profile_id, pin))
+        {
+            self.ui.emit(UiEvent::ProfileManagerError(String::new()));
+            match plan {
+                ProfileSelectionPlan::LocalUnlock => {
+                    // Already on this profile and it has no PIN: unlock
+                    // locally without an upstream profile switch (which
+                    // would wipe and reload addons/library for nothing).
+                    self.ui_state.set_profile_picker_locked(false);
+                    self.ui_state.set_profile_picker_open(false);
+                    record_profile_activity(&self.runtime, &self.ui_state, now_ms(), true);
+                    self.ui.emit(UiEvent::ProfilePickerState {
+                        open: false,
+                        locked: false,
+                        error: String::new(),
+                    });
+                }
+                ProfileSelectionPlan::Switch { profile_id, pin } => {
+                    self.dispatch_switch_profile(profile_id, pin);
+                }
+                ProfileSelectionPlan::SwitchToMasterById { master_id, pin } => {
+                    // On the master account, `SwitchProfile{None,..}` hits
+                    // upstream's `(master_key=None, None)` arm and fails
+                    // with UserNotLoggedIn. Selecting the master by its
+                    // own id routes through `authenticate_profile` with
+                    // the current master key — the same backend call
+                    // `switch_to_master_account` makes — so the PIN is
+                    // verified server-side.
+                    self.dispatch_switch_profile(Some(master_id), pin);
+                }
+            }
+            return;
+        }
         let profile_id = parse_user_id(profile_id);
         let profile_id = match profile_id {
             Some(candidate) => {
@@ -107,6 +220,10 @@ impl ProfilesManagerController {
         };
         let pin = (!pin.is_empty()).then(|| pin.to_owned());
         self.ui.emit(UiEvent::ProfileManagerError(String::new()));
+        self.dispatch_switch_profile(profile_id, pin);
+    }
+
+    fn dispatch_switch_profile(&self, profile_id: Option<UserId>, pin: Option<String>) {
         self.runtime.dispatch(RuntimeAction {
             field: Some(AppModelField::Ctx),
             action: Action::Ctx(ActionCtx::SwitchProfile { profile_id, pin }),
@@ -136,6 +253,9 @@ impl ProfilesManagerController {
         avatar: i32,
         gravatar_hash: &str,
     ) {
+        if self.ui_state.profile_picker_locked() {
+            return;
+        }
         self.ui_state.begin_profile_manager_operation();
         self.ui.emit(UiEvent::ProfileManagerError(String::new()));
         self.runtime.dispatch(RuntimeAction {
@@ -172,6 +292,9 @@ impl ProfilesManagerController {
         avatar: i32,
         gravatar_hash: &str,
     ) {
+        if self.ui_state.profile_picker_locked() {
+            return;
+        }
         let Some(profile_id) = parse_user_id(profile_id) else {
             self.ui
                 .emit(UiEvent::ProfileManagerError("Invalid profile".to_owned()));
@@ -194,6 +317,9 @@ impl ProfilesManagerController {
 
     /// Deletes a cloud profile from the signed-in master account.
     pub fn delete_profile(&self, profile_id: &str) {
+        if self.ui_state.profile_picker_locked() {
+            return;
+        }
         let Some(profile_id) = parse_user_id(profile_id) else {
             self.ui
                 .emit(UiEvent::ProfileManagerError("Invalid profile".to_owned()));
@@ -320,6 +446,232 @@ fn account_flags(ctx: &Ctx) -> (bool, bool, u32, Option<String>) {
     )
 }
 
+/// Minimum gap between persisted idle-lock activity writes. Each write
+/// dispatches `UpdateSettings`, which persists the whole profile to
+/// storage upstream, so activity must not be persisted per input event.
+pub const ACTIVITY_PERSIST_INTERVAL_MS: i64 = 60_000;
+
+/// Current time as Unix epoch milliseconds.
+#[must_use]
+pub fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+/// Effective idle-lock timeout from upstream settings: `None` and
+/// `Some(0)` (the upstream default) both mean disabled.
+#[must_use]
+pub fn profile_lock_timeout_ms(settings: &Settings) -> u32 {
+    settings
+        .profile_lock_timeout
+        .filter(|timeout| *timeout > 0)
+        .unwrap_or(0)
+}
+
+/// Whether the idle window elapsed since `last_activity_ms`.
+#[must_use]
+pub fn idle_lock_expired(now_ms: i64, timeout_ms: u32, last_activity_ms: i64) -> bool {
+    timeout_ms > 0
+        && last_activity_ms > 0
+        && now_ms.saturating_sub(last_activity_ms) >= i64::from(timeout_ms)
+}
+
+/// Whether an activity timestamp should be persisted now, given the
+/// last persisted one. Forced writes (unlock, login, shutdown) always
+/// persist.
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "force selects between throttled and immediate persistence"
+)]
+pub const fn should_persist_profile_activity(
+    now_ms: i64,
+    last_persisted_ms: i64,
+    force: bool,
+) -> bool {
+    force
+        || last_persisted_ms <= 0
+        || now_ms.saturating_sub(last_persisted_ms) >= ACTIVITY_PERSIST_INTERVAL_MS
+}
+
+/// Idle-lock fields projected into [`CloudProfilesSnapshot`]:
+/// `(timeout_ms, can_edit_timeout, idle_lock_eligible, last_activity_ms)`.
+fn profile_lock_fields(ctx: &Ctx, profiles: &[CloudProfileView]) -> (u32, bool, bool, i64) {
+    let timeout_ms = profile_lock_timeout_ms(&ctx.profile.settings);
+    let authenticated = ctx.profile.auth.is_some();
+    let is_master_account = ctx
+        .profile
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.user.is_master_account());
+    let has_pin = profiles.iter().any(|profile| profile.has_pin);
+    let eligible = authenticated && timeout_ms > 0 && (profiles.len() > 1 || has_pin);
+    let last_activity_ms = ctx
+        .profile
+        .settings
+        .profile_lock_last_activity
+        .map_or(0, |ts| ts.timestamp_millis());
+    (
+        timeout_ms,
+        authenticated && is_master_account,
+        eligible,
+        last_activity_ms,
+    )
+}
+
+/// Records activity in UI state and throttled-persists it into
+/// `Settings::profile_lock_last_activity` via `UpdateSettings`. The
+/// upstream revert for sub-profiles covers only the timeout, so any
+/// active profile may persist activity.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "force selects between throttled and immediate persistence"
+)]
+pub fn record_profile_activity(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: &AppUiState,
+    activity_now_ms: i64,
+    force: bool,
+) {
+    let stored_ms = ui_state.note_profile_activity(activity_now_ms);
+    let last_persisted_ms = ui_state.profile_lock_last_persisted_ms();
+    if !should_persist_profile_activity(stored_ms, last_persisted_ms, force) {
+        return;
+    }
+    let Ok(model) = runtime.model() else {
+        return;
+    };
+    if model.ctx.profile.auth.is_none() || profile_lock_timeout_ms(&model.ctx.profile.settings) == 0
+    {
+        return;
+    }
+    let already = model
+        .ctx
+        .profile
+        .settings
+        .profile_lock_last_activity
+        .is_some_and(|ts| ts.timestamp_millis() == stored_ms);
+    if already {
+        ui_state.note_profile_lock_persisted(stored_ms);
+        return;
+    }
+    let mut settings = model.ctx.profile.settings.clone();
+    settings.profile_lock_last_activity = DateTime::from_timestamp_millis(stored_ms);
+    drop(model);
+    ui_state.note_profile_lock_persisted(stored_ms);
+    runtime.dispatch(RuntimeAction {
+        field: Some(AppModelField::Ctx),
+        action: Action::Ctx(ActionCtx::UpdateSettings(settings)),
+    });
+}
+
+/// Clears persisted idle-lock activity (logout / account deletion) and
+/// the in-memory timestamps. The timeout itself is device-shared and
+/// survives, matching upstream `settings_for` propagation.
+pub fn clear_profile_lock_activity(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui_state: &AppUiState,
+) {
+    ui_state.reset_profile_lock_activity();
+    let Ok(model) = runtime.model() else {
+        return;
+    };
+    if model
+        .ctx
+        .profile
+        .settings
+        .profile_lock_last_activity
+        .is_none()
+    {
+        return;
+    }
+    let mut settings = model.ctx.profile.settings.clone();
+    settings.profile_lock_last_activity = None;
+    drop(model);
+    runtime.dispatch(RuntimeAction {
+        field: Some(AppModelField::Ctx),
+        action: Action::Ctx(ActionCtx::UpdateSettings(settings)),
+    });
+}
+
+/// Engages the profile lock (manual or cold-start expiry) when the
+/// signed-in account has more than one profile or any PIN-protected
+/// profile. Returns whether the lock engaged.
+pub fn lock_profile_idle(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: &UiHandle,
+    ui_state: &AppUiState,
+) -> bool {
+    let eligible = runtime.model().is_ok_and(|model| {
+        model.ctx.profile.auth.is_some() && {
+            let profiles = derive_user_profiles(&model.ctx.profile);
+            profiles.len() > 1 || profiles.iter().any(|profile| profile.has_pin)
+        }
+    });
+    if !eligible {
+        return false;
+    }
+    ui_state.set_profile_picker_locked(true);
+    ui_state.set_profile_picker_open(true);
+    ui.emit(UiEvent::ProfilePickerState {
+        open: true,
+        locked: true,
+        error: String::new(),
+    });
+    true
+}
+
+/// How a locked-state profile selection must proceed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProfileSelectionPlan {
+    /// Target is the active profile and has no PIN: unlock locally, no
+    /// upstream dispatch.
+    LocalUnlock,
+    /// Normal upstream switch (producer already normalized the master
+    /// target to `None` where upstream expects it).
+    Switch {
+        profile_id: Option<UserId>,
+        pin: Option<String>,
+    },
+    /// Target is the master account while already on it: switch by id
+    /// so upstream verifies the PIN via `authenticate_profile` instead
+    /// of hitting the `(None, None)` `UserNotLoggedIn` arm.
+    SwitchToMasterById {
+        master_id: UserId,
+        pin: Option<String>,
+    },
+}
+
+/// Plans a profile selection made while the picker is locked. Returns
+/// `None` when signed out (caller falls back to the normal path).
+fn plan_locked_selection(
+    profile: &Profile,
+    target_id: &str,
+    pin: &str,
+) -> Option<ProfileSelectionPlan> {
+    let auth = profile.auth.as_ref()?;
+    let user = &auth.user;
+    let master_id = user.parent_id.clone().unwrap_or_else(|| user.id.clone());
+    let target = parse_user_id(target_id).unwrap_or_else(|| master_id.clone());
+    let profiles = derive_user_profiles(profile);
+    let has_pin = profiles
+        .iter()
+        .find(|entry| entry.id == target.0)
+        .is_some_and(|entry| entry.has_pin);
+    let pin = (!pin.is_empty()).then(|| pin.to_owned());
+    if target == user.id && !has_pin {
+        return Some(ProfileSelectionPlan::LocalUnlock);
+    }
+    if user.is_master_account() && target == master_id {
+        return Some(ProfileSelectionPlan::SwitchToMasterById { master_id, pin });
+    }
+    let profile_id = if target == master_id {
+        None
+    } else {
+        Some(target)
+    };
+    Some(ProfileSelectionPlan::Switch { profile_id, pin })
+}
+
 /// Projects the full cloud-profile snapshot for the frontend from the
 /// current model state.
 #[must_use]
@@ -346,6 +698,13 @@ pub fn project_snapshot(model: &AppModel) -> CloudProfilesSnapshot {
         .find(|profile| profile.selected)
         .is_none_or(|profile| profile.can_manage_addons);
 
+    let (
+        profile_lock_timeout_ms,
+        can_edit_profile_lock_timeout,
+        idle_lock_eligible,
+        profile_lock_last_activity_ms,
+    ) = profile_lock_fields(ctx, &profiles);
+
     CloudProfilesSnapshot {
         profiles,
         is_master_account,
@@ -354,6 +713,10 @@ pub fn project_snapshot(model: &AppModel) -> CloudProfilesSnapshot {
         active_profile_id,
         addons_locked: ctx.profile.addons_locked,
         can_manage_addons: active_can_manage,
+        profile_lock_timeout_ms,
+        can_edit_profile_lock_timeout,
+        idle_lock_eligible,
+        profile_lock_last_activity_ms,
     }
 }
 
@@ -495,5 +858,249 @@ mod tests {
         assert_eq!(parse_user_id(""), None);
         assert_eq!(parse_user_id("  "), None);
         assert_eq!(parse_user_id("u1").map(|id| id.0).as_deref(), Some("u1"));
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "test fixture with independent profile-shape switches"
+    )]
+    fn lock_test_profile(
+        parent_id: Option<&str>,
+        master_has_pin: bool,
+        sub_has_pin: bool,
+        include_sub: bool,
+    ) -> Profile {
+        let active_id = if parent_id.is_some() {
+            "sub-2"
+        } else {
+            "master-1"
+        };
+        let mut user: User = serde_json::from_value(serde_json::json!({
+            "_id": active_id,
+            "email": "master@example.com",
+            "lastModified": "2024-01-01T00:00:00Z",
+            "dateRegistered": "2024-01-01T00:00:00Z",
+            "gdpr_consent": {"tos": true, "privacy": true, "marketing": false}
+        }))
+        .expect("user fixture");
+        user.parent_id = parent_id.map(|id| UserId(id.to_owned()));
+        let mut entries = vec![(
+            "master-1".to_owned(),
+            ProfileData {
+                name: Some("Master".to_owned()),
+                has_pin: Some(master_has_pin),
+                ..ProfileData::default()
+            },
+        )];
+        if include_sub {
+            entries.push((
+                "sub-2".to_owned(),
+                ProfileData {
+                    name: Some("Kids".to_owned()),
+                    has_pin: Some(sub_has_pin),
+                    ..ProfileData::default()
+                },
+            ));
+        }
+        user.premium_prefs = Some(PremiumPrefs {
+            user_profiles: Some(entries.into_iter().collect()),
+            ..PremiumPrefs::default()
+        });
+        Profile {
+            auth: Some(Auth {
+                key: stremio_core::types::profile::AuthKey("key".to_owned()),
+                user,
+            }),
+            ..Profile::default()
+        }
+    }
+
+    fn ctx_for(profile: Profile) -> Ctx {
+        use stremio_core::types::{
+            content_settings::ContentSettingsBucket, events::DismissedEventsBucket,
+            library::LibraryBucket, notifications::NotificationsBucket,
+            search_history::SearchHistoryBucket, server_urls::ServerUrlsBucket,
+            stream_presets::StreamPresetsBucket, streams::StreamsBucket,
+        };
+
+        let uid = profile.uid();
+        Ctx::new(
+            profile,
+            LibraryBucket::new(uid.clone(), vec![]),
+            StreamsBucket::new(uid.clone()),
+            ContentSettingsBucket::new(uid.clone()),
+            StreamPresetsBucket::new(uid.clone()),
+            ServerUrlsBucket::new::<DesktopEnv>(uid.clone()),
+            NotificationsBucket::new::<DesktopEnv>(uid.clone(), vec![]),
+            SearchHistoryBucket::new(uid.clone()),
+            DismissedEventsBucket::new(uid),
+        )
+    }
+
+    #[test]
+    fn profile_lock_fields_gate_timeout_and_eligibility() {
+        // No timeout configured: disabled and ineligible even with 2 profiles.
+        let profile = lock_test_profile(None, false, false, true);
+        let profiles = derive_user_profiles(&profile);
+        let (timeout, can_edit, eligible, last) = profile_lock_fields(&ctx_for(profile), &profiles);
+        assert_eq!(timeout, 0);
+        assert!(can_edit, "master may edit the timeout");
+        assert!(!eligible);
+        assert_eq!(last, 0);
+
+        // Some(0) is the upstream disabled default.
+        let mut profile = lock_test_profile(None, false, false, true);
+        profile.settings.profile_lock_timeout = Some(0);
+        let profiles = derive_user_profiles(&profile);
+        let (timeout, _, eligible, _) = profile_lock_fields(&ctx_for(profile), &profiles);
+        assert_eq!(timeout, 0);
+        assert!(!eligible);
+
+        // 15 minutes with two profiles: eligible.
+        let mut profile = lock_test_profile(None, false, false, true);
+        profile.settings.profile_lock_timeout = Some(900_000);
+        let profiles = derive_user_profiles(&profile);
+        let (timeout, can_edit, eligible, _) = profile_lock_fields(&ctx_for(profile), &profiles);
+        assert_eq!(timeout, 900_000);
+        assert!(can_edit);
+        assert!(eligible);
+
+        // Sub-profile active: same device timeout, but cannot edit it.
+        let mut profile = lock_test_profile(Some("master-1"), false, false, true);
+        profile.settings.profile_lock_timeout = Some(900_000);
+        let profiles = derive_user_profiles(&profile);
+        let (_, can_edit, eligible, _) = profile_lock_fields(&ctx_for(profile), &profiles);
+        assert!(!can_edit, "sub-profiles cannot change the shared timeout");
+        assert!(eligible);
+
+        // Single profile without PIN: nothing to lock between.
+        let mut profile = lock_test_profile(None, false, false, false);
+        profile.settings.profile_lock_timeout = Some(900_000);
+        let profiles = derive_user_profiles(&profile);
+        let (_, _, eligible, _) = profile_lock_fields(&ctx_for(profile), &profiles);
+        assert!(!eligible);
+
+        // Single PIN-protected master profile: lockable.
+        let mut profile = lock_test_profile(None, true, false, false);
+        profile.settings.profile_lock_timeout = Some(900_000);
+        let profiles = derive_user_profiles(&profile);
+        let (_, _, eligible, _) = profile_lock_fields(&ctx_for(profile), &profiles);
+        assert!(eligible);
+    }
+
+    #[test]
+    fn locked_selection_unlocks_locally_only_for_active_pinless_profile() {
+        let sub_no_pin = lock_test_profile(Some("master-1"), false, false, true);
+        assert_eq!(
+            plan_locked_selection(&sub_no_pin, "sub-2", ""),
+            Some(ProfileSelectionPlan::LocalUnlock)
+        );
+
+        let master_no_pin = lock_test_profile(None, false, false, true);
+        assert_eq!(
+            plan_locked_selection(&master_no_pin, "master-1", ""),
+            Some(ProfileSelectionPlan::LocalUnlock)
+        );
+    }
+
+    #[test]
+    fn locked_selection_dispatches_upstream_switches() {
+        // Sub-profile active with PIN: reselection verifies server-side.
+        let sub_pin = lock_test_profile(Some("master-1"), false, true, true);
+        assert_eq!(
+            plan_locked_selection(&sub_pin, "sub-2", "4821"),
+            Some(ProfileSelectionPlan::Switch {
+                profile_id: Some(UserId("sub-2".to_owned())),
+                pin: Some("4821".to_owned()),
+            })
+        );
+
+        // Sub-profile switching back to master uses profile_id None with
+        // the stored master key upstream.
+        assert_eq!(
+            plan_locked_selection(&sub_pin, "", "1234"),
+            Some(ProfileSelectionPlan::Switch {
+                profile_id: None,
+                pin: Some("1234".to_owned()),
+            })
+        );
+
+        // Master active switching to a sub-profile.
+        let master = lock_test_profile(None, false, true, true);
+        assert_eq!(
+            plan_locked_selection(&master, "sub-2", "4821"),
+            Some(ProfileSelectionPlan::Switch {
+                profile_id: Some(UserId("sub-2".to_owned())),
+                pin: Some("4821".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn locked_selection_on_master_with_pin_switches_by_master_id() {
+        // The trap case: already on the master account (upstream
+        // master_key is None), so profile_id None would fail with
+        // UserNotLoggedIn. The plan must select the master by its own
+        // id so upstream authenticate_profile verifies the PIN.
+        let master_pin = lock_test_profile(None, true, false, true);
+        assert_eq!(
+            plan_locked_selection(&master_pin, "master-1", "9999"),
+            Some(ProfileSelectionPlan::SwitchToMasterById {
+                master_id: UserId("master-1".to_owned()),
+                pin: Some("9999".to_owned()),
+            })
+        );
+        // Empty selection also resolves to the master tile.
+        assert_eq!(
+            plan_locked_selection(&master_pin, "", "9999"),
+            Some(ProfileSelectionPlan::SwitchToMasterById {
+                master_id: UserId("master-1".to_owned()),
+                pin: Some("9999".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn locked_selection_signed_out_has_no_plan() {
+        assert_eq!(
+            plan_locked_selection(&Profile::default(), "sub-2", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn idle_lock_expired_boundaries() {
+        assert!(
+            idle_lock_expired(10_000, 5_000, 4_000),
+            "6000ms idle >= 5000ms"
+        );
+        assert!(
+            idle_lock_expired(10_000, 5_000, 5_000),
+            "exactly at the boundary locks"
+        );
+        assert!(!idle_lock_expired(10_000, 5_000, 5_001));
+        assert!(
+            !idle_lock_expired(10_000, 0, 4_000),
+            "disabled never expires"
+        );
+        assert!(
+            !idle_lock_expired(10_000, 5_000, 0),
+            "no recorded activity never expires"
+        );
+    }
+
+    #[test]
+    fn profile_activity_persistence_throttle() {
+        assert!(!should_persist_profile_activity(100_000, 99_000, false));
+        assert!(!should_persist_profile_activity(158_999, 99_000, false));
+        assert!(should_persist_profile_activity(159_000, 99_000, false));
+        assert!(
+            should_persist_profile_activity(100_000, 99_000, true),
+            "forced always persists"
+        );
+        assert!(
+            should_persist_profile_activity(100_000, 0, false),
+            "first write persists"
+        );
     }
 }
