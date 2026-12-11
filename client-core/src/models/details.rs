@@ -793,12 +793,25 @@ impl DetailsController {
 
     /// Reprojects the active `MetaDetails` slice into a [`DetailsSyncView`].
     pub fn sync(&self, meta_details: &MetaDetails, membership: &LibraryMembership) {
-        let filter_revision = current_filter_revision();
-        let route_revision = self.navigation.snapshot().revision;
         let authenticated = self
             .runtime
             .model()
             .is_ok_and(|model| model.ctx.profile.auth.is_some());
+        self.sync_with_authenticated(meta_details, membership, authenticated);
+    }
+
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "authenticated is one of the two rating-gate inputs"
+    )]
+    fn sync_with_authenticated(
+        &self,
+        meta_details: &MetaDetails,
+        membership: &LibraryMembership,
+        authenticated: bool,
+    ) {
+        let filter_revision = current_filter_revision();
+        let route_revision = self.navigation.snapshot().revision;
         sync(
             meta_details,
             membership,
@@ -821,7 +834,10 @@ impl DetailsController {
             .map_or(LibraryMembership::NOT_IN_LIBRARY, |selected| {
                 resolved_library_membership(&model, &selected.meta_path.id)
             });
-        self.sync(&model.meta_details, &membership);
+        // Derive the flag from the model guard already held here instead
+        // of re-reading the model lock inside `sync`.
+        let authenticated = model.ctx.profile.auth.is_some();
+        self.sync_with_authenticated(&model.meta_details, &membership, authenticated);
     }
 }
 

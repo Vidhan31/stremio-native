@@ -14,6 +14,7 @@ Item {
     readonly property list<string> rankingModes: ["Smart", "Quality", "Smallest", "Seeders", "Original"]
     property string trackedUserRatingMediaId: ""
     property string announcedUserRating: ""
+    property string announcedUserRatingError: ""
     property bool userRatingInitialized: false
 
     Connections {
@@ -40,6 +41,16 @@ Item {
                 detailsPageRoot.trackedUserRatingMediaId = DetailsController.mediaId;
                 detailsPageRoot.userRatingInitialized = false;
                 detailsPageRoot.announcedUserRating = "";
+                detailsPageRoot.announcedUserRatingError = "";
+            }
+            if (DetailsController.userRatingLoading) {
+                // A request is in flight: its projected status is blank,
+                // so announcing here would claim the old rating was
+                // removed before the outcome is known. The loading edge
+                // also re-arms error announcement for this request, so a
+                // retry failing with the same text announces again.
+                detailsPageRoot.announcedUserRatingError = "";
+                return;
             }
             if (!detailsPageRoot.userRatingInitialized) {
                 detailsPageRoot.userRatingInitialized = DetailsController.userRatingSupported;
@@ -49,9 +60,16 @@ Item {
                 return;
             }
             if (DetailsController.userRatingError.length > 0) {
-                ThemeHelper.announce(detailsPageRoot, DetailsController.userRatingError);
+                // Full details syncs re-emit this signal while the error
+                // persists; announce a given failure only once. The
+                // announced rating stays untouched on failure.
+                if (DetailsController.userRatingError !== detailsPageRoot.announcedUserRatingError) {
+                    detailsPageRoot.announcedUserRatingError = DetailsController.userRatingError;
+                    ThemeHelper.announce(detailsPageRoot, DetailsController.userRatingError);
+                }
                 return;
             }
+            detailsPageRoot.announcedUserRatingError = "";
             if (DetailsController.userRating !== detailsPageRoot.announcedUserRating) {
                 const previousRating = detailsPageRoot.announcedUserRating;
                 detailsPageRoot.announcedUserRating = DetailsController.userRating;

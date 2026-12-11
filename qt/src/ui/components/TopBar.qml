@@ -391,7 +391,7 @@ Rectangle {
                         }
 
                         AppButton {
-                            visible: ProfilePickerController.canLockProfile
+                            visible: AuthController.authenticated && ProfilePickerController.canLockProfile
                             Layout.fillWidth: true
                             variant: "ghost"
                             iconName: "lock"

@@ -528,7 +528,7 @@ Rectangle {
                         model: ProfilePickerController.autoLockLabels
                         currentIndex: profilePickerViewRoot.autoLockCurrentIndex()
 
-                        function onActivated(index: int): void {
+                        onActivated: index => {
                             if (index >= profilePickerViewRoot.autoLockPresetValues.length) {
                                 return;
                             }

@@ -41,6 +41,9 @@ ProfilePickerController::ProfilePickerController(BridgeClient* bridge, QObject* 
     m_expiryTimer.setInterval(kIdleCheckIntervalMs);
     connect(&m_expiryTimer, &QTimer::timeout, this, [this]() { evaluateIdleLock(); });
     m_expiryTimer.start();
+    m_activityForwardTimer.setSingleShot(true);
+    connect(&m_activityForwardTimer, &QTimer::timeout, this,
+            [this]() { forwardActivityIfDue(m_lastActivityEpochMs, true); });
     if (QCoreApplication* app = QCoreApplication::instance()) {
         app->installEventFilter(this);
     }
@@ -382,8 +385,17 @@ void ProfilePickerController::forwardActivityIfDue(qint64 nowMs, bool force) {
         return;
     }
     if (!force && m_lastForwardedActivityMs > 0 && nowMs - m_lastForwardedActivityMs < kActivityForwardIntervalMs) {
+        // Throttled: arm one trailing timer for the rest of the interval
+        // so the latest activity still reaches Rust instead of leaving
+        // snapshots with a timestamp up to one interval stale. Further
+        // throttled calls keep the armed deadline; the timeout forwards
+        // whatever m_lastActivityEpochMs then holds.
+        if (!m_activityForwardTimer.isActive()) {
+            m_activityForwardTimer.start(kActivityForwardIntervalMs - (nowMs - m_lastForwardedActivityMs));
+        }
         return;
     }
+    m_activityForwardTimer.stop();
     m_lastForwardedActivityMs = nowMs;
     m_bridge->withActiveSession([nowMs, force](const auto& session) { session.record_profile_activity(nowMs, force); });
 }
@@ -466,10 +478,25 @@ void ProfilePickerController::handleLoggedOut() {
     m_errorMessage.clear();
     m_lastActivityEpochMs = 0;
     m_lastForwardedActivityMs = 0;
+    m_activityForwardTimer.stop();
     m_playbackActive = false;
     m_idleTimer.restart();
+    // Drop the signed-in account's profile state so canLockProfile()
+    // and the selected-profile labels cannot report stale profiles
+    // while signed out (a later snapshot is Rust-gated the same way).
+    m_profilesModel->setProfiles({});
+    m_profileCount = 0;
+    m_anyProfileHasPin = false;
+    m_selectedProfileId.clear();
+    m_selectedProfileName.clear();
+    m_activeProfileGravatar.clear();
+    m_isMasterAccount = false;
+    m_canManageProfiles = false;
+    m_idleLockEligible = false;
+    m_canEditProfileLockTimeout = false;
     clearPendingManagerOperation();
     setLoading(false);
+    emit profilesChanged();
     if (wasOpen || wasLocked || hadError) {
         emit stateChanged();
     }

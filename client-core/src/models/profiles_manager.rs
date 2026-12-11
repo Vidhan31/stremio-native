@@ -682,7 +682,10 @@ pub fn project_snapshot(model: &AppModel) -> CloudProfilesSnapshot {
         account_flags(ctx);
 
     let profiles = derive_user_profiles(&ctx.profile);
-    let profiles = if profiles.is_empty() {
+    // The manager-model fallback only applies while signed in: after
+    // sign-out it would resurrect the previous account's stale profile
+    // list from the still-loaded manager model.
+    let profiles = if profiles.is_empty() && ctx.profile.auth.is_some() {
         model
             .profiles_manager
             .profiles
@@ -1087,6 +1090,48 @@ mod tests {
             !idle_lock_expired(10_000, 5_000, 0),
             "no recorded activity never expires"
         );
+    }
+
+    #[test]
+    fn project_snapshot_fallback_requires_authentication() {
+        use stremio_core::types::content_settings::ContentSettingsBucket;
+
+        let stale = UserProfile {
+            id: UserId("sub-2".to_owned()),
+            name: "Kids".to_owned(),
+            has_pin: true,
+            can_manage_addons: false,
+            locked: true,
+            avatar: Some(3),
+            gravatar: Some("hash".to_owned()),
+            is_master: Some(false),
+            selected: None,
+            addons: None,
+            content_settings: None,
+        };
+
+        // Signed out: the still-loaded manager list must not be projected.
+        let mut signed_out =
+            crate::app_model::test_model(Profile::default(), ContentSettingsBucket::new(None));
+        signed_out.profiles_manager.profiles = vec![stale.clone()];
+        assert!(
+            project_snapshot(&signed_out).profiles.is_empty(),
+            "signed-out snapshots never fall back to stale manager profiles"
+        );
+
+        // Signed in without premium prefs: the fallback still applies.
+        let mut profile = lock_test_profile(None, false, false, false);
+        profile
+            .auth
+            .as_mut()
+            .expect("signed-in fixture")
+            .user
+            .premium_prefs = None;
+        let mut signed_in = crate::app_model::test_model(profile, ContentSettingsBucket::new(None));
+        signed_in.profiles_manager.profiles = vec![stale];
+        let snapshot = project_snapshot(&signed_in);
+        assert_eq!(snapshot.profiles.len(), 1);
+        assert_eq!(snapshot.profiles[0].id, "sub-2");
     }
 
     #[test]

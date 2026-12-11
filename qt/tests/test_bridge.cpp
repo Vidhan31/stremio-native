@@ -1691,6 +1691,14 @@ private slots:
         emit bridge.cloudProfilesUpdated(state);
         QVERIFY(!picker.idleLockEligible());
         QVERIFY(!picker.evaluateIdleLock());
+
+        // Logout drops the stale profile list so lock affordances and
+        // the selected-profile label cannot leak into signed-out UI.
+        QVERIFY(picker.canLockProfile());
+        emit bridge.loggedOut();
+        QVERIFY(!picker.canLockProfile());
+        QCOMPARE(picker.profiles()->count(), 0);
+        QVERIFY(picker.selectedProfileName().isEmpty());
     }
 
     void profileManagerFailureClearsLoadingAndSurfacesError() {

@@ -103,6 +103,25 @@ pub fn clear_runtime_handle() {
     }
 }
 
+/// Waits until every sequential effect queued so far has run, by queueing a
+/// barrier behind them. Shutdown uses this to land the final queued storage
+/// writes before the database connection is taken for checkpointing.
+/// Must not be called from a sequential effect itself: the barrier queues
+/// behind the calling effect, which cannot finish while it waits.
+pub async fn flush_sequential_executor() {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let Some(sender) = sequential_executor() else {
+        return;
+    };
+    let barrier: SequentialFuture = Box::pin(async move {
+        let _ = done_tx.send(());
+    });
+    if submit_sequential(&sender, barrier).is_err() {
+        return;
+    }
+    let _ = done_rx.await;
+}
+
 /// Spawns a future onto the registered Tokio runtime, or the current runtime if available.
 pub fn spawn_on_runtime(future: impl Future<Output = ()> + Send + 'static) {
     let installed = TOKIO_HANDLE
@@ -1445,6 +1464,39 @@ mod tests {
             submit_sequential(&sender, Box::pin(async {})).is_err(),
             "old sender must be disconnected after clear_runtime_handle"
         );
+    }
+
+    #[test]
+    fn flush_sequential_executor_runs_after_queued_effects() {
+        let _guard = TEST_RUNTIME_LOCK.lock().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        super::install_runtime_handle(runtime.handle().clone());
+        let sender = super::sequential_executor().expect("installed sequential executor");
+
+        let effect_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let effect_flag = Arc::clone(&effect_ran);
+        assert!(
+            submit_sequential(
+                &sender,
+                Box::pin(async move {
+                    effect_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }),
+            )
+            .is_ok(),
+            "effect submitted"
+        );
+
+        runtime.block_on(super::flush_sequential_executor());
+
+        assert!(
+            effect_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "queued effect must have run before the flush barrier completed"
+        );
+        super::clear_runtime_handle();
     }
 
     #[test]

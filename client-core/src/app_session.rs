@@ -1773,13 +1773,19 @@ impl AppSession {
     pub fn shutdown(self) -> anyhow::Result<()> {
         // Flush the latest idle-lock activity once (throttled writes may
         // lag up to a minute) so a cold restart measures from actual
-        // last activity rather than the last persisted tick.
-        crate::models::profiles_manager::record_profile_activity(
-            &self.runtime,
-            &self.ui_state,
-            crate::models::profiles_manager::now_ms(),
-            true,
-        );
+        // last activity rather than the last persisted tick. The stored
+        // timestamp is flushed as-is: stamping the quit time would extend
+        // the idle window past the quit and, after an auto-lock, would
+        // let a relaunch inside the timeout skip the PIN lock screen.
+        let last_activity_ms = self.ui_state.profile_lock_last_activity_ms();
+        if last_activity_ms > 0 {
+            crate::models::profiles_manager::record_profile_activity(
+                &self.runtime,
+                &self.ui_state,
+                last_activity_ms,
+                true,
+            );
+        }
         self.updater.shutdown();
         self.command_task.abort();
         self.event_loop_task.abort();
@@ -1802,7 +1808,25 @@ impl AppSession {
             }
         }
         let checkpoint_result = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(db::close_and_checkpoint_db())
+            tokio::runtime::Handle::current().block_on(async {
+                // The activity flush above persists through the sequential
+                // core executor; land that queue before checkpointing takes
+                // the database connection, or the write can be lost.
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    core_env::flush_sequential_executor(),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(_) => {
+                        tracing::warn!(
+                            "timed out flushing sequential core executor before database checkpoint"
+                        );
+                    }
+                }
+                db::close_and_checkpoint_db().await
+            })
         });
         core_env::clear_runtime_handle();
         match (first_error, checkpoint_result) {

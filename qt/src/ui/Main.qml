@@ -16,9 +16,7 @@ T.ApplicationWindow {
     readonly property bool inPlayerRoute: workspaceActive && NavigationState.showPlayer
     readonly property bool inDetailsRoute: workspaceActive && !inPlayerRoute && NavigationState.showDetails
 
-    function onInPlayerRouteChanged(): void {
-        ProfilePickerController.setPlaybackActive(window.inPlayerRoute);
-    }
+    onInPlayerRouteChanged: ProfilePickerController.setPlaybackActive(window.inPlayerRoute)
 
     Connections {
         target: ProfilePickerController

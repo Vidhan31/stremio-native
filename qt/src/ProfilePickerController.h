@@ -152,6 +152,7 @@ private:
     QElapsedTimer m_idleTimer;
     QElapsedTimer m_mouseMoveTimer;
     QTimer m_expiryTimer;
+    QTimer m_activityForwardTimer;
     qint64 m_lastActivityEpochMs = 0;
     qint64 m_lastForwardedActivityMs = 0;
 };
