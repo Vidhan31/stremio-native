@@ -322,6 +322,13 @@ void ProfilePickerController::setPlaybackActive(bool active) {
     }
 }
 
+void ProfilePickerController::flushPendingActivity() {
+    if (m_locked || m_lastActivityEpochMs <= m_lastForwardedActivityMs) {
+        return;
+    }
+    forwardActivityIfDue(m_lastActivityEpochMs, true);
+}
+
 bool ProfilePickerController::evaluateIdleLock() {
     if (m_locked || m_open || !m_idleLockEligible || m_profileLockTimeoutMs == 0) {
         return false;

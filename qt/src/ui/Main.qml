@@ -16,7 +16,9 @@ T.ApplicationWindow {
     readonly property bool inPlayerRoute: workspaceActive && NavigationState.showPlayer
     readonly property bool inDetailsRoute: workspaceActive && !inPlayerRoute && NavigationState.showDetails
 
-    onInPlayerRouteChanged: ProfilePickerController.setPlaybackActive(window.inPlayerRoute)
+    // No real playback is integrated yet (PlayerPlaceholderPage), so the
+    // playback-active flag stays false; wire it to actual playback state
+    // when libmpv playback lands, not to the player route.
 
     Connections {
         target: ProfilePickerController
@@ -88,7 +90,6 @@ T.ApplicationWindow {
     Component.onCompleted: {
         BridgeClient.startSession();
         BridgeClient.setLogicalWidth(window.width);
-        ProfilePickerController.setPlaybackActive(window.inPlayerRoute);
     }
 
     onWidthChanged: BridgeClient.setLogicalWidth(window.width)

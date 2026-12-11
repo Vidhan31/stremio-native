@@ -52,6 +52,17 @@ Item {
                 detailsPageRoot.announcedUserRatingError = "";
                 return;
             }
+            if (!DetailsController.userRatingSupported) {
+                // Support loss (sign-out, profile switch, closed rating
+                // gate) blanks the projected status; that is not a user
+                // clear, so reset announcement state (re-seeded on the
+                // next supported load) and return without announcing
+                // "Rating removed".
+                detailsPageRoot.userRatingInitialized = false;
+                detailsPageRoot.announcedUserRating = "";
+                detailsPageRoot.announcedUserRatingError = "";
+                return;
+            }
             if (!detailsPageRoot.userRatingInitialized) {
                 detailsPageRoot.userRatingInitialized = DetailsController.userRatingSupported;
                 if (detailsPageRoot.userRatingInitialized) {

@@ -96,6 +96,9 @@ public:
     Q_INVOKABLE void setProfileLockTimeoutMs(quint32 timeoutMs);
     Q_INVOKABLE void lockProfile();
     Q_INVOKABLE void setPlaybackActive(bool active);
+    // Forwards activity held back by the throttle timer, if any. No-op
+    // while locked so the expired timestamp survives shutdown unchanged.
+    Q_INVOKABLE void flushPendingActivity();
     // Runs one idle-expiry evaluation (timer tick / wake path). Returns
     // true when the idle window had expired and a lock was requested.
     Q_INVOKABLE bool evaluateIdleLock();
