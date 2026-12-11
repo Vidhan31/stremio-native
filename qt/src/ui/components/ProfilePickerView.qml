@@ -398,6 +398,26 @@ Rectangle {
 
                             AppIconButton {
                                 visible: ProfilePickerController.canManageProfiles
+                                         && ContentSettingsController.canCustomize && profileTile.profileId
+                                         !== ProfilePickerController.activeProfileId
+                                anchors.top: parent.top
+                                anchors.right: editProfileButton.left
+                                anchors.rightMargin: Theme.spaceXs
+                                iconName: "sort-up-down"
+                                iconSize: 13
+                                buttonSize: 26
+                                tooltipText: qsTr("Customize catalogs for %1").arg(profileTile.name)
+                                accessibleName: qsTr("Customize catalogs for %1").arg(profileTile.name)
+                                onClicked: {
+                                    ContentSettingsController.setTargetProfile(profileTile.profileId);
+                                    ContentSettingsController.openForGroup("Board");
+                                }
+                            }
+
+                            AppIconButton {
+                                id: editProfileButton
+
+                                visible: ProfilePickerController.canManageProfiles
                                 anchors.top: parent.top
                                 anchors.right: parent.right
                                 iconName: "settings-outline"

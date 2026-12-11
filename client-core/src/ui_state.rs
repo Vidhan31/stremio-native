@@ -32,6 +32,7 @@ pub struct AppUiState {
     local_search: Mutex<LocalSearchQueryState>,
     addons_search_query: Mutex<String>,
     event_modal_addon_manifest_url: Mutex<String>,
+    content_settings_target_profile: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -304,7 +305,25 @@ impl AppUiState {
             local_search: Mutex::new(LocalSearchQueryState::default()),
             addons_search_query: Mutex::new(String::new()),
             event_modal_addon_manifest_url: Mutex::new(String::new()),
+            content_settings_target_profile: Mutex::new(None),
         }
+    }
+
+    /// Sub-profile whose content settings are being edited on behalf of
+    /// the master account, if any; `None` edits the active profile.
+    #[must_use]
+    pub fn content_settings_edit_target(&self) -> Option<String> {
+        self.content_settings_target_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_content_settings_edit_target(&self, target: Option<String>) {
+        *self
+            .content_settings_target_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = target;
     }
 
     pub fn set_logical_width(&self, logical_width: f32) {

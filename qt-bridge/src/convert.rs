@@ -4,9 +4,10 @@ use client_core::{
     navigation::{DetailsPresentation, NavigationSnapshot, Route},
     ui::{
         AddonDetailsSyncView, AddonItemView, BoardSectionView, BoardSyncView, CalendarCellView,
-        CalendarMediaItemView, CalendarRowView, CalendarSyncView, DetailsSyncView,
-        DiscoverSyncView, EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView,
-        RgbaImage, SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent,
+        CalendarMediaItemView, CalendarRowView, CalendarSyncView, ContentSettingsItemView,
+        ContentSettingsSyncView, DetailsSyncView, DiscoverSyncView, EpisodeItemView,
+        LibrarySyncView, MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView,
+        SearchSuggestionView, StreamLinkView, UiEvent,
     },
     ui_state::AppUiState,
 };
@@ -262,6 +263,42 @@ pub(crate) fn to_search_results(view: &SearchResultsSyncView) -> ffi::SearchResu
         catalog_count: view.catalog_count,
         loading: view.loading,
         sections: view.sections.iter().map(to_board_section).collect(),
+    }
+}
+
+pub(crate) fn to_content_settings_item(
+    item: &ContentSettingsItemView,
+) -> ffi::BridgeContentSettingsItem {
+    ffi::BridgeContentSettingsItem {
+        key: item.key.clone(),
+        group: item.group.clone(),
+        position: item.position,
+        visible: item.visible,
+        custom_title: item.custom_title.clone(),
+        default_title: item.default_title.clone(),
+        effective_title: item.effective_title.clone(),
+        addon_name: item.addon_name.clone(),
+        catalog_type: item.catalog_type.clone(),
+        catalog_id: item.catalog_id.clone(),
+        transport_url: item.transport_url.clone(),
+    }
+}
+
+pub(crate) fn to_content_settings_sync(
+    view: &ContentSettingsSyncView,
+) -> ffi::BridgeContentSettingsSync {
+    ffi::BridgeContentSettingsSync {
+        can_customize: view.can_customize,
+        authenticated: view.authenticated,
+        target_profile_id: view.target_profile_id.clone(),
+        target_profile_name: view.target_profile_name.clone(),
+        items: view.items.iter().map(to_content_settings_item).collect(),
+        board_total: view.board_total,
+        board_visible: view.board_visible,
+        search_total: view.search_total,
+        search_visible: view.search_visible,
+        streams_total: view.streams_total,
+        streams_visible: view.streams_visible,
     }
 }
 
@@ -576,6 +613,13 @@ fn dispatch_catalog_and_search_event(receiver: usize, event: &UiEvent) -> bool {
             let data = to_search_results(view);
             ffi::on_search_results_synced(receiver, &data);
         }
+        UiEvent::ContentSettingsSynced(view) => {
+            let data = to_content_settings_sync(view);
+            ffi::on_content_settings_synced(receiver, &data);
+        }
+        UiEvent::ContentSettingsSyncError(message) => {
+            ffi::on_content_settings_sync_error(receiver, message);
+        }
         UiEvent::AddonsSynced {
             has_next_page,
             items,
@@ -726,17 +770,18 @@ mod tests {
         navigation::{DetailsPresentation, NavigationSnapshot, Route, Tab},
         ui::{
             AddonDetailsSyncView, AddonItemView, BoardSectionView, BoardSyncView, CalendarCellView,
-            CalendarMediaItemView, CalendarRowView, CalendarSyncView, DetailsSyncView,
-            DiscoverFilterOptionView, DiscoverSyncView, EpisodeItemView, LibrarySyncView,
-            MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView,
-            SearchSuggestionView, StreamLinkView, UiEvent, UiHandle,
+            CalendarMediaItemView, CalendarRowView, CalendarSyncView, ContentSettingsItemView,
+            ContentSettingsSyncView, DetailsSyncView, DiscoverFilterOptionView, DiscoverSyncView,
+            EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView, RgbaImage,
+            SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent, UiHandle,
         },
     };
 
     use super::{
         AuthPresence, to_addon_details_sync, to_addons_sync, to_auth_state, to_board_sync,
-        to_calendar_sync, to_details_sync, to_discover_sync, to_library_sync, to_navigation_state,
-        to_player_opening, to_search_results, to_search_suggestion, to_stream_link,
+        to_calendar_sync, to_content_settings_sync, to_details_sync, to_discover_sync,
+        to_library_sync, to_navigation_state, to_player_opening, to_search_results,
+        to_search_suggestion, to_stream_link,
     };
     use crate::bridge_impl::{QtUiSink, bridge_info, ping};
 
@@ -860,6 +905,56 @@ mod tests {
         assert!(!signed_out.authenticated);
         assert!(!signed_out.guest);
         assert!(!signed_out.has_avatar_rgba);
+    }
+
+    #[test]
+    fn maps_content_settings_projection() {
+        let view = ContentSettingsSyncView {
+            can_customize: true,
+            authenticated: true,
+            target_profile_id: "sub-1".to_owned(),
+            target_profile_name: "Kids".to_owned(),
+            items: vec![ContentSettingsItemView {
+                key: "Board|https://addon.example/manifest.json|movie|top".to_owned(),
+                group: "Board".to_owned(),
+                position: 2,
+                visible: false,
+                custom_title: "Mine".to_owned(),
+                default_title: "Top Movies".to_owned(),
+                effective_title: "Mine".to_owned(),
+                addon_name: "Addon A".to_owned(),
+                catalog_type: "movie".to_owned(),
+                catalog_id: "top".to_owned(),
+                transport_url: "https://addon.example/manifest.json".to_owned(),
+            }],
+            board_total: 3,
+            board_visible: 2,
+            search_total: 1,
+            search_visible: 1,
+            streams_total: 0,
+            streams_visible: 0,
+        };
+
+        let data = to_content_settings_sync(&view);
+        assert!(data.can_customize && data.authenticated);
+        assert_eq!(data.target_profile_id, "sub-1");
+        assert_eq!(data.target_profile_name, "Kids");
+        assert_eq!(data.items.len(), 1);
+        let item = &data.items[0];
+        assert_eq!(item.key, view.items[0].key);
+        assert_eq!(item.group, "Board");
+        assert_eq!(item.position, 2);
+        assert!(!item.visible);
+        assert_eq!(item.custom_title, "Mine");
+        assert_eq!(item.effective_title, "Mine");
+        assert_eq!(item.catalog_id, "top");
+        assert_eq!(
+            (data.board_total, data.board_visible),
+            (3, 2),
+            "hidden board catalogs stay distinguishable from an empty board"
+        );
+        assert_eq!((data.search_total, data.search_visible), (1, 1));
+        assert_eq!((data.streams_total, data.streams_visible), (0, 0));
     }
 
     #[test]

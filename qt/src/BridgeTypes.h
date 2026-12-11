@@ -278,4 +278,33 @@ struct AddonDetailsSyncState {
     bool configurationRequired = false;
 };
 
+struct ContentSettingsItemEntry {
+    // Canonical opaque upstream key; treated as an identifier, never parsed.
+    QString key;
+    QString group;
+    int position = 0;
+    bool visible = true;
+    QString customTitle;
+    QString defaultTitle;
+    QString effectiveTitle;
+    QString addonName;
+    QString catalogType;
+    QString catalogId;
+    QString transportUrl;
+};
+
+struct ContentSettingsSyncState {
+    bool canCustomize = false;
+    bool authenticated = false;
+    QString targetProfileId;
+    QString targetProfileName;
+    QVector<ContentSettingsItemEntry> items;
+    int boardTotal = 0;
+    int boardVisible = 0;
+    int searchTotal = 0;
+    int searchVisible = 0;
+    int streamsTotal = 0;
+    int streamsVisible = 0;
+};
+
 } // namespace stremio::qt

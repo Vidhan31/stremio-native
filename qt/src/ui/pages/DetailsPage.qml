@@ -771,6 +771,17 @@ Item {
                             tooltipText: qsTr("Show filtered streams")
                             onClicked: DetailsController.setShowFilteredStreams(!DetailsController.showFilteredStreams)
                         }
+
+                        AppIconButton {
+                            visible: ContentSettingsController.canCustomize
+                            iconName: "settings-outline"
+                            iconSize: 14
+                            buttonSize: 28
+                            iconColor: Theme.textSecondary
+                            tooltipText: qsTr("Manage Stream Addons")
+                            accessibleName: qsTr("Manage Stream Addons")
+                            onClicked: ContentSettingsController.openForGroup("Streams")
+                        }
                     }
 
                     RowLayout {

@@ -38,9 +38,10 @@ mod bridge_impl {
         media_session::MediaSession,
         models::{
             addons::AddonsController, auth::AuthController, board::BoardController,
-            calendar::CalendarController, details::DetailsController, discover::DiscoverController,
-            library::LibraryController, profiles_manager::ProfilesManagerController,
-            search::SearchController, settings::SettingsController,
+            calendar::CalendarController, content_settings::ContentSettingsController,
+            details::DetailsController, discover::DiscoverController, library::LibraryController,
+            profiles_manager::ProfilesManagerController, search::SearchController,
+            settings::SettingsController,
         },
         navigation::NavigationController,
         paths,
@@ -377,6 +378,38 @@ mod bridge_impl {
             items: Vec<AddonItemData>,
         }
 
+        /// One customizable catalog or stream-addon entry for Qt.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct BridgeContentSettingsItem {
+            key: String,
+            group: String,
+            position: i32,
+            visible: bool,
+            custom_title: String,
+            default_title: String,
+            effective_title: String,
+            addon_name: String,
+            catalog_type: String,
+            catalog_id: String,
+            transport_url: String,
+        }
+
+        /// Active-profile content settings snapshot for Qt.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct BridgeContentSettingsSync {
+            can_customize: bool,
+            authenticated: bool,
+            target_profile_id: String,
+            target_profile_name: String,
+            items: Vec<BridgeContentSettingsItem>,
+            board_total: i32,
+            board_visible: i32,
+            search_total: i32,
+            search_visible: i32,
+            streams_total: i32,
+            streams_visible: i32,
+        }
+
         /// Addon details / manifest preview modal snapshot.
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct AddonDetailsSyncData {
@@ -473,6 +506,9 @@ mod bridge_impl {
             fn on_search_local_synced(receiver: usize, suggestions: &[SearchSuggestionData]);
             fn on_search_submitted(receiver: usize, query: &str);
             fn on_search_results_synced(receiver: usize, data: &SearchResultsSyncData);
+
+            fn on_content_settings_synced(receiver: usize, data: &BridgeContentSettingsSync);
+            fn on_content_settings_sync_error(receiver: usize, message: &str);
 
             fn on_addons_synced(receiver: usize, data: &AddonsSyncData);
             fn on_addon_details_synced(receiver: usize, data: &AddonDetailsSyncData);
@@ -670,6 +706,13 @@ mod bridge_impl {
             ) -> Result<()>;
             fn search_catalog_visible(&self, index: i32) -> Result<()>;
 
+            // Content Settings (catalog & stream-addon customization)
+            fn move_content_item(&self, key: &str, target_position: u32) -> Result<()>;
+            fn set_content_visibility(&self, key: &str, visible: bool) -> Result<()>;
+            fn set_content_title(&self, key: &str, title: &str) -> Result<()>;
+            fn retry_content_settings_sync(&self) -> Result<()>;
+            fn set_content_settings_target(&self, profile_id: &str) -> Result<()>;
+
             // Addons & Community Addons
             fn addons_load_next_page(&self) -> Result<()>;
             fn addons_install(&self, manifest_url: &str) -> Result<()>;
@@ -725,6 +768,7 @@ mod bridge_impl {
         pub(crate) library: LibraryController,
         pub(crate) calendar: CalendarController,
         pub(crate) addons: AddonsController,
+        pub(crate) content_settings: ContentSettingsController,
         pub(crate) community_addons: CommunityAddonsController,
         pub(crate) details: DetailsController,
         pub(crate) search: SearchController,
@@ -747,6 +791,7 @@ mod bridge_impl {
                 library: session.library.clone(),
                 calendar: session.calendar.clone(),
                 addons: session.addons.clone(),
+                content_settings: session.content_settings.clone(),
                 community_addons: session.community_addons.clone(),
                 details: session.details.clone(),
                 search: session.search.clone(),
@@ -1404,6 +1449,29 @@ mod bridge_impl {
 
         fn search_catalog_visible(&self, index: i32) -> Result<(), String> {
             self.with_controllers(|c| c.search.catalog_visible(index))
+        }
+
+        fn move_content_item(&self, key: &str, target_position: u32) -> Result<(), String> {
+            self.with_controllers(|c| {
+                c.content_settings
+                    .move_item(key, usize::try_from(target_position).unwrap_or(usize::MAX));
+            })
+        }
+
+        fn set_content_visibility(&self, key: &str, visible: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.content_settings.set_visibility(key, visible))
+        }
+
+        fn set_content_title(&self, key: &str, title: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.content_settings.set_title(key, title))
+        }
+
+        fn retry_content_settings_sync(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.content_settings.retry_sync())
+        }
+
+        fn set_content_settings_target(&self, profile_id: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.content_settings.set_target_profile(profile_id))
         }
 
         fn calendar_previous(&self) -> Result<(), String> {

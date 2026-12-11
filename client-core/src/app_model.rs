@@ -47,6 +47,51 @@ pub struct AppModel {
 
 impl_opaque_debug!(AppModel);
 
+#[cfg(test)]
+pub(crate) fn test_model(
+    profile: stremio_core::types::profile::Profile,
+    content_settings: stremio_core::types::content_settings::ContentSettingsBucket,
+) -> AppModel {
+    use stremio_core::types::{
+        events::DismissedEventsBucket, library::LibraryBucket, notifications::NotificationsBucket,
+        search_history::SearchHistoryBucket, server_urls::ServerUrlsBucket,
+        stream_presets::StreamPresetsBucket, streams::StreamsBucket,
+    };
+
+    let (streaming_server, _) = StreamingServer::new::<DesktopEnv>(&profile);
+    let uid = profile.uid();
+    AppModel {
+        ctx: Ctx::new(
+            profile,
+            LibraryBucket::new(uid.clone(), vec![]),
+            StreamsBucket::new(uid.clone()),
+            content_settings,
+            StreamPresetsBucket::new(uid.clone()),
+            ServerUrlsBucket::new::<DesktopEnv>(uid.clone()),
+            NotificationsBucket::new::<DesktopEnv>(uid.clone(), vec![]),
+            SearchHistoryBucket::new(uid.clone()),
+            DismissedEventsBucket::new(uid),
+        ),
+        auth_link: stremio_core::models::link::Link::default(),
+        data_export: DataExport::default(),
+        continue_watching_preview: ContinueWatchingPreview::default(),
+        board: CatalogsWithExtra::default(),
+        discover: CatalogWithFilters::default(),
+        library: LibraryWithFilters::default(),
+        continue_watching: LibraryWithFilters::default(),
+        search: CatalogsWithExtra::default(),
+        local_search: LocalSearch::default(),
+        calendar: Calendar::default(),
+        meta_details: MetaDetails::default(),
+        player: Player::default(),
+        remote_addons: CatalogWithFilters::default(),
+        installed_addons: InstalledAddonsWithFilters::default(),
+        addon_details: AddonDetails::default(),
+        streaming_server,
+        profiles_manager: ProfilesManager::default(),
+    }
+}
+
 pub fn format_rate(bytes_per_second: f64) -> String {
     const KIB: f64 = 1_024.0;
     const MIB: f64 = KIB * 1_024.0;

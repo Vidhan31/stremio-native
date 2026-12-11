@@ -403,6 +403,11 @@ pub struct ContentSettingsSyncView {
     pub can_customize: bool,
     /// Whether a user is signed in.
     pub authenticated: bool,
+    /// Sub-profile being edited on behalf of the master account, empty
+    /// when the snapshot describes the active profile.
+    pub target_profile_id: String,
+    /// Display name of [`Self::target_profile_id`], empty for the active profile.
+    pub target_profile_name: String,
     /// All resolvable entries, grouped Board, then Search, then Streams,
     /// each group ordered by normalized position.
     pub items: Vec<ContentSettingsItemView>,

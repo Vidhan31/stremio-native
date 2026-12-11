@@ -351,6 +351,7 @@ pub fn start_event_loop(
         let mut last_calendar_fingerprint = None;
         let mut last_details_projection_fingerprint = None;
         let mut last_content_settings_fingerprint = None;
+        let mut last_target_content_settings_fingerprint = None;
         let last_stream_fingerprint = Arc::new(Mutex::new(None));
         let last_details_id = Arc::new(Mutex::new(None));
 
@@ -500,6 +501,25 @@ pub fn start_event_loop(
                             last_content_settings_fingerprint = Some(fingerprint);
                             changed
                         });
+                    // While the master account edits a sub-profile, its
+                    // bucket lives in the ProfilesManager model, so watch
+                    // that field through the target fingerprint as well.
+                    let target_content_settings_changed = ui_state
+                        .content_settings_edit_target()
+                        .is_some_and(|target_id| {
+                            fields.contains(&AppModelField::ProfilesManager) && {
+                                let fingerprint =
+                                    models::content_settings::target_state_fingerprint(
+                                        &model, &target_id,
+                                    );
+                                let changed =
+                                    last_target_content_settings_fingerprint != Some(fingerprint);
+                                last_target_content_settings_fingerprint = Some(fingerprint);
+                                changed
+                            }
+                        });
+                    let content_settings_changed =
+                        content_settings_changed || target_content_settings_changed;
                     let content_settings_sync_needed = first_render || content_settings_changed;
 
                     let board_sync_needed = (first_render
@@ -665,15 +685,13 @@ pub fn start_event_loop(
                     let search_cloned = search_sync_needed.then(|| model.search.clone());
                     let search_addons_cloned =
                         search_sync_needed.then(|| model.ctx.profile.addons.clone());
-                    let content_settings_cloned =
-                        (board_sync_needed || search_sync_needed || content_settings_sync_needed)
-                            .then(|| model.ctx.content_settings.clone());
+                    let content_settings_cloned = (board_sync_needed || search_sync_needed)
+                        .then(|| model.ctx.content_settings.clone());
                     let content_settings_snapshot_cloned =
                         content_settings_sync_needed.then(|| {
-                            (
-                                model.ctx.profile.addons.clone(),
-                                models::content_settings::can_customize(&model.ctx.profile),
-                                model.ctx.profile.auth.is_some(),
+                            models::content_settings::snapshot_for_sync(
+                                &model,
+                                ui_state.content_settings_edit_target().as_deref(),
                             )
                         });
 
@@ -793,13 +811,14 @@ pub fn start_event_loop(
                         }
                     }
 
-                    if let (Some((snapshot_addons, customize_allowed, authenticated)), Some(bucket)) =
-                        (&content_settings_snapshot_cloned, &content_settings_cloned)
+                    if let Some(snapshot) = &content_settings_snapshot_cloned
                         && let Some(view) = models::content_settings::build_sync(
-                            snapshot_addons,
-                            bucket,
-                            *customize_allowed,
-                            *authenticated,
+                            &snapshot.addons,
+                            &snapshot.bucket,
+                            snapshot.customize_allowed,
+                            snapshot.authenticated,
+                            &snapshot.target_profile_id,
+                            &snapshot.target_profile_name,
                         )
                     {
                         ui.emit(UiEvent::ContentSettingsSynced(view));
@@ -1180,7 +1199,8 @@ fn handle_cancelled_auth_completion(
 /// Resets content-settings projection and error state for an identity
 /// change, telling the frontend to drop any stale sync error. The clean
 /// snapshot for the new profile follows through the normal Ctx projection.
-fn reset_content_settings_sync(ui: &UiHandle) {
+fn reset_content_settings_sync(ui: &UiHandle, ui_state: &AppUiState) {
+    ui_state.set_content_settings_edit_target(None);
     let had_error = models::content_settings::clear_sync_error();
     models::content_settings::clear_sync_state();
     if had_error {
@@ -1242,7 +1262,7 @@ fn handle_core_event(
             crate::models::addons::clear_pending_order();
             models::calendar::clear_sync_state();
             models::board::clear_sync_state();
-            reset_content_settings_sync(ui);
+            reset_content_settings_sync(ui, ui_state);
             ui_state.set_guest_mode(false);
             let _ = ui_state.consume_profile_manager_operation();
             ui.emit(UiEvent::ProfileSwitchedCleanup);
@@ -1344,7 +1364,7 @@ fn handle_core_event(
             // by core without a completion; release its claim.
             ui_state.invalidate_inflight_refresh_user_pull();
             community_addons.reset_for_logout();
-            reset_content_settings_sync(ui);
+            reset_content_settings_sync(ui, ui_state);
             // Desktop credential settings follow the now-signed-out
             // (guest) scope from the live identity on every transition.
             spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
@@ -1396,7 +1416,7 @@ fn handle_core_event(
         }
         Event::UserAccountDeleted { .. } => {
             community_addons.reset_for_logout();
-            reset_content_settings_sync(ui);
+            reset_content_settings_sync(ui, ui_state);
             spawn_secure_settings_rebind(ui, live_profile_scope(runtime));
             ui.emit(UiEvent::Loading(false));
             ui.emit(UiEvent::LoggedOut);

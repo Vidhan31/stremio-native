@@ -16,14 +16,14 @@ use core_env::DesktopEnv;
 use stremio_core::{
     runtime::{
         Runtime, RuntimeAction,
-        msg::{Action, ActionCtx},
+        msg::{Action, ActionCtx, ActionProfilesManager},
     },
     types::{
         addon::Descriptor,
         content_settings::{
             ContentSettings, ContentSettingsBucket, ContentSettingsGroup, ContentSettingsKey,
         },
-        profile::Profile,
+        profile::{Profile, UserId},
     },
 };
 
@@ -169,6 +169,8 @@ pub fn build_sync(
     content_settings: &ContentSettingsBucket,
     customize_allowed: bool,
     authenticated: bool,
+    target_profile_id: &str,
+    target_profile_name: &str,
 ) -> Option<ContentSettingsSyncView> {
     let addon_by_url: HashMap<&str, &Descriptor> = addons
         .iter()
@@ -254,6 +256,8 @@ pub fn build_sync(
     let mut fingerprint = Fingerprint::new();
     fingerprint.bool(customize_allowed);
     fingerprint.bool(authenticated);
+    fingerprint.str(target_profile_id);
+    fingerprint.str(target_profile_name);
     for item in &items {
         fingerprint.str(&item.key);
         fingerprint.str(&item.group);
@@ -274,6 +278,8 @@ pub fn build_sync(
     Some(ContentSettingsSyncView {
         can_customize: customize_allowed,
         authenticated,
+        target_profile_id: target_profile_id.to_owned(),
+        target_profile_name: target_profile_name.to_owned(),
         items,
         board_total,
         board_visible,
@@ -284,29 +290,141 @@ pub fn build_sync(
     })
 }
 
+/// Resolved snapshot inputs for one projection: either the active
+/// profile's own bucket, or another profile's bucket held by the upstream
+/// `ProfilesManager` when the master account edits a sub-profile.
+#[derive(Debug)]
+pub struct ContentSettingsSnapshot {
+    pub addons: Vec<Descriptor>,
+    pub bucket: ContentSettingsBucket,
+    pub customize_allowed: bool,
+    pub authenticated: bool,
+    pub target_profile_id: String,
+    pub target_profile_name: String,
+}
+
+fn is_master_account(model: &AppModel) -> bool {
+    model
+        .ctx
+        .profile
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.user.is_master_account())
+}
+
+/// Whether the requested edit target names a profile other than the active
+/// one (an unknown or active id resolves to active-profile editing).
+fn is_other_target(model: &AppModel, target_id: &str) -> bool {
+    model
+        .ctx
+        .profile
+        .uid()
+        .as_ref()
+        .is_none_or(|uid| uid.0 != target_id)
+}
+
+/// Resolves the snapshot for the given edit target (`None` or the active
+/// profile's own id means the active bucket).
+#[must_use]
+pub fn snapshot_for_sync(
+    model: &AppModel,
+    target_profile_id: Option<&str>,
+) -> ContentSettingsSnapshot {
+    let authenticated = model.ctx.profile.auth.is_some();
+    let entitled = can_customize(&model.ctx.profile);
+    if let Some(target_id) = target_profile_id.filter(|id| is_other_target(model, id)) {
+        let target_id = target_id.to_owned();
+        let found = model
+            .profiles_manager
+            .profiles
+            .iter()
+            .find(|profile| profile.id.0 == target_id);
+        return match found {
+            Some(profile) => ContentSettingsSnapshot {
+                addons: profile.addons.clone().unwrap_or_default(),
+                bucket: profile.content_settings.clone().unwrap_or_default(),
+                customize_allowed: entitled
+                    && is_master_account(model)
+                    && profile.addons.is_some()
+                    && profile.content_settings.is_some(),
+                authenticated,
+                target_profile_id: target_id,
+                target_profile_name: profile.name.clone(),
+            },
+            // Unknown target: project an empty, disabled list for it
+            // rather than accidentally showing the active profile's items.
+            None => ContentSettingsSnapshot {
+                addons: Vec::new(),
+                bucket: ContentSettingsBucket::default(),
+                customize_allowed: false,
+                authenticated,
+                target_profile_id: target_id,
+                target_profile_name: String::new(),
+            },
+        };
+    }
+    ContentSettingsSnapshot {
+        addons: model.ctx.profile.addons.clone(),
+        bucket: model.ctx.content_settings.clone(),
+        customize_allowed: entitled,
+        authenticated,
+        target_profile_id: String::new(),
+        target_profile_name: String::new(),
+    }
+}
+
+/// Fingerprint of the targeted sub-profile's snapshot inputs, used by the
+/// event loop to re-project after `ProfilesManager` changes while a
+/// sub-profile is being edited.
+#[must_use]
+pub fn target_state_fingerprint(model: &AppModel, target_id: &str) -> SyncFingerprint {
+    let snapshot = snapshot_for_sync(model, Some(target_id));
+    let inner = state_fingerprint(
+        &snapshot.bucket,
+        &snapshot.addons,
+        snapshot.customize_allowed,
+        snapshot.authenticated,
+    );
+    let mut fingerprint = Fingerprint::new();
+    fingerprint.str(target_id);
+    fingerprint.str(&snapshot.target_profile_name);
+    fingerprint.bytes(&inner);
+    fingerprint.finish()
+}
+
 /// Projects the live runtime's content settings into [`UiEvent::ContentSettingsSynced`].
-pub fn sync_from_runtime(runtime: &Arc<Runtime<DesktopEnv, AppModel>>, ui: &UiHandle) {
-    let snapshot = runtime.model().ok().map(|model| {
-        (
-            model.ctx.profile.addons.clone(),
-            model.ctx.content_settings.clone(),
-            can_customize(&model.ctx.profile),
-            model.ctx.profile.auth.is_some(),
+pub fn sync_from_runtime(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    ui: &UiHandle,
+    ui_state: &AppUiState,
+) {
+    let target = ui_state.content_settings_edit_target();
+    let snapshot = runtime
+        .model()
+        .ok()
+        .map(|model| snapshot_for_sync(&model, target.as_deref()));
+    if let Some(snapshot) = snapshot
+        && let Some(view) = build_sync(
+            &snapshot.addons,
+            &snapshot.bucket,
+            snapshot.customize_allowed,
+            snapshot.authenticated,
+            &snapshot.target_profile_id,
+            &snapshot.target_profile_name,
         )
-    });
-    if let Some((addons, bucket, customize_allowed, authenticated)) = snapshot
-        && let Some(view) = build_sync(&addons, &bucket, customize_allowed, authenticated)
     {
         ui.emit(UiEvent::ContentSettingsSynced(view));
     }
 }
 
-/// Controller for active-profile catalog and stream-addon customization.
+/// Controller for catalog and stream-addon customization of the active
+/// profile, or of another profile when a master account targets one via
+/// [`Self::set_target_profile`].
 #[derive(Clone)]
 pub struct ContentSettingsController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     ui: UiHandle,
-    _ui_state: Arc<AppUiState>,
+    ui_state: Arc<AppUiState>,
 }
 
 impl_opaque_debug!(ContentSettingsController);
@@ -321,26 +439,69 @@ impl ContentSettingsController {
         Self {
             runtime,
             ui,
-            _ui_state: ui_state,
+            ui_state,
         }
     }
 
     /// Re-projects the current snapshot (e.g. when a customization page is shown).
     pub fn refresh(&self) {
-        sync_from_runtime(&self.runtime, &self.ui);
+        sync_from_runtime(&self.runtime, &self.ui, &self.ui_state);
+    }
+
+    /// Targets another profile's content settings for editing (master
+    /// account only). An empty id, or the active profile's own id, returns
+    /// to editing the active profile. Unknown ids are ignored.
+    pub fn set_target_profile(&self, profile_id: &str) {
+        let trimmed = profile_id.trim();
+        if trimmed.is_empty() {
+            self.ui_state.set_content_settings_edit_target(None);
+            self.refresh();
+            return;
+        }
+        let known = self.runtime.model().is_ok_and(|model| {
+            model
+                .profiles_manager
+                .profiles
+                .iter()
+                .any(|profile| profile.id.0 == trimmed)
+        });
+        if !known {
+            tracing::warn!(
+                profile_id = trimmed,
+                "ignoring unknown content settings target"
+            );
+            return;
+        }
+        self.ui_state
+            .set_content_settings_edit_target(Some(trimmed.to_owned()));
+        self.refresh();
+    }
+
+    /// Stops editing another profile and returns to the active profile.
+    pub fn clear_target_profile(&self) {
+        self.set_target_profile("");
     }
 
     /// Moves an item within its group, clamping the target into bounds and
     /// ignoring no-op moves. Unknown keys and non-entitled profiles are
     /// rejected without dispatching.
     pub fn move_item(&self, key: &str, target_position: usize) {
-        let Some((key, item, group_len)) = self.validated_item(key) else {
+        let Some((key, item, group_len, target)) = self.validated_item(key) else {
             return;
         };
         let Some(position) = clamp_move_position(item.position, target_position, group_len) else {
             return;
         };
-        self.dispatch(ActionCtx::UpdateContentPosition { key, position });
+        match target {
+            Some(profile_id) => {
+                self.dispatch_for_profile(ActionProfilesManager::UpdateContentPositionForProfile {
+                    profile_id,
+                    key,
+                    position,
+                });
+            }
+            None => self.dispatch(ActionCtx::UpdateContentPosition { key, position }),
+        }
     }
 
     /// Shows or hides an item. Upstream semantics: `state: true` means
@@ -350,34 +511,75 @@ impl ContentSettingsController {
         reason = "visible is the direct upstream visibility state for this item"
     )]
     pub fn set_visibility(&self, key: &str, visible: bool) {
-        let Some((key, item, _)) = self.validated_item(key) else {
+        let Some((key, item, _, target)) = self.validated_item(key) else {
             return;
         };
         if item.hidden != visible {
             return;
         }
-        self.dispatch(ActionCtx::UpdateContentVisibility {
-            key,
-            state: visible,
-        });
+        match target {
+            Some(profile_id) => self.dispatch_for_profile(
+                ActionProfilesManager::UpdateContentVisibilityForProfile {
+                    profile_id,
+                    key,
+                    state: visible,
+                },
+            ),
+            None => self.dispatch(ActionCtx::UpdateContentVisibility {
+                key,
+                state: visible,
+            }),
+        }
     }
 
     /// Sets a custom title, treating blank input as a reset to the default.
     pub fn set_title(&self, key: &str, title: &str) {
-        let Some((key, item, _)) = self.validated_item(key) else {
+        let Some((key, item, _, target)) = self.validated_item(key) else {
             return;
         };
         let title = normalize_title(title);
         if item.title == title {
             return;
         }
-        self.dispatch(ActionCtx::UpdateContentTitle { key, title });
+        match target {
+            Some(profile_id) => {
+                self.dispatch_for_profile(ActionProfilesManager::UpdateContentTitleForProfile {
+                    profile_id,
+                    key,
+                    title,
+                });
+            }
+            None => self.dispatch(ActionCtx::UpdateContentTitle { key, title }),
+        }
     }
 
     /// Re-pushes the full bucket to the cloud API for manual recovery after
-    /// a failed automatic push.
+    /// a failed automatic push. In sub-profile mode this re-saves that
+    /// profile's current weights (upstream has no separate push action
+    /// for non-active profiles).
     pub fn retry_sync(&self) {
-        self.dispatch(ActionCtx::PushContentSettingsToAPI);
+        let target_weights = self.runtime.model().ok().and_then(|model| {
+            let target_id = self.ui_state.content_settings_edit_target()?;
+            if !is_other_target(&model, &target_id) {
+                return None;
+            }
+            model
+                .profiles_manager
+                .profiles
+                .iter()
+                .find(|profile| profile.id.0 == target_id)
+                .and_then(|profile| profile.content_settings.as_ref())
+                .map(|bucket| (UserId(target_id), bucket.to_catalog_weights()))
+        });
+        match target_weights {
+            Some((profile_id, catalog_weights)) => {
+                self.dispatch_for_profile(ActionProfilesManager::UpdateContentSettingsForProfile {
+                    profile_id,
+                    catalog_weights,
+                });
+            }
+            None => self.dispatch(ActionCtx::PushContentSettingsToAPI),
+        }
     }
 
     fn dispatch(&self, action: ActionCtx) {
@@ -387,10 +589,22 @@ impl ContentSettingsController {
         });
     }
 
-    /// Parses the opaque key string and confirms the active profile is
-    /// entitled and still carries that entry. Returns the parsed key, the
-    /// stored settings, and the entry's group size for bounds checks.
-    fn validated_item(&self, key: &str) -> Option<(ContentSettingsKey, ContentSettings, usize)> {
+    fn dispatch_for_profile(&self, action: ActionProfilesManager) {
+        self.runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::ProfilesManager),
+            action: Action::ProfilesManager(action),
+        });
+    }
+
+    /// Parses the opaque key string and confirms the edit target (active
+    /// profile, or the targeted sub-profile) is entitled and still carries
+    /// that entry. Returns the parsed key, the stored settings, the
+    /// entry's group size for bounds checks, and the target profile id
+    /// (`None` for the active profile).
+    fn validated_item(
+        &self,
+        key: &str,
+    ) -> Option<(ContentSettingsKey, ContentSettings, usize, Option<UserId>)> {
         let parsed = match ContentSettingsKey::from_str(key) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -403,6 +617,30 @@ impl ContentSettingsController {
             tracing::debug!("ignoring content settings edit for a non-entitled profile");
             return None;
         }
+        let target_id = self.ui_state.content_settings_edit_target();
+        if let Some(target_id) = target_id.filter(|id| is_other_target(&model, id)) {
+            if !is_master_account(&model) {
+                tracing::debug!("ignoring sub-profile edit from a non-master account");
+                return None;
+            }
+            let profile = model
+                .profiles_manager
+                .profiles
+                .iter()
+                .find(|profile| profile.id.0 == target_id)?;
+            let bucket = profile.content_settings.as_ref()?;
+            if profile.addons.is_none() {
+                tracing::debug!("ignoring edit for a sub-profile whose addons are not fetched");
+                return None;
+            }
+            let item = bucket.items.get(&parsed)?.clone();
+            let group_len = bucket
+                .items
+                .values()
+                .filter(|settings| settings.group == item.group)
+                .count();
+            return Some((parsed, item, group_len, Some(UserId(target_id))));
+        }
         let item = model.ctx.content_settings.items.get(&parsed)?.clone();
         let group_len = model
             .ctx
@@ -411,7 +649,7 @@ impl ContentSettingsController {
             .values()
             .filter(|settings| settings.group == item.group)
             .count();
-        Some((parsed, item, group_len))
+        Some((parsed, item, group_len, None))
     }
 }
 
@@ -579,7 +817,8 @@ mod tests {
             (board_key.clone(), board_settings),
         ]);
 
-        let view = build_sync(&[addon], &bucket, true, true).expect("first projection emits");
+        let view =
+            build_sync(&[addon], &bucket, true, true, "", "").expect("first projection emits");
         assert!(view.can_customize);
         assert!(view.authenticated);
         assert_eq!(view.items.len(), 2, "orphaned catalog entry is dropped");
@@ -622,7 +861,9 @@ mod tests {
                 )],
                 &bucket,
                 true,
-                true
+                true,
+                "",
+                ""
             )
             .is_none()
         );
@@ -631,7 +872,7 @@ mod tests {
     #[test]
     fn build_sync_guest_projection_is_not_customizable() {
         clear_sync_state();
-        let view = build_sync(&[], &ContentSettingsBucket::default(), false, false)
+        let view = build_sync(&[], &ContentSettingsBucket::default(), false, false, "", "")
             .expect("guest projection emits");
         assert!(!view.can_customize);
         assert!(!view.authenticated);
@@ -647,8 +888,737 @@ mod tests {
         note_sync_error("stale".to_owned());
         clear_sync_state();
         assert!(!clear_sync_error(), "reset drops the recorded error");
-        let view = build_sync(&[], &ContentSettingsBucket::default(), false, false);
+        let view = build_sync(&[], &ContentSettingsBucket::default(), false, false, "", "");
         assert!(view.is_some(), "projection re-emits after reset");
+    }
+
+    fn runtime_controller_with_model(
+        model: crate::app_model::AppModel,
+    ) -> (
+        Arc<stremio_core::runtime::Runtime<DesktopEnv, crate::app_model::AppModel>>,
+        ContentSettingsController,
+        Arc<crate::ui_state::AppUiState>,
+    ) {
+        let (runtime, rx) =
+            stremio_core::runtime::Runtime::<DesktopEnv, crate::app_model::AppModel>::new(
+                model,
+                vec![],
+                100,
+            );
+        // Keep the receiver open for the test's lifetime (see event_loop tests).
+        std::mem::forget(rx);
+        let runtime = Arc::new(runtime);
+        let ui_state = Arc::new(crate::ui_state::AppUiState::new());
+        let controller = ContentSettingsController::new(
+            Arc::clone(&runtime),
+            crate::ui::UiHandle::noop(),
+            Arc::clone(&ui_state),
+        );
+        (runtime, controller, ui_state)
+    }
+
+    fn runtime_controller(
+        profile: Profile,
+        bucket: ContentSettingsBucket,
+    ) -> (
+        Arc<stremio_core::runtime::Runtime<DesktopEnv, crate::app_model::AppModel>>,
+        ContentSettingsController,
+    ) {
+        let model = crate::app_model::test_model(profile, bucket);
+        let (runtime, controller, _ui_state) = runtime_controller_with_model(model);
+        (runtime, controller)
+    }
+
+    fn wait_for_bucket(
+        runtime: &Arc<stremio_core::runtime::Runtime<DesktopEnv, crate::app_model::AppModel>>,
+        predicate: impl Fn(&ContentSettingsBucket) -> bool,
+    ) -> ContentSettingsBucket {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let bucket = runtime
+                .model()
+                .expect("runtime model readable")
+                .ctx
+                .content_settings
+                .clone();
+            if predicate(&bucket) {
+                return bucket;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for bucket state; last state: {bucket:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn group_positions(
+        bucket: &ContentSettingsBucket,
+        group: &ContentSettingsGroup,
+    ) -> Vec<(String, usize, bool, Option<String>)> {
+        let mut entries: Vec<(String, usize, bool, Option<String>)> = bucket
+            .items
+            .iter()
+            .filter(|(_, settings)| settings.group == *group)
+            .map(|(key, settings)| {
+                (
+                    key.to_string(),
+                    settings.position,
+                    settings.hidden,
+                    settings.title.clone(),
+                )
+            })
+            .collect();
+        entries.sort_by_key(|(_, position, _, _)| *position);
+        entries
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one runtime sequence covers all three groups plus the logout path"
+    )]
+    fn runtime_mutations_apply_across_groups_and_logout_disables() {
+        let addon = crate::models::fixture_addon(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([
+                {"id": "top", "type": "movie", "name": "Top Movies"},
+                {"id": "shows", "type": "series", "name": "Shows"},
+            ]),
+        );
+        let board_top = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &addon,
+            &addon.manifest.catalogs[0],
+        ));
+        let board_shows = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &addon,
+            &addon.manifest.catalogs[1],
+        ));
+        let search_top = ContentSettingsKey::from((
+            &ContentSettingsGroup::Search,
+            &addon,
+            &addon.manifest.catalogs[0],
+        ));
+        let streams_key = ContentSettingsKey::from((&ContentSettingsGroup::Streams, &addon));
+        let bucket = bucket_with(vec![
+            (
+                board_top.clone(),
+                ContentSettings {
+                    group: ContentSettingsGroup::Board,
+                    position: 0,
+                    hidden: false,
+                    title: None,
+                },
+            ),
+            (
+                board_shows.clone(),
+                ContentSettings {
+                    group: ContentSettingsGroup::Board,
+                    position: 1,
+                    hidden: false,
+                    title: None,
+                },
+            ),
+            (
+                search_top.clone(),
+                ContentSettings {
+                    group: ContentSettingsGroup::Search,
+                    position: 0,
+                    hidden: false,
+                    title: None,
+                },
+            ),
+            (
+                streams_key.clone(),
+                ContentSettings {
+                    group: ContentSettingsGroup::Streams,
+                    position: 0,
+                    hidden: false,
+                    title: None,
+                },
+            ),
+        ]);
+        let mut profile = entitled_profile(true);
+        profile.addons = vec![addon.clone()];
+        let (runtime, controller) = runtime_controller(profile, bucket);
+
+        controller.move_item(&board_top.to_string(), 99);
+        controller.set_visibility(&search_top.to_string(), false);
+        controller.set_title(&streams_key.to_string(), "  Alpha  ");
+
+        let bucket = wait_for_bucket(&runtime, |bucket| {
+            group_positions(bucket, &ContentSettingsGroup::Board)
+                .iter()
+                .map(|(_, position, _, _)| *position)
+                .collect::<Vec<_>>()
+                == [0, 1]
+                && bucket
+                    .items
+                    .get(&search_top)
+                    .is_some_and(|item| item.hidden)
+                && bucket
+                    .items
+                    .get(&streams_key)
+                    .is_some_and(|item| item.title.as_deref() == Some("Alpha"))
+        });
+        let board = group_positions(&bucket, &ContentSettingsGroup::Board);
+        assert_eq!(
+            board[0].0,
+            board_shows.to_string(),
+            "shows promoted to the top"
+        );
+        assert_eq!(
+            board[1].0,
+            board_top.to_string(),
+            "top clamped to the last slot"
+        );
+
+        clear_sync_state();
+        let view = build_sync(std::slice::from_ref(&addon), &bucket, true, true, "", "")
+            .expect("projection emits after mutations");
+        assert_eq!(view.board_visible, 2);
+        assert_eq!(
+            view.search_visible, 0,
+            "hidden search catalog projects as invisible"
+        );
+        let stream_item = view
+            .items
+            .iter()
+            .find(|item| item.group == "Streams")
+            .expect("streams item projected");
+        assert_eq!(stream_item.effective_title, "Alpha");
+
+        // Logout clears the bucket upstream and disables further edits.
+        runtime.dispatch(stremio_core::runtime::RuntimeAction {
+            field: Some(crate::app_model::AppModelField::Ctx),
+            action: stremio_core::runtime::msg::Action::Ctx(
+                stremio_core::runtime::msg::ActionCtx::Logout,
+            ),
+        });
+        let bucket = wait_for_bucket(&runtime, |bucket| bucket.items.is_empty());
+        assert!(bucket.items.is_empty(), "logout empties the bucket");
+        controller.move_item(&board_top.to_string(), 0);
+        controller.set_visibility(&board_top.to_string(), true);
+        controller.set_title(&board_top.to_string(), "Nope");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let after = runtime
+            .model()
+            .expect("runtime model readable")
+            .ctx
+            .content_settings
+            .clone();
+        assert!(
+            after.items.is_empty(),
+            "guest edits are rejected, bucket stays empty"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one runtime sequence covers install population and uninstall reconciliation"
+    )]
+    fn runtime_install_populates_bucket_and_uninstall_reconciles() {
+        use stremio_core::runtime::msg::{Action, ActionCtx};
+
+        let addon_a = crate::models::fixture_addon(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([{"id": "top", "type": "movie", "name": "Top Movies"}]),
+        );
+        let addon_b = crate::models::fixture_addon(
+            "https://addon-b.example/manifest.json",
+            "Addon B",
+            serde_json::json!([
+                {"id": "b-one", "type": "movie", "name": "B One"},
+                {"id": "b-two", "type": "series", "name": "B Two"},
+            ]),
+        );
+        let mut bucket = bucket_with(vec![
+            (
+                ContentSettingsKey::from((
+                    &ContentSettingsGroup::Board,
+                    &addon_a,
+                    &addon_a.manifest.catalogs[0],
+                )),
+                ContentSettings {
+                    group: ContentSettingsGroup::Board,
+                    position: 0,
+                    hidden: false,
+                    title: Some("Mine".to_owned()),
+                },
+            ),
+            (
+                ContentSettingsKey::from((&ContentSettingsGroup::Streams, &addon_a)),
+                ContentSettings {
+                    group: ContentSettingsGroup::Streams,
+                    position: 0,
+                    hidden: false,
+                    title: None,
+                },
+            ),
+        ]);
+        let mut profile = entitled_profile(true);
+        profile.addons = vec![addon_a];
+        // Real buckets always carry the owning profile uid; upstream
+        // rebuilds the bucket from scratch on a uid mismatch.
+        bucket.uid = profile.uid();
+        let (runtime, _controller) = runtime_controller(profile, bucket);
+
+        runtime.dispatch(stremio_core::runtime::RuntimeAction {
+            field: Some(crate::app_model::AppModelField::Ctx),
+            action: Action::Ctx(ActionCtx::InstallAddon(addon_b.clone())),
+        });
+        let bucket = wait_for_bucket(&runtime, |bucket| {
+            bucket.items.keys().any(|key| {
+                key.transport_url == addon_b.transport_url
+                    && matches!(key.group, ContentSettingsGroup::Board)
+            })
+        });
+        let board = group_positions(&bucket, &ContentSettingsGroup::Board);
+        assert_eq!(board.len(), 3, "new addon catalogs appended: {board:?}");
+        assert_eq!(
+            board
+                .iter()
+                .map(|(_, position, _, _)| *position)
+                .collect::<Vec<_>>(),
+            [0, 1, 2],
+            "board positions stay contiguous after install"
+        );
+        assert_eq!(
+            board[0].3.as_deref(),
+            Some("Mine"),
+            "existing customization untouched"
+        );
+        let streams = group_positions(&bucket, &ContentSettingsGroup::Streams);
+        assert_eq!(
+            streams.len(),
+            2,
+            "new addon gets a Streams entry: {streams:?}"
+        );
+        assert_eq!(
+            streams
+                .iter()
+                .map(|(_, position, _, _)| *position)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+
+        runtime.dispatch(stremio_core::runtime::RuntimeAction {
+            field: Some(crate::app_model::AppModelField::Ctx),
+            action: Action::Ctx(ActionCtx::UninstallAddon(addon_b.clone())),
+        });
+        let bucket = wait_for_bucket(&runtime, |bucket| {
+            !bucket
+                .items
+                .keys()
+                .any(|key| key.transport_url == addon_b.transport_url)
+        });
+        assert_eq!(
+            group_positions(&bucket, &ContentSettingsGroup::Board).len(),
+            1
+        );
+        assert_eq!(
+            group_positions(&bucket, &ContentSettingsGroup::Board)[0].1,
+            0,
+            "remaining position renormalized to 0"
+        );
+        assert_eq!(
+            group_positions(&bucket, &ContentSettingsGroup::Streams).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn pull_weights_reconcile_order_and_hidden_without_clobbering_local_title() {
+        use stremio_core::types::content_settings::{CatalogWeight, CatalogWeights};
+
+        let addon = crate::models::fixture_addon(
+            "https://addon-a.example/manifest.json",
+            "Addon A",
+            serde_json::json!([
+                {"id": "top", "type": "movie", "name": "Top Movies"},
+                {"id": "shows", "type": "series", "name": "Shows"},
+            ]),
+        );
+        let top_key = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &addon,
+            &addon.manifest.catalogs[0],
+        ));
+        let shows_key = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &addon,
+            &addon.manifest.catalogs[1],
+        ));
+        let mut bucket = bucket_with(vec![
+            (
+                top_key.clone(),
+                ContentSettings {
+                    group: ContentSettingsGroup::Board,
+                    position: 1,
+                    hidden: false,
+                    title: Some("Mine".to_owned()),
+                },
+            ),
+            (
+                shows_key.clone(),
+                ContentSettings {
+                    group: ContentSettingsGroup::Board,
+                    position: 0,
+                    hidden: false,
+                    title: None,
+                },
+            ),
+        ]);
+
+        // Remote weights (ids derive from local positions): top first and
+        // hidden, carrying no title so the local rename must survive.
+        bucket.update_from_catalog_weights(CatalogWeights {
+            board: vec![CatalogWeight::Simple(-2), CatalogWeight::Simple(1)],
+            search: vec![],
+            streams: vec![],
+        });
+
+        let top = bucket.items.get(&top_key).expect("top entry");
+        assert_eq!(top.position, 0);
+        assert!(top.hidden);
+        assert_eq!(
+            top.title.as_deref(),
+            Some("Mine"),
+            "title-only local state is not clobbered"
+        );
+        let shows = bucket.items.get(&shows_key).expect("shows entry");
+        assert_eq!(shows.position, 1);
+        assert!(!shows.hidden);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn content_settings_survive_checkpoint_and_reinit() {
+        let _lifecycle_guard = crate::db::DB_LIFECYCLE_TEST_LOCK.lock().await;
+        let temp_dir = std::env::temp_dir().join(format!(
+            "stremio-content-settings-restart-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("temp dir");
+        let db_path = temp_dir.join("restart.db");
+
+        let bucket = bucket_with(vec![catalog_item(
+            ContentSettingsGroup::Board,
+            3,
+            true,
+            Some("Mine"),
+        )]);
+
+        crate::db::init_db(&db_path).await.expect("first init_db");
+        core_env::set_profile_storage(
+            stremio_core::constants::CONTENT_SETTINGS_STORAGE_KEY,
+            Some(&bucket),
+        )
+        .await
+        .expect("store bucket");
+        // Clean shutdown checkpoints the WAL; a re-init must read the same
+        // bucket back (the cold-restart path used at app startup).
+        crate::db::close_and_checkpoint_db()
+            .await
+            .expect("checkpoint on shutdown");
+
+        crate::db::init_db(&db_path).await.expect("second init_db");
+        let restored: ContentSettingsBucket =
+            core_env::get_profile_storage(stremio_core::constants::CONTENT_SETTINGS_STORAGE_KEY)
+                .await
+                .expect("read bucket")
+                .expect("bucket stored");
+        assert_eq!(
+            restored, bucket,
+            "customizations survive checkpoint + restart"
+        );
+
+        crate::db::close_and_checkpoint_db()
+            .await
+            .expect("final checkpoint");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one runtime sequence covers targeting, edits, gates, and returning to the active profile"
+    )]
+    fn runtime_subprofile_edits_apply_without_touching_active() {
+        use stremio_core::types::profile::UserProfile;
+
+        let master_addon = crate::models::fixture_addon(
+            "https://addon-master.example/manifest.json",
+            "Master Addon",
+            serde_json::json!([{"id": "top", "type": "movie", "name": "Top Movies"}]),
+        );
+        let sub_addon = crate::models::fixture_addon(
+            "https://addon-sub.example/manifest.json",
+            "Sub Addon",
+            serde_json::json!([
+                {"id": "b-one", "type": "movie", "name": "B One"},
+                {"id": "b-two", "type": "series", "name": "B Two"},
+            ]),
+        );
+        let sub_b1 = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &sub_addon,
+            &sub_addon.manifest.catalogs[0],
+        ));
+        let sub_b2 = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &sub_addon,
+            &sub_addon.manifest.catalogs[1],
+        ));
+        let sub_streams = ContentSettingsKey::from((&ContentSettingsGroup::Streams, &sub_addon));
+        let active_bucket = bucket_with(vec![(
+            ContentSettingsKey::from((
+                &ContentSettingsGroup::Board,
+                &master_addon,
+                &master_addon.manifest.catalogs[0],
+            )),
+            ContentSettings {
+                group: ContentSettingsGroup::Board,
+                position: 0,
+                hidden: false,
+                title: None,
+            },
+        )]);
+        let sub_bucket = bucket_with(vec![
+            (
+                sub_b1.clone(),
+                ContentSettings {
+                    group: ContentSettingsGroup::Board,
+                    position: 0,
+                    hidden: false,
+                    title: None,
+                },
+            ),
+            (
+                sub_b2.clone(),
+                ContentSettings {
+                    group: ContentSettingsGroup::Board,
+                    position: 1,
+                    hidden: false,
+                    title: None,
+                },
+            ),
+            (
+                sub_streams.clone(),
+                ContentSettings {
+                    group: ContentSettingsGroup::Streams,
+                    position: 0,
+                    hidden: false,
+                    title: None,
+                },
+            ),
+        ]);
+        let mut profile = entitled_profile(true);
+        profile.addons = vec![master_addon.clone()];
+        let active_uid = profile.uid().expect("signed-in fixture");
+        let mut model = crate::app_model::test_model(profile, active_bucket.clone());
+        model.profiles_manager.profiles = vec![
+            UserProfile {
+                id: active_uid.clone(),
+                name: "Master".to_owned(),
+                has_pin: false,
+                can_manage_addons: true,
+                locked: false,
+                avatar: None,
+                gravatar: None,
+                is_master: Some(true),
+                selected: Some(true),
+                addons: Some(vec![master_addon]),
+                content_settings: Some(active_bucket.clone()),
+            },
+            UserProfile {
+                id: UserId("sub-1".to_owned()),
+                name: "Kids".to_owned(),
+                has_pin: false,
+                can_manage_addons: true,
+                locked: false,
+                avatar: None,
+                gravatar: None,
+                is_master: Some(false),
+                selected: Some(false),
+                addons: Some(vec![sub_addon]),
+                content_settings: Some(sub_bucket),
+            },
+            UserProfile {
+                id: UserId("unfetched-1".to_owned()),
+                name: "Later".to_owned(),
+                has_pin: false,
+                can_manage_addons: true,
+                locked: false,
+                avatar: None,
+                gravatar: None,
+                is_master: Some(false),
+                selected: Some(false),
+                addons: None,
+                content_settings: None,
+            },
+        ];
+        let (runtime, controller, ui_state) = runtime_controller_with_model(model);
+
+        controller.set_target_profile("sub-1");
+        let snapshot = snapshot_for_sync(
+            &runtime.model().expect("runtime model readable"),
+            Some("sub-1"),
+        );
+        assert!(
+            snapshot.customize_allowed,
+            "master + entitled + fetched sub-profile"
+        );
+        assert_eq!(snapshot.target_profile_name, "Kids");
+        assert_eq!(snapshot.bucket.items.len(), 3);
+
+        controller.move_item(&sub_b1.to_string(), 99);
+        controller.set_visibility(&sub_b1.to_string(), false);
+        controller.set_title(&sub_streams.to_string(), "KidStreams");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let model = runtime.model().expect("runtime model readable");
+            let sub = model
+                .profiles_manager
+                .profiles
+                .iter()
+                .find(|profile| profile.id.0 == "sub-1")
+                .and_then(|profile| profile.content_settings.as_ref());
+            let done = sub.is_some_and(|bucket| {
+                bucket
+                    .items
+                    .get(&sub_b1)
+                    .is_some_and(|item| item.position == 1 && item.hidden)
+                    && bucket
+                        .items
+                        .get(&sub_b2)
+                        .is_some_and(|item| item.position == 0 && !item.hidden)
+                    && bucket
+                        .items
+                        .get(&sub_streams)
+                        .is_some_and(|item| item.title.as_deref() == Some("KidStreams"))
+            });
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for sub-profile edits; profiles: {:?}",
+                model.profiles_manager.profiles
+            );
+            drop(model);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let model = runtime.model().expect("runtime model readable");
+        assert_eq!(
+            model.ctx.content_settings, active_bucket,
+            "active bucket untouched by sub-profile edits"
+        );
+        drop(model);
+
+        // Unknown targets are ignored; targeting the active id and
+        // clearing both resolve back to the active profile.
+        controller.set_target_profile("nope");
+        assert_eq!(
+            ui_state.content_settings_edit_target().as_deref(),
+            Some("sub-1")
+        );
+        controller.set_target_profile(&active_uid.0);
+        let snapshot = snapshot_for_sync(
+            &runtime.model().expect("runtime model readable"),
+            ui_state.content_settings_edit_target().as_deref(),
+        );
+        assert!(
+            snapshot.target_profile_id.is_empty(),
+            "active id resolves to active editing"
+        );
+        assert_eq!(snapshot.bucket, active_bucket);
+
+        // A profile whose addons were never fetched cannot be edited.
+        controller.set_target_profile("unfetched-1");
+        let snapshot = snapshot_for_sync(
+            &runtime.model().expect("runtime model readable"),
+            Some("unfetched-1"),
+        );
+        assert!(
+            !snapshot.customize_allowed,
+            "unfetched sub-profile is not editable"
+        );
+        controller.clear_target_profile();
+        assert_eq!(ui_state.content_settings_edit_target(), None);
+    }
+
+    #[test]
+    fn subprofile_edits_rejected_for_non_master_accounts() {
+        use stremio_core::types::profile::UserProfile;
+
+        let sub_addon = crate::models::fixture_addon(
+            "https://addon-sub.example/manifest.json",
+            "Sub Addon",
+            serde_json::json!([{"id": "b-one", "type": "movie", "name": "B One"}]),
+        );
+        let sub_key = ContentSettingsKey::from((
+            &ContentSettingsGroup::Board,
+            &sub_addon,
+            &sub_addon.manifest.catalogs[0],
+        ));
+        let sub_bucket = bucket_with(vec![(
+            sub_key.clone(),
+            ContentSettings {
+                group: ContentSettingsGroup::Board,
+                position: 0,
+                hidden: false,
+                title: None,
+            },
+        )]);
+        let mut profile = entitled_profile(true);
+        // This signed-in user is a sub-profile of master-1, not the master.
+        profile.auth.as_mut().expect("auth fixture").user.parent_id =
+            Some(UserId("master-1".to_owned()));
+        let mut model = crate::app_model::test_model(profile, ContentSettingsBucket::default());
+        model.profiles_manager.profiles = vec![UserProfile {
+            id: UserId("sibling-1".to_owned()),
+            name: "Sibling".to_owned(),
+            has_pin: false,
+            can_manage_addons: true,
+            locked: false,
+            avatar: None,
+            gravatar: None,
+            is_master: Some(false),
+            selected: Some(false),
+            addons: Some(vec![sub_addon]),
+            content_settings: Some(sub_bucket.clone()),
+        }];
+        let (runtime, controller, _ui_state) = runtime_controller_with_model(model);
+
+        controller.set_target_profile("sibling-1");
+        controller.set_title(&sub_key.to_string(), "Nope");
+        controller.set_visibility(&sub_key.to_string(), false);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        let model = runtime.model().expect("runtime model readable");
+        let sibling = model
+            .profiles_manager
+            .profiles
+            .iter()
+            .find(|profile| profile.id.0 == "sibling-1")
+            .expect("sibling profile");
+        assert_eq!(
+            sibling.content_settings.as_ref(),
+            Some(&sub_bucket),
+            "non-master edits rejected without dispatching"
+        );
+        let snapshot = snapshot_for_sync(&model, Some("sibling-1"));
+        assert!(!snapshot.customize_allowed);
     }
 
     #[test]

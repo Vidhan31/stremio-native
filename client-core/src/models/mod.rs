@@ -594,6 +594,63 @@ mod tests {
     }
 
     #[test]
+    fn initial_catalog_load_range_covers_unloaded_top_rows_only() {
+        use stremio_core::{
+            models::{
+                catalogs_with_extra::Selected,
+                common::{Loadable, ResourceLoadable},
+            },
+            types::{
+                addon::{ResourcePath, ResourceRequest},
+                resource::MetaItemPreview,
+            },
+        };
+
+        type PageContent =
+            Option<Loadable<Vec<MetaItemPreview>, stremio_core::models::common::ResourceError>>;
+        let page = |content: PageContent| ResourceLoadable {
+            request: ResourceRequest {
+                base: url::Url::parse("https://addon-a.example/manifest.json").expect("valid url"),
+                path: ResourcePath {
+                    resource: "catalog".to_owned(),
+                    r#type: "movie".to_owned(),
+                    id: "top".to_owned(),
+                    extra: vec![],
+                },
+            },
+            content,
+        };
+        let catalogs = |contents: Vec<PageContent>| CatalogsWithExtra {
+            selected: Some(Selected {
+                r#type: None,
+                extra: vec![],
+            }),
+            catalogs: contents
+                .into_iter()
+                .map(|content| vec![page(content)])
+                .collect(),
+            ..Default::default()
+        };
+
+        // 20 rows, none loaded (the state after unhiding rows until now
+        // hidden): the top preload window is requested.
+        let unloaded = catalogs(vec![None; 20]);
+        assert_eq!(initial_catalog_load_range(&unloaded), Some(0..6));
+
+        // Everything already loaded: no range, no redundant fetch.
+        let loaded = catalogs(vec![
+            Some(Loadable::Ready(Vec::<MetaItemPreview>::new()));
+            20
+        ]);
+        assert_eq!(initial_catalog_load_range(&loaded), None);
+
+        // No board selection: never load.
+        let mut unselected = catalogs(vec![None; 3]);
+        unselected.selected = None;
+        assert_eq!(initial_catalog_load_range(&unselected), None);
+    }
+
+    #[test]
     fn bounded_catalog_load_range_skips_an_already_loaded_window() {
         let range = bounded_catalog_load_range(50, 20, 24, |_| false);
 

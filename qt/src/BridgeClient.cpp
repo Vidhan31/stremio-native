@@ -396,6 +396,15 @@ struct CallbackAccess {
         postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustSearchResultsSynced(state); });
     }
 
+    static void onContentSettingsSynced(std::size_t receiver, const ContentSettingsSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustContentSettingsSynced(state); });
+    }
+
+    static void onContentSettingsSyncError(std::size_t receiver, const QString& message) {
+        postToReceiver(receiver,
+                       [message](BridgeClient* client) { client->handleRustContentSettingsSyncError(message); });
+    }
+
     static void onAddonsSynced(std::size_t receiver, const AddonsSyncState& state) {
         postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustAddonsSynced(state); });
     }
@@ -473,6 +482,8 @@ struct BridgeClient::Impl {
     std::optional<SearchResultsSyncState> lastSearchResults;
     std::optional<AddonsSyncState> lastAddons;
     std::optional<AddonDetailsSyncState> lastAddonDetails;
+    std::optional<ContentSettingsSyncState> lastContentSettings;
+    QString lastContentSettingsError;
 };
 
 BridgeClient::BridgeClient(QObject* parent)
@@ -923,6 +934,15 @@ void BridgeClient::replayAddonsState() const {
     }
 }
 
+void BridgeClient::replayContentSettingsState() const {
+    if (m_impl->lastContentSettings.has_value()) {
+        emit const_cast<BridgeClient*>(this)->contentSettingsSynced(*m_impl->lastContentSettings);
+    }
+    if (!m_impl->lastContentSettingsError.isEmpty()) {
+        emit const_cast<BridgeClient*>(this)->contentSettingsSyncError(m_impl->lastContentSettingsError);
+    }
+}
+
 void BridgeClient::handleRustLoading(bool loading) {
     m_loading = loading;
     if (auto* app = QCoreApplication::instance()) {
@@ -986,6 +1006,8 @@ void BridgeClient::handleRustProfileSwitchedCleanup() {
     m_impl->lastStreams.reset();
     m_impl->lastProviders.clear();
     m_impl->lastSearchResults.reset();
+    m_impl->lastContentSettings.reset();
+    m_impl->lastContentSettingsError.clear();
     emit profileSwitchedCleanup();
 }
 
@@ -1045,6 +1067,8 @@ void BridgeClient::handleRustGuestLogin() {
 }
 
 void BridgeClient::handleRustLoggedOut() {
+    m_impl->lastContentSettings.reset();
+    m_impl->lastContentSettingsError.clear();
     m_impl->lastAuth = AuthState {};
     // A cloud picker left open across logout must not replay as open
     // for a later-created controller; the picker also closes itself
@@ -1198,6 +1222,16 @@ void BridgeClient::handleRustSearchSubmitted(const QString& query) {
 void BridgeClient::handleRustSearchResultsSynced(const SearchResultsSyncState& state) {
     m_impl->lastSearchResults = state;
     emit searchResultsSynced(state);
+}
+
+void BridgeClient::handleRustContentSettingsSynced(const ContentSettingsSyncState& state) {
+    m_impl->lastContentSettings = state;
+    emit contentSettingsSynced(state);
+}
+
+void BridgeClient::handleRustContentSettingsSyncError(const QString& message) {
+    m_impl->lastContentSettingsError = message;
+    emit contentSettingsSyncError(message);
 }
 
 void BridgeClient::handleRustAddonsSynced(const AddonsSyncState& state) {
@@ -1678,6 +1712,44 @@ void on_search_results_synced(std::size_t receiver, const SearchResultsSyncData&
                                                            .loading = data.loading,
                                                            .sections = stremio::qt::convertBoardSections(data.sections),
                                                        });
+}
+
+void on_content_settings_synced(std::size_t receiver, const BridgeContentSettingsSync& data) {
+    QVector<stremio::qt::ContentSettingsItemEntry> items;
+    items.reserve(static_cast<qsizetype>(data.items.size()));
+    for (const auto& item : data.items) {
+        items.append(stremio::qt::ContentSettingsItemEntry {
+            .key = stremio::qt::toQString(item.key),
+            .group = stremio::qt::toQString(item.group),
+            .position = item.position,
+            .visible = item.visible,
+            .customTitle = stremio::qt::toQString(item.custom_title),
+            .defaultTitle = stremio::qt::toQString(item.default_title),
+            .effectiveTitle = stremio::qt::toQString(item.effective_title),
+            .addonName = stremio::qt::toQString(item.addon_name),
+            .catalogType = stremio::qt::toQString(item.catalog_type),
+            .catalogId = stremio::qt::toQString(item.catalog_id),
+            .transportUrl = stremio::qt::toQString(item.transport_url),
+        });
+    }
+    stremio::qt::CallbackAccess::onContentSettingsSynced(
+        receiver, stremio::qt::ContentSettingsSyncState {
+                      .canCustomize = data.can_customize,
+                      .authenticated = data.authenticated,
+                      .targetProfileId = stremio::qt::toQString(data.target_profile_id),
+                      .targetProfileName = stremio::qt::toQString(data.target_profile_name),
+                      .items = std::move(items),
+                      .boardTotal = data.board_total,
+                      .boardVisible = data.board_visible,
+                      .searchTotal = data.search_total,
+                      .searchVisible = data.search_visible,
+                      .streamsTotal = data.streams_total,
+                      .streamsVisible = data.streams_visible,
+                  });
+}
+
+void on_content_settings_sync_error(std::size_t receiver, rust::Str message) {
+    stremio::qt::CallbackAccess::onContentSettingsSyncError(receiver, stremio::qt::toQString(message));
 }
 
 void on_addons_synced(std::size_t receiver, const AddonsSyncData& data) {
