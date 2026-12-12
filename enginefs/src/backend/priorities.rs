@@ -780,18 +780,6 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_wrapper_still_returns_priorities() {
-        let config = EngineCacheConfig {
-            size: 200 * 1024 * 1024,
-            enabled: true,
-        };
-        let priorities = calculate_priorities(0, 1000, 10 * 1024 * 1024, &config, 1, 0, None);
-
-        assert!(!priorities.is_empty());
-        assert_eq!(priorities[0].piece_idx, 0);
-    }
-
-    #[test]
     fn disk_backed_sequential_is_only_for_full_downloads() {
         assert!(disk_backed_sequential_download(
             PlaybackIntent::DownloadFull

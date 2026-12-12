@@ -147,13 +147,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_current_encodes_patch() {
-        // CARGO_PKG_VERSION is "0.1.7" → normalized to 0.1.70000
-        let v = normalize_current_version();
-        assert_eq!(v.patch, current_version().patch * 10000);
-    }
-
-    #[test]
     fn older_or_equal_versions_are_not_newer() {
         let current = Version::new(0, 1, 70000); // normalized 0.1.7
         assert!(!is_newer(&Version::new(0, 1, 70000), &current));

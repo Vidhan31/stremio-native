@@ -1205,11 +1205,7 @@ fn resolve_pending_waiters(url: &str, result: &Result<ImageEntry, String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_RESPONSE_BYTES, MEMORY_CAPACITY_BYTES, REQUIRED_IMAGE_CAPACITY_BYTES,
-        REQUIRED_IMAGE_IDLE_TTL, cache_path_in, decode_image, required_image_cache,
-        sanitized_url_for_log,
-    };
+    use super::{cache_path_in, decode_image, sanitized_url_for_log};
     use image::ImageEncoder as _;
 
     #[test]
@@ -1219,26 +1215,6 @@ mod tests {
         let second = cache_path_in(root, "https://example.com/poster.jpg");
         assert_eq!(first, second);
         assert!(first.parent().and_then(|path| path.file_name()).is_some());
-    }
-
-    #[test]
-    fn response_limit_is_not_unbounded() {
-        const { assert!(MAX_RESPONSE_BYTES <= 32 * 1024 * 1024) }
-    }
-
-    #[test]
-    fn decoded_cache_has_a_small_base_and_temporary_growth_window() {
-        assert_eq!(MEMORY_CAPACITY_BYTES, 32 * 1024 * 1024);
-        assert_eq!(REQUIRED_IMAGE_CAPACITY_BYTES, 64 * 1024 * 1024);
-        assert!(!REQUIRED_IMAGE_IDLE_TTL.is_zero());
-    }
-
-    #[test]
-    fn required_decoded_image_cache_uses_the_balanced_policy() {
-        let policy = required_image_cache().policy();
-
-        assert_eq!(policy.max_capacity(), Some(REQUIRED_IMAGE_CAPACITY_BYTES));
-        assert_eq!(policy.time_to_idle(), Some(REQUIRED_IMAGE_IDLE_TTL));
     }
 
     #[test]

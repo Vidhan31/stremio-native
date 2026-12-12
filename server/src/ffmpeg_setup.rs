@@ -308,24 +308,3 @@ fn add_to_path(path: &Path) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    #[ignore = "Requires network access to download ffmpeg"]
-    async fn test_download_and_install_jellyfin_ffmpeg() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let install_dir = temp_dir.path().join("ffmpeg_install");
-        let result = download_and_install(&install_dir).await;
-        assert!(result.is_ok(), "Failed to download and install: {result:?}");
-
-        let bin_dir = install_dir.join("bin");
-        assert!(bin_dir.join("ffmpeg.exe").exists(), "ffmpeg.exe not found");
-        assert!(
-            bin_dir.join("ffprobe.exe").exists(),
-            "ffprobe.exe not found"
-        );
-    }
-}

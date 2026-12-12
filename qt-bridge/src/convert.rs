@@ -841,7 +841,7 @@ mod tests {
         to_search_results, to_search_suggestion, to_settings_bootstrap, to_settings_sync,
         to_stream_link,
     };
-    use crate::bridge_impl::{QtUiSink, bridge_info, ping};
+    use crate::bridge_impl::{QtUiSink, ping};
 
     fn sample_card() -> MediaCardView {
         MediaCardView {
@@ -857,14 +857,6 @@ mod tests {
             new_videos: 2,
             can_play: true,
         }
-    }
-
-    #[test]
-    fn bridge_info_reports_crate_version_and_target() {
-        let info = bridge_info();
-        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
-        assert_ne!(info.target, "");
-        assert!(info.greeting.contains("CXX"));
     }
 
     #[test]

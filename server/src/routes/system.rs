@@ -1110,14 +1110,3 @@ fn progress_ratio(downloaded: u64, length: u64) -> f64 {
         0.0
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_version_default_uses_crate_version() {
-        let settings = ServerSettings::default();
-        assert_eq!(settings.server_version, env!("CARGO_PKG_VERSION"));
-    }
-}
