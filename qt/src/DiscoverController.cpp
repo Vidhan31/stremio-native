@@ -92,10 +92,6 @@ QString DiscoverController::posterShape() const {
     return m_posterShape;
 }
 
-int DiscoverController::columnCount() const {
-    return m_columnCount;
-}
-
 DiscoverFilterModel* DiscoverController::extraOptionsModel() const {
     return m_extraOptionsModel;
 }
@@ -226,7 +222,6 @@ void DiscoverController::handleDiscoverSynced(const DiscoverSyncState& state) {
     m_selectedAddonInstalled = state.selectedAddonInstalled;
     m_selectedAddonName = state.selectedAddonName;
     m_posterShape = state.posterShape.isEmpty() ? QStringLiteral("poster") : state.posterShape;
-    m_columnCount = qMax(1, state.columnCount);
     m_extraOptionsModel->setOptions(state.extraOptions);
     m_itemsModel->setCards(state.items);
     emit discoverChanged();

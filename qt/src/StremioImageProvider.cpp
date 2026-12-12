@@ -383,12 +383,6 @@ void StremioImageProvider::setBridgeClient(BridgeClient* bridge) {
     }
 }
 
-void StremioImageProvider::setAvatarImage(const QImage& image) {
-    QImage converted = toSceneGraphFormat(image);
-    const QMutexLocker lock(&m_registry->mutex);
-    m_registry->avatarImage = std::move(converted);
-}
-
 void StremioImageProvider::detach() {
     QHash<std::uint64_t, StremioImageResponse*> remaining;
     {
@@ -421,31 +415,6 @@ QString StremioImageProvider::decodeImageUrl(const QString& id) {
 }
 
 QQuickImageResponse* StremioImageProvider::requestImageResponse(const QString& id, const QSize& requestedSize) {
-    if (id == QStringLiteral("avatar") || id.startsWith(QStringLiteral("avatar?"))) {
-        QImage avatar;
-        {
-            const QMutexLocker lock(&m_registry->mutex);
-            avatar = m_registry->avatarImage;
-        }
-        avatar = toSceneGraphFormat(scaleIfRequested(std::move(avatar), requestedSize));
-        auto* response = new StremioImageResponse(m_registry, 0, requestedSize);
-        const QPointer<StremioImageResponse> weakResponse(response);
-        QMetaObject::invokeMethod(
-            response,
-            [weakResponse, avatar]() {
-                if (weakResponse.isNull()) {
-                    return;
-                }
-                if (avatar.isNull()) {
-                    weakResponse->finishWithImage({}, QStringLiteral("No avatar image available"));
-                } else {
-                    weakResponse->finishWithImage(avatar, {});
-                }
-            },
-            Qt::QueuedConnection);
-        return response;
-    }
-
     const QString url = decodeImageUrl(id);
     if (url.isEmpty() || m_bridge.isNull()) {
         auto* response = new StremioImageResponse(m_registry, 0, requestedSize);

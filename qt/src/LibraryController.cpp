@@ -70,10 +70,6 @@ QString LibraryController::searchQuery() const {
     return m_searchQuery;
 }
 
-int LibraryController::columnCount() const {
-    return m_columnCount;
-}
-
 MediaCardListModel* LibraryController::itemsModel() const {
     return m_itemsModel;
 }
@@ -182,7 +178,6 @@ void LibraryController::handleLibrarySynced(const LibrarySyncState& state) {
     if (!state.activeSort.isEmpty()) {
         m_activeSort = state.activeSort;
     }
-    m_columnCount = qMax(1, state.columnCount);
     m_itemsModel->setCards(state.items);
     emit libraryChanged();
 }

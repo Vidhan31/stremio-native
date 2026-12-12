@@ -58,6 +58,7 @@ reviews:
     - path: "core-env/**"
       instructions: |
         - Keep Turso operations serialized under `DB_CONNECTION_OP`, and never hold `DB_CONNECTION_OP` across credential-vault/keyring awaits.
+        - Profile credential writes intentionally use a partial-write window (live vault slots first, then the profile row): SQLite and the OS keyring cannot commit atomically together, and the worst case is signing in again because Stremio cloud-syncs the profile. Do not suggest restoring staged-slot or rollback machinery for this.
 
     - path: "qt/src/**/*.{h,cpp}"
       instructions: |

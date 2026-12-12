@@ -42,7 +42,6 @@ struct AuthState {
     QString email;
     QString avatarLetter;
     QString avatarUrl;
-    QImage avatarImage;
 };
 
 struct NavigationSnapshotState {
@@ -118,7 +117,6 @@ struct DiscoverSyncState {
     bool selectedAddonInstalled = false;
     QString selectedAddonName;
     QString posterShape = QStringLiteral("poster");
-    int columnCount = 5;
     QVector<MediaCardEntry> items;
 };
 
@@ -128,7 +126,6 @@ struct LibrarySyncState {
     bool hasActiveType = false;
     QString activeType;
     QString activeSort;
-    int columnCount = 5;
     QVector<MediaCardEntry> items;
 };
 
@@ -223,13 +220,33 @@ struct StreamEntry {
     bool filtered = false;
 };
 
-struct RatingsEntry {
-    QString mediaId;
-    QString rottenTomatoes;
-    QString metacritic;
-    QString letterboxd;
-    QString anilist;
-    QString kitsu;
+struct SettingsSyncState {
+    QString interfaceLanguage;
+    QString subtitlesLanguage;
+    QString audioLanguage;
+    bool hardwareAcceleration = false;
+    bool bingeWatching = false;
+    bool discordRpcEnabled = false;
+    bool hideSpoilers = false;
+    bool gamepadSupport = false;
+    bool traktAuthenticated = false;
+    QStringList streamingServerUrls;
+    QString streamingHttpsEndpoint;
+    QString streamingTranscodeProfile;
+};
+
+struct StreamingServerConfigState {
+    QString cacheSize;
+    bool seeding = false;
+    bool dht = false;
+    bool pex = false;
+    bool lsd = false;
+    QString serverVersion;
+    QString torrentProfile;
+};
+
+struct SettingsBootstrapState {
+    QStringList interfaceLanguageOptions;
 };
 
 struct PlayerOpeningEntry {

@@ -70,7 +70,6 @@ public:
     Q_INVOKABLE void playClipboardUrl();
     Q_INVOKABLE void dispatchFocusSync();
     Q_INVOKABLE void syncNow();
-    Q_INVOKABLE void setLogicalWidth(float width);
 
     // Internal C++ collaboration APIs for sibling controllers and providers.
     void setImageProvider(StremioImageProvider* provider);
@@ -97,6 +96,7 @@ public:
     void replaySearchState() const;
     void replayAddonsState() const;
     void replayContentSettingsState() const;
+    void replaySettingsState() const;
 
 signals:
     void lastPongChanged();
@@ -148,8 +148,6 @@ signals:
     void streamsSynced(const QVector<stremio::qt::StreamEntry>& streams, const QStringList& providers);
     void detailsStreamLoadingCountChanged(int count);
     void rankingSettingsUpdated(const QString& mode, bool showFiltered);
-    void ratingsCleared();
-    void ratingsUpdated(const stremio::qt::RatingsEntry& ratings);
     void playerOpening(const stremio::qt::PlayerOpeningEntry& data);
 
     void searchLocalSynced(const QVector<stremio::qt::SearchSuggestionEntry>& suggestions);
@@ -158,6 +156,11 @@ signals:
 
     void contentSettingsSynced(const stremio::qt::ContentSettingsSyncState& state);
     void contentSettingsSyncError(const QString& message);
+
+    void settingsSynced(const stremio::qt::SettingsSyncState& state);
+    void settingsBootstrapped(const stremio::qt::SettingsBootstrapState& state);
+    void streamingServerConfigUpdated(const stremio::qt::StreamingServerConfigState& state);
+    void torrentCacheSizeUpdated(const QString& cacheSize);
 
     void addonsSynced(const stremio::qt::AddonsSyncState& state);
     void addonDetailsSynced(const stremio::qt::AddonDetailsSyncState& state);
@@ -209,14 +212,16 @@ private:
     void handleRustStreamsSynced(const QVector<StreamEntry>& streams, const QStringList& providers);
     void handleRustDetailsStreamLoadingCount(int count);
     void handleRustRankingSettings(const QString& mode, bool showFiltered);
-    void handleRustRatingsCleared();
-    void handleRustRatingsUpdated(const RatingsEntry& ratings);
     void handleRustPlayerOpening(const PlayerOpeningEntry& data);
     void handleRustSearchLocalSynced(const QVector<SearchSuggestionEntry>& suggestions);
     void handleRustSearchSubmitted(const QString& query);
     void handleRustSearchResultsSynced(const SearchResultsSyncState& state);
     void handleRustContentSettingsSynced(const ContentSettingsSyncState& state);
     void handleRustContentSettingsSyncError(const QString& message);
+    void handleRustSettingsSynced(const SettingsSyncState& state);
+    void handleRustSettingsBootstrapped(const SettingsBootstrapState& state);
+    void handleRustStreamingServerConfigUpdated(const StreamingServerConfigState& state);
+    void handleRustTorrentCacheSize(const QString& cacheSize);
     void handleRustAddonsSynced(const AddonsSyncState& state);
     void handleRustAddonDetailsSynced(const AddonDetailsSyncState& state);
     void handleRustOpenAddonDetails(const QString& transportUrl);

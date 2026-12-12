@@ -45,8 +45,6 @@ DetailsController::DetailsController(BridgeClient* bridge, QObject* parent)
         connect(m_bridge, &BridgeClient::detailsStreamLoadingCountChanged, this,
                 &DetailsController::handleStreamLoadingCount);
         connect(m_bridge, &BridgeClient::rankingSettingsUpdated, this, &DetailsController::handleRankingSettings);
-        connect(m_bridge, &BridgeClient::ratingsCleared, this, &DetailsController::handleRatingsCleared);
-        connect(m_bridge, &BridgeClient::ratingsUpdated, this, &DetailsController::handleRatingsUpdated);
         connect(m_bridge, &BridgeClient::playerOpening, this, &DetailsController::handlePlayerOpening);
         connect(m_bridge, &BridgeClient::profileSwitchedCleanup, this,
                 &DetailsController::handleProfileSwitchedCleanup);
@@ -184,26 +182,6 @@ QString DetailsController::rankingMode() const {
 
 bool DetailsController::showFilteredStreams() const {
     return m_showFilteredStreams;
-}
-
-QString DetailsController::rottenTomatoes() const {
-    return m_ratings.rottenTomatoes;
-}
-
-QString DetailsController::metacritic() const {
-    return m_ratings.metacritic;
-}
-
-QString DetailsController::letterboxd() const {
-    return m_ratings.letterboxd;
-}
-
-QString DetailsController::anilist() const {
-    return m_ratings.anilist;
-}
-
-QString DetailsController::kitsu() const {
-    return m_ratings.kitsu;
 }
 
 bool DetailsController::userRatingSupported() const {
@@ -420,14 +398,6 @@ bool DetailsController::copyMagnetLink(const QString& streamId) {
     return dispatched && copied;
 }
 
-void DetailsController::downloadStream(const QString& streamId) {
-    if (m_bridge.isNull()) {
-        return;
-    }
-    const QByteArray utf8 = streamId.toUtf8();
-    m_bridge->withActiveSession([&utf8](const auto& session) { session.stream_download(toRustStr(utf8)); });
-}
-
 void DetailsController::handleLoadingChanged(bool loading) {
     if (m_loading == loading) {
         return;
@@ -436,7 +406,6 @@ void DetailsController::handleLoadingChanged(bool loading) {
     if (loading) {
         m_details = DetailsSyncState {};
         m_trailerSelectionId.clear();
-        m_ratings = RatingsEntry {};
         m_episodesModel->clear();
         m_allStreams.clear();
         m_providers.clear();
@@ -448,7 +417,6 @@ void DetailsController::handleLoadingChanged(bool loading) {
         emit seasonChanged();
         emit trailerChanged();
         emit streamsChanged();
-        emit ratingsChanged();
     }
     emit loadingChanged();
 }
@@ -542,16 +510,6 @@ void DetailsController::handleRankingSettings(const QString& mode, bool showFilt
     emit rankingChanged();
 }
 
-void DetailsController::handleRatingsCleared() {
-    m_ratings = RatingsEntry {};
-    emit ratingsChanged();
-}
-
-void DetailsController::handleRatingsUpdated(const RatingsEntry& ratings) {
-    m_ratings = ratings;
-    emit ratingsChanged();
-}
-
 void DetailsController::handleDetailsUserRatingUpdated(const DetailsUserRatingState& rating) {
     // A patch for another title (arriving after a route change) must not
     // overwrite the rating controls of the title on screen.
@@ -583,7 +541,6 @@ void DetailsController::handleProfileSwitchedCleanup() {
     m_allStreams.clear();
     m_providers.clear();
     m_activeProvider = QStringLiteral("All");
-    m_ratings = RatingsEntry {};
     m_playerOpening = PlayerOpeningEntry {};
     m_episodesModel->clear();
     m_streamsModel->clear();
@@ -594,7 +551,6 @@ void DetailsController::handleProfileSwitchedCleanup() {
     emit trailerChanged();
     emit streamsChanged();
     emit rankingChanged();
-    emit ratingsChanged();
     emit userRatingChanged();
     emit playerOpeningChanged();
 }

@@ -38,21 +38,12 @@ T.ApplicationWindow {
                                           !== NavigationState.LibraryTab && NavigationState.activeTab
                                           !== NavigationState.AddonsTab && NavigationState.activeTab
                                           !== NavigationState.CalendarTab && NavigationState.activeTab
-                                          !== NavigationState.SearchTab
+                                          !== NavigationState.SearchTab && NavigationState.activeTab
+                                          !== NavigationState.SettingsTab
 
-    readonly property string unportedTabTitle: {
-        if (NavigationState.activeTab === NavigationState.SettingsTab) {
-            return qsTr("Settings");
-        }
-        return qsTr("Coming Soon");
-    }
+    readonly property string unportedTabTitle: qsTr("Coming Soon")
 
-    readonly property string unportedTabIcon: {
-        if (NavigationState.activeTab === NavigationState.SettingsTab) {
-            return "settings-outline";
-        }
-        return "discover-outline";
-    }
+    readonly property string unportedTabIcon: "discover-outline"
 
     width: 1280
     height: 800
@@ -89,10 +80,7 @@ T.ApplicationWindow {
 
     Component.onCompleted: {
         BridgeClient.startSession();
-        BridgeClient.setLogicalWidth(window.width);
     }
-
-    onWidthChanged: BridgeClient.setLogicalWidth(window.width)
 
     onClosing: Qt.quit()
 
@@ -112,11 +100,20 @@ T.ApplicationWindow {
         }
     }
 
-    StartupSplashPage {
-        objectName: "startupSplashPage"
+    // Instantiated only while startup is pending so its bindings and
+    // connections cost nothing once the session is up.
+    Loader {
         anchors.fill: parent
-        visible: window.startupPending
+        active: window.startupPending
         enabled: !window.profilePickerActive
+
+        sourceComponent: Component {
+            StartupSplashPage {
+                objectName: "startupSplashPage"
+                anchors.fill: parent
+                enabled: !window.profilePickerActive
+            }
+        }
     }
 
     AuthPage {
@@ -193,6 +190,12 @@ T.ApplicationWindow {
                 SearchPage {
                     anchors.fill: parent
                     visible: !window.inDetailsRoute && NavigationState.activeTab === NavigationState.SearchTab
+                }
+
+                SettingsPage {
+                    anchors.fill: parent
+                    visible: window.workspaceActive && !window.inDetailsRoute && NavigationState.activeTab
+                             === NavigationState.SettingsTab
                 }
 
                 PlaceholderTabPage {

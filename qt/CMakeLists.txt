@@ -85,7 +85,7 @@ set_target_properties(qt_bridge_cxx qt_bridge PROPERTIES
 )
 
 # Corrosion propagates Rust std native-static-libs, but not native dependencies
-# emitted by workspace build scripts (libtorrent-sys/vcpkg, playback-mpv, rodio/alsa).
+# emitted by workspace build scripts (libtorrent-sys/vcpkg).
 set(STREMIO_RUST_NATIVE_LIBS "")
 if(UNIX AND NOT APPLE)
     set(_stremio_vcpkg_triplet "$ENV{VCPKGRS_TRIPLET}")
@@ -104,12 +104,8 @@ if(UNIX AND NOT APPLE)
         HINTS "$ENV{STREMIO_MPV_DIR}/lib" "/opt/stremio-mpv/lib"
         REQUIRED
     )
-    find_library(STREMIO_ASOUND_LIBRARY NAMES asound REQUIRED)
 
-    list(APPEND STREMIO_RUST_NATIVE_LIBS
-        "${STREMIO_MPV_LIBRARY}"
-        "${STREMIO_ASOUND_LIBRARY}"
-    )
+    list(APPEND STREMIO_RUST_NATIVE_LIBS "${STREMIO_MPV_LIBRARY}")
 
     if(NOT _stremio_vcpkg_lib_dir STREQUAL "")
         foreach(_vcpkg_lib IN ITEMS
@@ -153,47 +149,6 @@ elseif(WIN32)
             endif()
         endforeach()
     endif()
-    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../mpv.lock.json" _stremio_mpv_lock_json)
-    string(JSON _stremio_mpv_sha256 GET "${_stremio_mpv_lock_json}" "distribution" "sha256")
-    string(SUBSTRING "${_stremio_mpv_sha256}" 0 16 _stremio_mpv_cache_key)
-    string(JSON _stremio_mpv_link_name GET "${_stremio_mpv_lock_json}" "artifacts" "windows-x86_64-v3-dynamic" "linkName")
-    string(JSON _stremio_mpv_import_file GET "${_stremio_mpv_lock_json}" "artifacts" "windows-x86_64-v3-dynamic" "importLibrary" "file")
-    get_filename_component(_stremio_mpv_import_dir "${_stremio_mpv_import_file}" DIRECTORY)
-    get_filename_component(_stremio_mpv_import_name "${_stremio_mpv_import_file}" NAME)
-
-    set(_stremio_mpv_hints "")
-    if(DEFINED ENV{STREMIO_MPV_DIR} AND NOT "$ENV{STREMIO_MPV_DIR}" STREQUAL "")
-        list(APPEND _stremio_mpv_hints "$ENV{STREMIO_MPV_DIR}/${_stremio_mpv_import_dir}")
-    else()
-        if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
-            list(APPEND _stremio_mpv_hints
-                "$ENV{CARGO_TARGET_DIR}/.mpv-cache/${_stremio_mpv_cache_key}/${_stremio_mpv_import_dir}"
-                "$ENV{CARGO_TARGET_DIR}/x86_64-pc-windows-msvc/.mpv-cache/${_stremio_mpv_cache_key}/${_stremio_mpv_import_dir}"
-            )
-        endif()
-        list(APPEND _stremio_mpv_hints
-            "${CMAKE_BINARY_DIR}/cargo/build/.mpv-cache/${_stremio_mpv_cache_key}/${_stremio_mpv_import_dir}"
-            "${CMAKE_BINARY_DIR}/cargo/build/x86_64-pc-windows-msvc/.mpv-cache/${_stremio_mpv_cache_key}/${_stremio_mpv_import_dir}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../target/.mpv-cache/${_stremio_mpv_cache_key}/${_stremio_mpv_import_dir}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../target/x86_64-pc-windows-msvc/.mpv-cache/${_stremio_mpv_cache_key}/${_stremio_mpv_import_dir}"
-        )
-    endif()
-
-    find_library(STREMIO_MPV_LIBRARY
-        NAMES "${_stremio_mpv_import_name}" "${_stremio_mpv_link_name}"
-        HINTS ${_stremio_mpv_hints}
-        NO_DEFAULT_PATH
-    )
-
-    if(STREMIO_MPV_LIBRARY)
-        list(APPEND STREMIO_RUST_NATIVE_LIBS "${STREMIO_MPV_LIBRARY}")
-    else()
-        # playback-mpv/build.rs downloads/caches the import library during cargo build;
-        # keep it on the link line and verify it exists before linking executables.
-        list(APPEND STREMIO_RUST_NATIVE_LIBS "${_stremio_mpv_import_name}")
-        set(_stremio_mpv_deferred_link_dirs ${_stremio_mpv_hints})
-    endif()
-
     list(APPEND STREMIO_RUST_NATIVE_LIBS
         crypt32
         user32
@@ -231,6 +186,7 @@ set(STREMIO_QML_FILES
     src/ui/components/AddonDetailsDialog.qml
     src/ui/components/AppAvatar.qml
     src/ui/components/AppBanner.qml
+    src/ui/components/AppBusyIndicator.qml
     src/ui/components/AppButton.qml
     src/ui/components/AppCheckBox.qml
     src/ui/components/AppChip.qml
@@ -260,6 +216,7 @@ set(STREMIO_QML_FILES
     src/ui/pages/PlaceholderTabPage.qml
     src/ui/pages/PlayerPlaceholderPage.qml
     src/ui/pages/SearchPage.qml
+    src/ui/pages/SettingsPage.qml
     src/ui/pages/StartupSplashPage.qml
 )
 
@@ -337,6 +294,8 @@ qt_add_qml_module(stremio_qt_ui
         src/ProfilePickerController.h
         src/SearchController.cpp
         src/SearchController.h
+        src/SettingsController.cpp
+        src/SettingsController.h
         src/SearchSuggestionModel.cpp
         src/SearchSuggestionModel.h
         src/StreamListModel.cpp
@@ -379,14 +338,6 @@ target_link_libraries(stremio_qt_ui
         stremio::compiler_flags
 )
 
-if(_stremio_mpv_deferred_link_dirs)
-    target_link_directories(stremio_qt_ui
-        PUBLIC
-            ${_stremio_mpv_deferred_link_dirs}
-    )
-    string(JOIN "|" _stremio_mpv_hints_joined ${_stremio_mpv_deferred_link_dirs})
-endif()
-
 qt_add_executable(stremio-qt
     src/main.cpp
 )
@@ -402,17 +353,6 @@ target_link_libraries(stremio-qt
         stremio_qt_uiplugin
         stremio::compiler_flags
 )
-
-if(_stremio_mpv_deferred_link_dirs)
-    add_custom_command(TARGET stremio-qt PRE_LINK
-        COMMAND "${CMAKE_COMMAND}"
-            "-DMPV_IMPORT_NAME=${_stremio_mpv_import_name}"
-            "-DMPV_HINTS=${_stremio_mpv_hints_joined}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckMpvImportLib.cmake"
-        COMMENT "Verifying Windows mpv import library after playback-mpv build"
-        VERBATIM
-    )
-endif()
 
 if(ENABLE_LTO)
     include(CheckIPOSupported)
@@ -498,17 +438,6 @@ if(BUILD_TESTING)
         CXX_CLANG_TIDY ""
         C_CLANG_TIDY ""
     )
-
-    if(_stremio_mpv_deferred_link_dirs)
-        add_custom_command(TARGET test_bridge PRE_LINK
-            COMMAND "${CMAKE_COMMAND}"
-                "-DMPV_IMPORT_NAME=${_stremio_mpv_import_name}"
-                "-DMPV_HINTS=${_stremio_mpv_hints_joined}"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckMpvImportLib.cmake"
-            COMMENT "Verifying Windows mpv import library after playback-mpv build"
-            VERBATIM
-        )
-    endif()
 
     add_test(NAME BridgeSmokeTest COMMAND test_bridge)
     set_tests_properties(BridgeSmokeTest PROPERTIES

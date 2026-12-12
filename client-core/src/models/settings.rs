@@ -34,22 +34,16 @@ use crate::{
 
 const SPATIAL_AUDIO_MODE_SETTING: &str = "spatial_audio_mode";
 
-/// Port through which `SettingsController` controls spatial audio and preview
+/// Port through which `SettingsController` controls spatial audio
 /// settings on the active playback engine without depending on a UI toolkit.
 pub trait PlaybackSettingsPort: Send + Sync + 'static {
     fn set_spatial_audio_mode(&self, mode: SpatialAudioMode);
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "the playback setting is a binary preference exposed by the native UI"
-    )]
-    fn set_thumbnail_previews_enabled(&self, enabled: bool);
 }
 
 /// Initial settings state returned during startup before async DB/server sync completes.
 #[derive(Clone, Debug)]
 pub struct SettingsBootstrapView {
     pub interface_language_options: Vec<String>,
-    pub thumbnail_previews_enabled: bool,
     pub spatial_audio_mode_label: String,
     pub spatial_audio_status: String,
 }
@@ -457,23 +451,7 @@ pub fn map_interface_language_to_locale(value: &str) -> &'static str {
 /// Returns ordered interface language display names with the host locale promoted first.
 #[must_use]
 pub fn interface_language_options() -> Vec<String> {
-    let preferred_locale = sys_locale::get_locale()
-        .map(|locale| locale.replace('_', "-"))
-        .and_then(|locale| {
-            INTERFACE_LANGUAGES
-                .iter()
-                .find(|language| language.locale.eq_ignore_ascii_case(&locale))
-                .or_else(|| {
-                    let language_code = locale.get(..2)?;
-                    INTERFACE_LANGUAGES.iter().find(|language| {
-                        language
-                            .locale
-                            .get(..2)
-                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(language_code))
-                    })
-                })
-        })
-        .map_or("en-US", |language| language.locale);
+    let preferred_locale = "en-US";
 
     let mut languages = INTERFACE_LANGUAGES.iter().collect::<Vec<_>>();
     languages.sort_by_key(|language| language.name.to_lowercase());
@@ -570,7 +548,6 @@ impl SettingsController {
 
         let bootstrap = SettingsBootstrapView {
             interface_language_options: interface_language_options(),
-            thumbnail_previews_enabled: config.thumbnail_previews_enabled,
             spatial_audio_mode_label: spatial_audio_mode_label(initial_spatial_audio_mode)
                 .to_owned(),
             spatial_audio_status: "Checking spatial audio support…".to_owned(),
@@ -591,10 +568,6 @@ impl SettingsController {
         (controller, bootstrap)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "initial settings synchronization applies ordered persisted and profile-backed values to one UI session"
-    )]
     fn spawn_initial_sync(&self, initial_spatial_audio_mode: SpatialAudioMode) {
         {
             let ui = self.ui.clone();
@@ -633,84 +606,9 @@ impl SettingsController {
             let conn = Arc::clone(&self.connector);
             let ui = self.ui.clone();
             tokio::spawn(async move {
-                let db_settings = crate::db::get_settings(&[
-                    "seeding_enabled",
-                    "bt_enable_dht",
-                    "bt_enable_pex",
-                    "bt_enable_lsd",
-                ])
-                .await
-                .unwrap_or_default();
-                let db_seeding = db_settings
-                    .get("seeding_enabled")
-                    .map(|value| value == "true");
-                let db_dht = db_settings
-                    .get("bt_enable_dht")
-                    .map(|value| value == "true");
-                let db_pex = db_settings
-                    .get("bt_enable_pex")
-                    .map(|value| value == "true");
-                let db_lsd = db_settings
-                    .get("bt_enable_lsd")
-                    .map(|value| value == "true");
-
                 if let Ok(snapshot) = conn.get_settings_snapshot().await {
-                    let mut settings = snapshot.settings;
+                    let settings = snapshot.settings;
                     let server_version = snapshot.server_version;
-                    let mut dirty = false;
-                    let seeding_value = settings.seeding_enabled.to_string();
-                    let dht_value = settings.bt_enable_dht.to_string();
-                    let pex_value = settings.bt_enable_pex.to_string();
-                    let lsd_value = settings.bt_enable_lsd.to_string();
-                    let mut missing_settings = Vec::with_capacity(4);
-                    if let Some(seeding) = db_seeding {
-                        if settings.seeding_enabled != seeding {
-                            settings.seeding_enabled = seeding;
-                            dirty = true;
-                        }
-                    } else {
-                        missing_settings.push(("seeding_enabled", seeding_value.as_str()));
-                    }
-
-                    if let Some(dht) = db_dht {
-                        if settings.bt_enable_dht != dht {
-                            settings.bt_enable_dht = dht;
-                            dirty = true;
-                        }
-                    } else {
-                        missing_settings.push(("bt_enable_dht", dht_value.as_str()));
-                    }
-
-                    if let Some(pex) = db_pex {
-                        if settings.bt_enable_pex != pex {
-                            settings.bt_enable_pex = pex;
-                            dirty = true;
-                        }
-                    } else {
-                        missing_settings.push(("bt_enable_pex", pex_value.as_str()));
-                    }
-
-                    if let Some(lsd) = db_lsd {
-                        if settings.bt_enable_lsd != lsd {
-                            settings.bt_enable_lsd = lsd;
-                            dirty = true;
-                        }
-                    } else {
-                        missing_settings.push(("bt_enable_lsd", lsd_value.as_str()));
-                    }
-
-                    if !missing_settings.is_empty() {
-                        let _ = crate::db::set_settings(&missing_settings).await;
-                    }
-
-                    if dirty {
-                        let _ = conn.apply_settings(settings.clone()).await;
-                        let _ = crate::db::insert_log(
-                            "INFO",
-                            "Streaming settings synchronized from Turso DB.",
-                        )
-                        .await;
-                    }
 
                     let torrent_profile = if settings.bt_max_connections >= 200 {
                         "Ultra Fast"
@@ -763,8 +661,6 @@ impl SettingsController {
     pub fn change_interface_language(&self, lang: &str) {
         let rt = Arc::clone(&self.runtime);
         let lang = interface_language_code(lang);
-        let locale = map_interface_language_to_locale(&lang);
-        self.ui.emit(UiEvent::SetLocale(locale.to_owned()));
         tokio::spawn(async move {
             let _ = crate::db::set_setting("interface_language", &lang).await;
             let _ =
@@ -814,7 +710,6 @@ impl SettingsController {
                 } else if profile == "ultrafast" {
                     settings.bt_max_connections = 200;
                 }
-                let _ = crate::db::set_setting("torrent_profile", &profile).await;
                 let _ = crate::db::insert_log(
                     "INFO",
                     &format!("Torrent connections profile set to: {profile}"),
@@ -869,20 +764,6 @@ impl SettingsController {
             "Hardware acceleration toggled to: {}. Restart required.",
             enabled
         );
-    }
-
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "the native settings API exposes this preference as a binary setting"
-    )]
-    pub fn change_thumbnail_previews(&self, enabled: bool) {
-        let mut config = crate::config::load_config();
-        config.thumbnail_previews_enabled = enabled;
-        crate::config::save_config(&config);
-        if let Some(bridge) = self.playback.as_ref() {
-            bridge.set_thumbnail_previews_enabled(enabled);
-        }
-        tracing::info!(enabled, "timeline thumbnail preview preference changed");
     }
 
     pub fn export_data(&self) {
@@ -1223,7 +1104,6 @@ impl SettingsController {
     pub fn change_seeding_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
-            let _ = crate::db::set_setting("seeding_enabled", &enabled.to_string()).await;
             let _ =
                 crate::db::insert_log("INFO", &format!("Torrent seeding changed to: {enabled}"))
                     .await;
@@ -1241,7 +1121,6 @@ impl SettingsController {
     pub fn change_dht_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
-            let _ = crate::db::set_setting("bt_enable_dht", &enabled.to_string()).await;
             let _ =
                 crate::db::insert_log("INFO", &format!("DHT network changed to: {enabled}")).await;
             if let Ok(mut settings) = conn.get_settings().await {
@@ -1258,7 +1137,6 @@ impl SettingsController {
     pub fn change_pex_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
-            let _ = crate::db::set_setting("bt_enable_pex", &enabled.to_string()).await;
             let _ =
                 crate::db::insert_log("INFO", &format!("PEX network changed to: {enabled}")).await;
             if let Ok(mut settings) = conn.get_settings().await {
@@ -1275,7 +1153,6 @@ impl SettingsController {
     pub fn change_lsd_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
-            let _ = crate::db::set_setting("bt_enable_lsd", &enabled.to_string()).await;
             let _ =
                 crate::db::insert_log("INFO", &format!("LSD network changed to: {enabled}")).await;
             if let Ok(mut settings) = conn.get_settings().await {

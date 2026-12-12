@@ -1,8 +1,8 @@
 //! UI-agnostic application session lifecycle and top-level domain controllers.
 //!
 //! [`AppSession`] owns startup initialization, embedded `stream-server`
-//! orchestration, storage hydration, profile switching, integrations, backups,
-//! diagnostics, stream actions, playback engines, and graceful shutdown.
+//! orchestration, storage hydration, profile switching, stream actions,
+//! playback engines, and graceful shutdown.
 
 use std::{
     path::{Path, PathBuf},
@@ -43,15 +43,8 @@ use stremio_core::{
 
 use crate::{
     app_model::{AppModel, AppModelField},
-    backup,
     community_addons::CommunityAddonsController,
-    config::{self, DEFAULT_HOVER_PREVIEW_DELAY_MS},
-    customization, db, deep_link, diagnostics, discord,
-    downloads::{self, DownloadManager, DownloadSource, DownloadSourceKind},
-    event_loop::{self, HoverPreviewController},
-    image_cache, integrations,
-    local_library::LocalLibraryController,
-    lock_handler,
+    config, db, deep_link, discord, event_loop, lock_handler,
     media_session::MediaSession,
     models::{
         self,
@@ -66,13 +59,12 @@ use crate::{
         settings::{SettingsBootstrapView, SettingsController},
     },
     navigation::{NavigationController, NavigationIntent, Tab},
-    network_tools, paths,
+    paths,
     playback::PlaybackSelections,
     profile_scope, secure_settings,
     single_instance::AppCommand,
-    ui::{PlayerOpeningView, StartupConfigView, ThemeAppearanceUpdate, UiEvent, UiHandle},
+    ui::{PlayerOpeningView, UiEvent, UiHandle},
     ui_state::AppUiState,
-    updater::{self, InstallerRequest, UpdaterHandle},
 };
 
 /// Holds the hydrated `stremio-core` storage buckets read during startup.
@@ -96,635 +88,14 @@ pub struct SessionStartOptions {
     pub initial_command: Option<AppCommand>,
     pub commands: tokio::sync::mpsc::UnboundedReceiver<AppCommand>,
     pub media_session: Arc<MediaSession>,
-    pub updater_installer_request: InstallerRequest,
 }
 
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Rust's saturating float-to-integer cast preserves the validated bandwidth setting semantics"
-)]
-fn mbps_to_bytes_per_second(mbps: f64) -> u64 {
-    (mbps * 1_000_000.0 / 8.0) as u64
-}
-
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    reason = "the displayed bandwidth value is approximate to one decimal place"
-)]
-fn format_bandwidth_mbps(bytes_per_second: u64) -> String {
-    format!("{:.1}", bytes_per_second as f64 * 8.0 / 1_000_000.0)
-}
-
-/// Controller for configuring and disconnecting debrid, metadata, and webhook providers.
-#[derive(Clone)]
-pub struct IntegrationController {
-    ui: UiHandle,
-}
-
-impl IntegrationController {
-    pub fn configure(&self, provider: &str, secret: &str, endpoint: &str, chat_id: &str) {
-        let ui = self.ui.clone();
-        let provider = provider.to_owned();
-        let secret = secret.to_owned();
-        let endpoint = endpoint.to_owned();
-        let chat_id = chat_id.to_owned();
-        tokio::spawn(async move {
-            let result = async {
-                let profile = profile_scope::active_scope().await?;
-                let status = match provider.as_str() {
-                    "Real-Debrid" => format_debrid_status(
-                        integrations::configure_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::RealDebrid,
-                            &secret,
-                        )
-                        .await?,
-                    ),
-                    "AllDebrid" => format_debrid_status(
-                        integrations::configure_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::AllDebrid,
-                            &secret,
-                        )
-                        .await?,
-                    ),
-                    "Premiumize" => format_debrid_status(
-                        integrations::configure_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::Premiumize,
-                            &secret,
-                        )
-                        .await?,
-                    ),
-                    "Debrid-Link" => format_debrid_status(
-                        integrations::configure_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::DebridLink,
-                            &secret,
-                        )
-                        .await?,
-                    ),
-                    "TorBox" => format_debrid_status(
-                        integrations::configure_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::TorBox,
-                            &secret,
-                        )
-                        .await?,
-                    ),
-                    "TMDB" | "OMDb" | "MDBList" | "Fanart.tv" | "RPDB" => {
-                        integrations::configure_metadata_provider(
-                            profile.as_str(),
-                            metadata_provider_kind(&provider).expect("matched metadata provider"),
-                            &secret,
-                        )
-                        .await?;
-                        format!("{provider} connected and tested")
-                    }
-                    "Webhook" | "Telegram" => {
-                        let kind = if provider == "Telegram" {
-                            integrations::NotificationKind::Telegram
-                        } else {
-                            integrations::NotificationKind::Webhook
-                        };
-                        let endpoint = if provider == "Telegram" && endpoint.trim().is_empty() {
-                            "https://api.telegram.org"
-                        } else {
-                            endpoint.as_str()
-                        };
-                        integrations::test_notification(
-                            kind,
-                            endpoint,
-                            (!secret.is_empty()).then_some(secret.as_str()),
-                            (!chat_id.is_empty()).then_some(chat_id.as_str()),
-                            "Stremio Native notification test succeeded.",
-                        )
-                        .await?;
-                        integrations::configure_notification(
-                            profile.as_str(),
-                            kind,
-                            endpoint,
-                            (!secret.is_empty()).then_some(secret.as_str()),
-                            (!chat_id.is_empty()).then_some(chat_id.as_str()),
-                        )
-                        .await?;
-                        format!("{provider} connected and tested")
-                    }
-                    _ => return Err(anyhow::anyhow!("unknown integration provider")),
-                };
-                Ok::<_, anyhow::Error>((profile, status))
-            }
-            .await;
-            match result {
-                Ok((profile, status)) => {
-                    refresh_integration_projection(&ui, &profile, Some(status)).await;
-                }
-                Err(error) => ui.emit(UiEvent::IntegrationsStatus(error.to_string())),
-            }
-        });
-    }
-
-    pub fn disconnect(&self, provider: &str) {
-        let ui = self.ui.clone();
-        let provider = provider.to_owned();
-        tokio::spawn(async move {
-            let result = async {
-                let profile = profile_scope::active_scope().await?;
-                match provider.as_str() {
-                    "Real-Debrid" => {
-                        integrations::disconnect_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::RealDebrid,
-                        )
-                        .await?;
-                    }
-                    "AllDebrid" => {
-                        integrations::disconnect_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::AllDebrid,
-                        )
-                        .await?;
-                    }
-                    "Premiumize" => {
-                        integrations::disconnect_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::Premiumize,
-                        )
-                        .await?;
-                    }
-                    "Debrid-Link" => {
-                        integrations::disconnect_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::DebridLink,
-                        )
-                        .await?;
-                    }
-                    "TorBox" => {
-                        integrations::disconnect_debrid(
-                            profile.as_str(),
-                            debrid::ProviderKind::TorBox,
-                        )
-                        .await?;
-                    }
-                    "TMDB" | "OMDb" | "MDBList" | "Fanart.tv" | "RPDB" => {
-                        integrations::disconnect_metadata_provider(
-                            profile.as_str(),
-                            metadata_provider_kind(&provider).expect("matched provider"),
-                        )
-                        .await?;
-                    }
-                    "Webhook" => {
-                        integrations::disconnect_notification(
-                            profile.as_str(),
-                            integrations::NotificationKind::Webhook,
-                        )
-                        .await?;
-                    }
-                    "Telegram" => {
-                        integrations::disconnect_notification(
-                            profile.as_str(),
-                            integrations::NotificationKind::Telegram,
-                        )
-                        .await?;
-                    }
-                    _ => return Err(anyhow::anyhow!("unknown integration provider")),
-                }
-                Ok::<_, anyhow::Error>(profile)
-            }
-            .await;
-            match result {
-                Ok(profile) => {
-                    refresh_integration_projection(
-                        &ui,
-                        &profile,
-                        Some(format!("{provider} disconnected")),
-                    )
-                    .await;
-                }
-                Err(error) => ui.emit(UiEvent::IntegrationsStatus(error.to_string())),
-            }
-        });
-    }
-}
-
-/// Controller for backups, diagnostics, speed tests, bandwidth limits, and customization.
-#[derive(Clone)]
-pub struct OperationsController {
-    ui: UiHandle,
-    downloads: Arc<DownloadManager>,
-    restore_confirmation: Arc<Mutex<Option<(PathBuf, String)>>>,
-}
-
-impl OperationsController {
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "include_secrets is the backup form's independent checkbox value"
-    )]
-    pub fn create_backup(&self, path: &str, include_secrets: bool, passphrase: &str) {
-        let ui = self.ui.clone();
-        let path = PathBuf::from(path);
-        let passphrase = passphrase.to_owned();
-        tokio::spawn(async move {
-            let result: anyhow::Result<backup::BackupManifestV1> = async {
-                let secrets = if include_secrets {
-                    let entries = integrations::exportable_secrets()
-                        .await?
-                        .into_iter()
-                        .map(|(credential_ref, kind, value)| backup::SecretExportEntry {
-                            credential_ref,
-                            kind,
-                            value,
-                        })
-                        .collect();
-                    Some(backup::SecretExport {
-                        passphrase,
-                        entries,
-                    })
-                } else {
-                    None
-                };
-                Ok(backup::create_backup(&path, secrets).await?)
-            }
-            .await;
-            match result {
-                Ok(manifest) => emit_operations_status(
-                    &ui,
-                    format!(
-                        "Backup created · {} tables · secrets: {}",
-                        manifest.table_rows.len(),
-                        manifest.includes_secrets
-                    ),
-                    false,
-                ),
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-
-    pub fn preview_restore(&self, path: &str, passphrase: &str) {
-        let path = PathBuf::from(path);
-        let passphrase = passphrase.to_owned();
-        let confirmation = Arc::clone(&self.restore_confirmation);
-        let ui = self.ui.clone();
-        tokio::spawn(async move {
-            let result = async {
-                let preview = backup::preview_restore(&path).await?;
-                if preview.manifest.includes_secrets {
-                    backup::read_secret_export(&path, &passphrase).await?;
-                }
-                Ok::<_, backup::BackupError>(preview)
-            }
-            .await;
-            match result {
-                Ok(preview) => {
-                    *confirmation
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some((path, preview.manifest.payload_checksum.clone()));
-                    emit_operations_status(
-                        &ui,
-                        format!(
-                            "Validated restore preview · {} downloads · {} local items",
-                            preview.download_count, preview.local_media_count
-                        ),
-                        true,
-                    );
-                }
-                Err(error) => {
-                    *confirmation
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    emit_operations_status(&ui, error.to_string(), false);
-                }
-            }
-        });
-    }
-
-    pub fn apply_restore(&self, path: &str, passphrase: &str) {
-        let path = PathBuf::from(path);
-        let passphrase = passphrase.to_owned();
-        let expected = self
-            .restore_confirmation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let ui = self.ui.clone();
-        tokio::spawn(async move {
-            let result = async {
-                let Some((confirmed_path, expected_checksum)) = expected else {
-                    return Err(anyhow::anyhow!(
-                        "restore confirmation expired; preview the archive again"
-                    ));
-                };
-                if confirmed_path != path {
-                    return Err(anyhow::anyhow!(
-                        "restore confirmation expired; preview the archive again"
-                    ));
-                }
-                let preview = backup::preview_restore(&path).await?;
-                let secrets = if preview.manifest.includes_secrets {
-                    Some(backup::read_secret_export(&path, &passphrase).await?)
-                } else {
-                    None
-                };
-                // The archived signed-in profile row may only replace
-                // the current one together with the vault credentials
-                // for the slots it actually uses (a master-account
-                // row needs no master-key credential); session
-                // credentials are restored only together with it.
-                let legacy_profile_id = preview.legacy_profile_id.clone();
-                let restore_session_profile = secrets.as_ref().is_some_and(|entries| {
-                    integrations::secret_entries_satisfy_archived_profile(
-                        entries,
-                        preview.session_auth_vaulted,
-                        preview.session_master_vaulted,
-                        legacy_profile_id.as_deref(),
-                    )
-                });
-                let safety = paths::get().root().join("backups").join(format!(
-                    "pre-restore-{}.zip",
-                    chrono::Utc::now().format("%Y%m%d-%H%M%S")
-                ));
-                let safety_manifest = backup::create_backup(&safety, None).await?;
-                // Snapshot the current vault entries before touching
-                // anything, so a credential restore failure can roll
-                // both the database and the vault back to the
-                // pre-restore binding (the safety archive carries no
-                // secrets, so it cannot undo vault writes alone).
-                let rollback_secrets: Vec<backup::SecretExportEntry> =
-                    integrations::exportable_secrets()
-                        .await?
-                        .into_iter()
-                        .map(|(credential_ref, kind, value)| backup::SecretExportEntry {
-                            credential_ref,
-                            kind,
-                            value,
-                        })
-                        .collect();
-                let restored = backup::restore(
-                    &path,
-                    &expected_checksum,
-                    restore_session_profile,
-                )
-                .await?;
-                if let Some(mut secrets) = secrets {
-                    integrations::prepare_restored_session_credentials(
-                        &mut secrets,
-                        restore_session_profile,
-                        legacy_profile_id.as_deref(),
-                    );
-                    if let Err(error) = integrations::restore_secrets(secrets).await {
-                    let db_rollback = backup::restore(
-                        &safety,
-                        &safety_manifest.payload_checksum,
-                        true,
-                    )
-                    .await;
-                    let vault_rollback =
-                        integrations::restore_secrets(rollback_secrets).await;
-                    return Err(anyhow::anyhow!(
-                        "Restoring encrypted credentials failed after the database restore ({error}); rollback: database {db_rollback:?}, credentials {vault_rollback:?}. Restart the app to rebuild runtime state."
-                    ));
-                    }
-                }
-                Ok::<_, anyhow::Error>(restored)
-            }
-            .await;
-            match result {
-                Ok(_) => {
-                    emit_operations_status(
-                        &ui,
-                        "Restore applied. Restart the app to rebuild every runtime.".to_owned(),
-                        false,
-                    );
-                }
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-
-    pub fn create_diagnostics(&self, path: &str) {
-        let ui = self.ui.clone();
-        let path = PathBuf::from(path);
-        tokio::spawn(async move {
-            match diagnostics::create_redacted_zip(&path).await {
-                Ok(path) => emit_operations_status(
-                    &ui,
-                    format!("Redacted diagnostics created at {}", path.display()),
-                    false,
-                ),
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-
-    pub fn run_speed_test(&self, endpoint: &str) {
-        let ui = self.ui.clone();
-        let disclosure = network_tools::SpeedTestDisclosure::accept(endpoint);
-        tokio::spawn(async move {
-            let result = match disclosure {
-                Ok(disclosure) => network_tools::run_speed_test(disclosure).await,
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(result) => emit_operations_status(
-                    &ui,
-                    format!(
-                        "Speed test: {:.1} Mbps ({} bytes)",
-                        result.bits_per_second / 1_000_000.0,
-                        result.bytes_received
-                    ),
-                    false,
-                ),
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-
-    pub fn save_network(&self, region: &str, bandwidth: &str) {
-        let Ok(mbps) = bandwidth.trim().parse::<f64>() else {
-            emit_operations_status(
-                &self.ui,
-                "Bandwidth must be a non-negative number".to_owned(),
-                false,
-            );
-            return;
-        };
-        if !mbps.is_finite() || mbps < 0.0 {
-            emit_operations_status(
-                &self.ui,
-                "Bandwidth must be a non-negative number".to_owned(),
-                false,
-            );
-            return;
-        }
-        let mut config = config::load_config();
-        config.region = region.trim().to_ascii_uppercase();
-        config.download_bandwidth_limit_bps = mbps_to_bytes_per_second(mbps);
-        self.downloads.set_bandwidth_limit(
-            (config.download_bandwidth_limit_bps > 0)
-                .then_some(config.download_bandwidth_limit_bps),
-        );
-        config::save_config(&config);
-        emit_operations_status(
-            &self.ui,
-            "Network and region settings saved".to_owned(),
-            false,
-        );
-    }
-
-    pub fn apply_layout(&self, preset: &str) {
-        let ui = self.ui.clone();
-        let preset = preset.to_owned();
-        tokio::spawn(async move {
-            let result = async {
-                let scope_id = profile_scope::active_scope().await?;
-                db::set_profile_setting(&scope_id, "home-layout-preset", &preset).await
-            }
-            .await;
-            match result {
-                Ok(()) => {
-                    ui.emit(UiEvent::HomeLayoutPreset(preset.clone()));
-                    emit_operations_status(&ui, format!("{preset} layout applied"), false);
-                }
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-
-    pub fn import_theme(&self, path: &str) {
-        let ui = self.ui.clone();
-        let path = PathBuf::from(path);
-        tokio::spawn(async move {
-            let result = async {
-                let scope_id = profile_scope::active_scope().await?;
-                let managed = paths::get().root().join("themes").join(scope_id.as_str());
-                let manifest = customization::import_theme_manifest(&path, &managed)?;
-                db::set_profile_setting(
-                    &scope_id,
-                    "theme-manifest-v1",
-                    &serde_json::to_string(&manifest)?,
-                )
-                .await?;
-                Ok::<_, anyhow::Error>(manifest)
-            }
-            .await;
-            match result {
-                Ok(manifest) => {
-                    ui.emit(UiEvent::ThemeAppearance(ThemeAppearanceUpdate::Manifest(
-                        Box::new(manifest),
-                    )));
-                    emit_operations_status(&ui, "Theme imported and applied".to_owned(), false);
-                }
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-
-    pub fn export_theme(&self, path: &str) {
-        let ui = self.ui.clone();
-        let path = PathBuf::from(path);
-        tokio::spawn(async move {
-            let result = async {
-                let scope_id = profile_scope::active_scope().await?;
-                let preset = db::get_profile_setting(&scope_id, "home-layout-preset")
-                    .await?
-                    .unwrap_or_else(|| "Side Rail".to_owned());
-                let manifest = db::get_profile_setting(&scope_id, "theme-manifest-v1")
-                    .await?
-                    .and_then(|value| serde_json::from_str(&value).ok())
-                    .unwrap_or_else(|| customization::default_theme(layout_preset(&preset)));
-                customization::export_theme_manifest(&path, &manifest)?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            match result {
-                Ok(()) => emit_operations_status(&ui, "Theme manifest exported".to_owned(), false),
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-
-    pub fn import_player_layout(&self, path: &str) {
-        let ui = self.ui.clone();
-        let path = PathBuf::from(path);
-        tokio::spawn(async move {
-            let result = async {
-                let scope_id = profile_scope::active_scope().await?;
-                let layout = customization::import_player_layout(&path)?;
-                db::set_profile_setting(
-                    &scope_id,
-                    "player-layout-v1",
-                    &serde_json::to_string(&layout)?,
-                )
-                .await?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            match result {
-                Ok(()) => emit_operations_status(&ui, "Player layout imported".to_owned(), false),
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-
-    pub fn export_player_layout(&self, path: &str) {
-        let ui = self.ui.clone();
-        let path = PathBuf::from(path);
-        tokio::spawn(async move {
-            let result = async {
-                let scope_id = profile_scope::active_scope().await?;
-                let layout = db::get_profile_setting(&scope_id, "player-layout-v1")
-                    .await?
-                    .and_then(|value| serde_json::from_str(&value).ok())
-                    .unwrap_or_else(customization::default_player_layout);
-                customization::export_player_layout(&path, &layout)?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            match result {
-                Ok(()) => emit_operations_status(&ui, "Player layout exported".to_owned(), false),
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-
-    pub fn reset_customization(&self) {
-        let ui = self.ui.clone();
-        tokio::spawn(async move {
-            let result = async {
-                let scope_id = profile_scope::active_scope().await?;
-                db::delete_profile_setting(&scope_id, "theme-manifest-v1").await?;
-                db::delete_profile_setting(&scope_id, "player-layout-v1").await?;
-                db::delete_profile_setting(&scope_id, "home-layout-preset").await?;
-                Ok::<_, anyhow::Error>(())
-            }
-            .await;
-            match result {
-                Ok(()) => {
-                    let config = config::load_config();
-                    ui.emit(UiEvent::ThemeAppearance(ThemeAppearanceUpdate::Config(
-                        Box::new(config),
-                    )));
-                    ui.emit(UiEvent::HomeLayoutPreset("Side Rail".to_owned()));
-                    emit_operations_status(&ui, "Customization reset safely".to_owned(), false);
-                }
-                Err(error) => emit_operations_status(&ui, error.to_string(), false),
-            }
-        });
-    }
-}
-
-/// Controller for stream selection, ranking, clipboard deep links, downloads, and navigation.
+/// Controller for stream selection, ranking, clipboard deep links, and navigation.
 #[derive(Clone)]
 pub struct StreamActionController {
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     playback_selections: Arc<PlaybackSelections>,
     navigation: NavigationController,
-    download_manager: Arc<DownloadManager>,
     ui: UiHandle,
     ui_state: Arc<AppUiState>,
     discover: DiscoverController,
@@ -798,8 +169,6 @@ impl StreamActionController {
         let play_generation = Arc::clone(&self.play_generation);
         let play_commit_lock = Arc::clone(&self.play_commit_lock);
         tokio::spawn(async move {
-            let selected = integrations::resolve_explicit_selection(selected).await;
-
             let _commit_guard = play_commit_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -810,7 +179,7 @@ impl StreamActionController {
                 return;
             }
 
-            let Some((title, is_series, active_video_id, poster)) =
+            let Some((title, is_series, active_video_id)) =
                 runtime.model().ok().and_then(|model| {
                     let selected_id = model
                         .meta_details
@@ -834,9 +203,6 @@ impl StreamActionController {
                                 Some(Loadable::Ready(item)) if item.preview.id == id => Some(item),
                                 _ => None,
                             })
-                    });
-                    let poster = meta_item.and_then(|item| {
-                        image_cache::get_poster_image(item.preview.poster.as_ref())
                     });
                     let video_id = selected
                         .stream_request
@@ -877,7 +243,7 @@ impl StreamActionController {
                     } else {
                         detail_title.to_owned()
                     };
-                    Some((title, is_series, video_id, poster))
+                    Some((title, is_series, video_id))
                 })
             else {
                 return;
@@ -888,7 +254,6 @@ impl StreamActionController {
                 stream_name,
                 is_series,
                 active_video_id,
-                poster,
                 clear_menus: true,
             }));
             ui.emit(UiEvent::PlayerFocusAppShortcuts);
@@ -1004,63 +369,6 @@ impl StreamActionController {
             .is_ok_and(|mut cb| cb.as_mut().is_some_and(|cb| cb.set_text(link).is_ok()))
     }
 
-    pub fn download_stream(&self, selection_id: &str) {
-        let rt = Arc::clone(&self.runtime);
-        let playback_selections = Arc::clone(&self.playback_selections);
-        let download_manager = Arc::clone(&self.download_manager);
-        let ui = self.ui.clone();
-        let selection_id = selection_id.to_owned();
-        tokio::spawn(async move {
-            let (settings, streaming_server_url, title) = {
-                let Ok(model) = rt.model() else {
-                    return;
-                };
-                (
-                    model.ctx.profile.settings.clone(),
-                    model.streaming_server.base_url.clone(),
-                    model.meta_details.selected.as_ref().map_or_else(
-                        || "Stremio download".to_owned(),
-                        |selected| selected.meta_path.id.clone(),
-                    ),
-                )
-            };
-
-            if let Some((selected, stream_name)) = playback_selections.resolve(&selection_id) {
-                let sdl = stremio_core::deep_links::StreamDeepLinks::from((
-                    &selected.stream,
-                    streaming_server_url.as_ref(),
-                    &settings,
-                ));
-                if let Some(link) = sdl.external_player.download {
-                    let scope_id = profile_scope::DEFAULT_SCOPE;
-                    let filename = download_filename(&title, &link);
-                    let source = DownloadSource {
-                        url: link,
-                        headers: Vec::new(),
-                        kind: DownloadSourceKind::DirectHttp,
-                    };
-                    match download_manager
-                        .enqueue(
-                            scope_id,
-                            &stream_name,
-                            &filename,
-                            paths::get().downloads(),
-                            source,
-                        )
-                        .await
-                    {
-                        Ok(_) => downloads::project_downloads(ui).await,
-                        Err(error) => ui.emit(UiEvent::ErrorMessage(error.to_string())),
-                    }
-                } else {
-                    ui.emit(UiEvent::ErrorMessage(
-                        "No download link is available for this stream.".to_owned(),
-                    ));
-                }
-            }
-        });
-    }
-
     pub fn open_external_url(&self, url: &str) {
         if let Err(error) = open::that(url) {
             tracing::error!(%error, %url, "failed to open external url");
@@ -1077,10 +385,6 @@ impl StreamActionController {
         let transition = self.navigation.dispatch(NavigationIntent::Forward);
         self.ui.emit(UiEvent::NavigationChanged(transition.after));
         self.ui.emit(UiEvent::DetailsLoading(false));
-    }
-
-    pub fn request_poster(&self, url: &str) {
-        image_cache::request_image(url);
     }
 
     pub fn tab_changed(&self, tab: i32) {
@@ -1257,9 +561,7 @@ pub struct AppSession {
     pub ui: UiHandle,
     pub ui_state: Arc<AppUiState>,
     pub playback_selections: Arc<PlaybackSelections>,
-    pub download_manager: Arc<DownloadManager>,
     pub discord_rpc: Arc<discord::DiscordRpc>,
-    pub updater: UpdaterHandle,
     pub auth: AuthController,
     pub board: BoardController,
     pub calendar: CalendarController,
@@ -1272,25 +574,16 @@ pub struct AppSession {
     pub details: DetailsController,
     pub settings: SettingsController,
     pub settings_bootstrap: SettingsBootstrapView,
-    pub hover_preview: HoverPreviewController,
-    pub local_library: LocalLibraryController,
     pub profiles: crate::models::profiles_manager::ProfilesManagerController,
-    pub integrations: IntegrationController,
-    pub operations: OperationsController,
     pub streams: StreamActionController,
     pub window: WindowController,
-    #[cfg(feature = "plugins")]
-    plugin_manager: Option<crate::plugins::PluginManager>,
     event_loop_task: tokio::task::JoinHandle<()>,
     command_task: tokio::task::JoinHandle<()>,
-    download_ui_task: tokio::task::JoinHandle<()>,
 }
 
 impl_opaque_debug!(
     StartupStorage,
     SessionStartOptions,
-    IntegrationController,
-    OperationsController,
     StreamActionController,
     WindowController,
     AppSession,
@@ -1311,7 +604,6 @@ impl AppSession {
             initial_command,
             commands,
             media_session: _,
-            updater_installer_request,
         } = options;
 
         core_env::install_runtime_handle(tokio::runtime::Handle::current());
@@ -1320,15 +612,9 @@ impl AppSession {
             Arc::new(credential_store::PlatformCredentialStore::default());
         core_env::install_credential_store(Arc::clone(&credential_store));
         secure_settings::install(Arc::clone(&credential_store));
-        integrations::install(Arc::clone(&credential_store));
-        let download_manager = Arc::new(DownloadManager::new(credential_store, 2));
 
         config::init_config().await;
         let mut config = config::load_config();
-        download_manager.set_bandwidth_limit(
-            (config.download_bandwidth_limit_bps > 0)
-                .then_some(config.download_bandwidth_limit_bps),
-        );
         let legacy_tidb_key =
             (!config.tidb_api_key.is_empty()).then(|| config.tidb_api_key.clone());
         secure_settings::activate_scope(&profile_scope::active_scope().await?, legacy_tidb_key)
@@ -1341,38 +627,6 @@ impl AppSession {
                 .context("could not remove a migrated provider key from local storage")?;
         }
 
-        ui.emit(UiEvent::ThemeAppearance(ThemeAppearanceUpdate::Config(
-            Box::new(config.clone()),
-        )));
-        let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-        ui.emit(UiEvent::StartupConfigLoaded(StartupConfigView {
-            hardware_acceleration: config.hardware_acceleration,
-            thumbnail_previews: config.thumbnail_previews_enabled,
-            tidb_has_api_key: secure_settings::has_tidb_api_key(),
-            tidb_show_intro: config.tidb_show_intro,
-            tidb_show_recap: config.tidb_show_recap,
-            tidb_show_credits: config.tidb_show_credits,
-            tidb_show_preview: config.tidb_show_preview,
-            operations_region: config.region.clone(),
-            operations_bandwidth_mbps: if config.download_bandwidth_limit_bps == 0 {
-                "0".to_owned()
-            } else {
-                format_bandwidth_mbps(config.download_bandwidth_limit_bps)
-            },
-            operations_backup_path: paths::get()
-                .root()
-                .join("backups")
-                .join(format!("stremio-native-{timestamp}.zip"))
-                .to_string_lossy()
-                .into_owned(),
-            operations_diagnostic_path: paths::get()
-                .root()
-                .join("diagnostics")
-                .join(format!("diagnostics-{timestamp}.zip"))
-                .to_string_lossy()
-                .into_owned(),
-        }));
-        load_profile_customization(&ui).await;
         if let Ok(active_tab) = Tab::try_from(config.active_tab) {
             let transition = navigation.dispatch(NavigationIntent::SelectTab(active_tab));
             if transition.changed {
@@ -1490,7 +744,6 @@ impl AppSession {
 
         let (runtime, rx) = Runtime::<DesktopEnv, _>::new(model, all_effects, 1000);
         let runtime = Arc::new(runtime);
-        image_cache::set_ui_handle(ui.clone());
 
         let discord_rpc = Arc::new(discord::DiscordRpc::new());
         let playback_selections = Arc::new(PlaybackSelections::default());
@@ -1532,20 +785,6 @@ impl AppSession {
             mode: ranking_mode_str,
             show_filtered,
         });
-
-        ui.emit(UiEvent::HoverPreviewConfig {
-            enabled: false,
-            delay_ms: i32::try_from(config.hover_trailer_preview_delay_ms).unwrap_or_else(|_| {
-                i32::try_from(DEFAULT_HOVER_PREVIEW_DELAY_MS).unwrap_or(i32::MAX)
-            }),
-        });
-
-        let hover_preview = HoverPreviewController::new(
-            Arc::clone(&runtime),
-            Arc::clone(&playback_selections),
-            navigation.clone(),
-            ui.clone(),
-        );
 
         let community_addons = CommunityAddonsController::new();
         let event_loop_task = event_loop::start_event_loop(
@@ -1606,38 +845,15 @@ impl AppSession {
             playback_port,
         );
 
-        let updater = updater::setup(ui.clone(), updater_installer_request);
-        let local_library = LocalLibraryController::start(ui.clone());
-
         let profiles_controller = crate::models::profiles_manager::ProfilesManagerController::new(
             Arc::clone(&runtime),
             ui.clone(),
             Arc::clone(&ui_state),
         );
-        let integrations_controller = IntegrationController { ui: ui.clone() };
-        {
-            let startup_ui = ui.clone();
-            tokio::spawn(async move {
-                match profile_scope::active_scope().await {
-                    Ok(scope_id) => {
-                        refresh_integration_projection(&startup_ui, &scope_id, None).await;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not read the active profile identity for the integration projection");
-                    }
-                }
-            });
-        }
-        let operations_controller = OperationsController {
-            ui: ui.clone(),
-            downloads: Arc::clone(&download_manager),
-            restore_confirmation: Arc::new(Mutex::new(None)),
-        };
         let streams_controller = StreamActionController {
             runtime: Arc::clone(&runtime),
             playback_selections: Arc::clone(&playback_selections),
             navigation: navigation.clone(),
-            download_manager: Arc::clone(&download_manager),
             ui: ui.clone(),
             ui_state: Arc::clone(&ui_state),
             discover: discover.clone(),
@@ -1648,32 +864,6 @@ impl AppSession {
         let window_controller = WindowController {
             runtime: Arc::clone(&runtime),
             ui_state: Arc::clone(&ui_state),
-        };
-
-        let mut download_progress = download_manager.subscribe();
-        let download_ui = ui.clone();
-        let download_ui_task = tokio::spawn(async move {
-            while download_progress.changed().await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                downloads::project_downloads(download_ui.clone()).await;
-            }
-        });
-        {
-            let download_manager = Arc::clone(&download_manager);
-            tokio::spawn(async move {
-                if let Err(error) = download_manager
-                    .resume_jobs(profile_scope::DEFAULT_SCOPE)
-                    .await
-                {
-                    tracing::warn!(%error, "could not resume persisted downloads");
-                }
-            });
-        }
-
-        #[cfg(feature = "plugins")]
-        let plugin_manager = {
-            let plugin_dir = paths::get().plugins().to_path_buf();
-            crate::plugins::PluginManager::new(ui.clone(), plugin_dir)
         };
 
         // Track the initial add-on refresh explicitly so the board stays in
@@ -1721,9 +911,7 @@ impl AppSession {
             ui,
             ui_state,
             playback_selections,
-            download_manager,
             discord_rpc,
-            updater,
             auth,
             board,
             calendar,
@@ -1736,39 +924,15 @@ impl AppSession {
             details,
             settings,
             settings_bootstrap,
-            hover_preview,
-            local_library,
             profiles: profiles_controller,
-            integrations: integrations_controller,
-            operations: operations_controller,
             streams: streams_controller,
             window: window_controller,
-            #[cfg(feature = "plugins")]
-            plugin_manager,
             event_loop_task,
             command_task,
-            download_ui_task,
         })
     }
 
-    /// Returns a sender for dispatching Lua plugin events when plugins are enabled.
-    #[cfg(feature = "plugins")]
-    #[must_use]
-    pub fn plugin_sender(&self) -> Option<tokio::sync::mpsc::Sender<crate::plugins::LuaEvent>> {
-        self.plugin_manager.as_ref().map(|pm| pm.sender())
-    }
-
-    /// Triggers a Lua plugin action if the plugin runtime is enabled and running.
-    #[cfg(feature = "plugins")]
-    pub fn run_plugin_action(&self, action_id: &str) {
-        if let Some(pm) = self.plugin_manager.as_ref() {
-            let _ = pm
-                .sender()
-                .try_send(crate::plugins::LuaEvent::RunAction(action_id.to_owned()));
-        }
-    }
-
-    /// Shuts down updaters, background tasks, MPV, `stream-server`, and Turso checkpoints.
+    /// Shuts down background tasks, MPV, `stream-server`, and Turso checkpoints.
     /// Shuts down background tasks, the embedded server, and checkpoints the database.
     pub fn shutdown(self) -> anyhow::Result<()> {
         // Flush the latest idle-lock activity once (throttled writes may
@@ -1786,10 +950,8 @@ impl AppSession {
                 true,
             );
         }
-        self.updater.shutdown();
         self.command_task.abort();
         self.event_loop_task.abort();
-        self.download_ui_task.abort();
         if let Err(error) = self.server_handle.shutdown() {
             tracing::warn!(%error, "stream-server was already stopped");
         }
@@ -1920,13 +1082,8 @@ pub fn sync_tab_from_model(
         Tab::Discover | Tab::Movies | Tab::Shows | Tab::Anime | Tab::Kids => {
             models::discover::clear_sync_state();
             if let Some(discover) = runtime.model().ok().map(|model| model.discover.clone()) {
-                let (has_next_page, maybe_view) = models::discover::build_sync(
-                    &discover,
-                    runtime,
-                    navigation,
-                    ui,
-                    ui_state.logical_width(),
-                );
+                let (has_next_page, maybe_view) =
+                    models::discover::build_sync(&discover, runtime, navigation, ui);
                 if let Some(view) = maybe_view {
                     ui.emit(UiEvent::DiscoverSynced(view));
                 } else {
@@ -1942,13 +1099,11 @@ pub fn sync_tab_from_model(
                 .ok()
                 .map(|model| (model.library.clone(), model.continue_watching.clone()));
             if let Some((library, continue_watching_library)) = snapshot {
-                let logical_width = ui_state.logical_width();
                 if continue_watching_mode {
                     let ((has_next_page, authenticated), maybe_view) = models::library::build_sync(
                         &continue_watching_library,
                         runtime,
                         models::library::LibraryViewMode::ContinueWatching,
-                        logical_width,
                     );
                     if let Some(view) = maybe_view {
                         ui.emit(UiEvent::LibrarySynced(view));
@@ -1963,7 +1118,6 @@ pub fn sync_tab_from_model(
                         &library,
                         runtime,
                         models::library::LibraryViewMode::FullLibrary,
-                        logical_width,
                     );
                     if let Some(view) = maybe_view {
                         ui.emit(UiEvent::LibrarySynced(view));
@@ -2033,7 +1187,6 @@ pub fn sync_tab_from_model(
                 );
             }
         }
-        Tab::Downloads => {}
     }
 }
 
@@ -2152,117 +1305,13 @@ fn storage_value<T>(
     }
 }
 
-pub(crate) async fn refresh_integration_projection(
-    ui: &UiHandle,
-    scope_id: &str,
-    status: Option<String>,
-) {
-    match integrations::configured_integration_names(scope_id).await {
-        Ok(names) => ui.emit(UiEvent::ConfiguredIntegrationsUpdated {
-            names,
-            status: status.unwrap_or_default(),
-        }),
-        Err(error) => ui.emit(UiEvent::IntegrationsStatus(error.to_string())),
-    }
-}
-
-/// Migrates the active legacy local profile's home-layout and
-/// stream-ranking preferences into the resolved destination scope,
-/// preserving values already saved there.
+/// Migrates the active legacy local profile's stream-ranking preference
+/// into the resolved destination scope, preserving a value already saved there.
 async fn migrate_legacy_startup_preferences(scope_id: &str) {
-    for key in ["home-layout-preset", "stream-ranking-mode"] {
+    for key in ["stream-ranking-mode"] {
         if let Err(error) = db::migrate_legacy_profile_setting(scope_id, key).await {
             tracing::warn!(%error, key, "could not migrate legacy profile preference");
         }
-    }
-}
-
-async fn load_profile_customization(ui: &UiHandle) {
-    let scope_id = match profile_scope::active_scope().await {
-        Ok(scope_id) => Some(scope_id),
-        Err(error) => {
-            tracing::warn!(%error, "could not read the active profile identity for profile customization");
-            None
-        }
-    };
-    if let Some(scope_id) = &scope_id {
-        migrate_legacy_startup_preferences(scope_id).await;
-    }
-    load_profile_customization_for_scope(ui, scope_id.as_deref()).await;
-}
-
-/// Reloads the theme and home layout saved for `scope_id` (the
-/// switch event's scope on a profile switch, so the stored profile
-/// cannot race the reload). A profile with no saved customization
-/// gets the default appearance config and layout preset.
-pub(crate) async fn load_profile_customization_for_scope(ui: &UiHandle, scope_id: Option<&str>) {
-    let preset = match scope_id {
-        Some(scope_id) => db::get_profile_setting(scope_id, "home-layout-preset")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "Side Rail".to_owned()),
-        None => "Side Rail".to_owned(),
-    };
-    let manifest = match scope_id {
-        Some(scope_id) => db::get_profile_setting(scope_id, "theme-manifest-v1")
-            .await
-            .ok()
-            .flatten()
-            .and_then(|value| serde_json::from_str::<customization::ThemeManifestV1>(&value).ok())
-            .filter(|manifest| manifest.validate().is_ok()),
-        None => None,
-    };
-
-    if let Some(manifest) = manifest {
-        ui.emit(UiEvent::ThemeAppearance(ThemeAppearanceUpdate::Manifest(
-            Box::new(manifest),
-        )));
-    } else {
-        ui.emit(UiEvent::ThemeAppearance(ThemeAppearanceUpdate::Config(
-            Box::new(config::load_config()),
-        )));
-        ui.emit(UiEvent::HomeLayoutPreset(preset));
-    }
-}
-
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "restore_ready is forwarded unchanged to the matching UI event field"
-)]
-fn emit_operations_status(ui: &UiHandle, message: String, restore_ready: bool) {
-    ui.emit(UiEvent::OperationsStatus {
-        message,
-        restore_ready,
-    });
-}
-
-fn layout_preset(value: &str) -> customization::HomeLayoutPreset {
-    match value {
-        "Top Bar" => customization::HomeLayoutPreset::TopBar,
-        "Minimal" => customization::HomeLayoutPreset::Minimal,
-        "Classic Home" => customization::HomeLayoutPreset::Classic,
-        _ => customization::HomeLayoutPreset::SideRail,
-    }
-}
-
-fn metadata_provider_kind(name: &str) -> Option<media_integrations::ProviderKind> {
-    match name {
-        "TMDB" => Some(media_integrations::ProviderKind::Tmdb),
-        "OMDb" => Some(media_integrations::ProviderKind::Omdb),
-        "MDBList" => Some(media_integrations::ProviderKind::Mdblist),
-        "Fanart.tv" => Some(media_integrations::ProviderKind::Fanart),
-        "RPDB" => Some(media_integrations::ProviderKind::Rpdb),
-        _ => None,
-    }
-}
-
-fn format_debrid_status(status: debrid::AccountStatus) -> String {
-    let account = status.username.unwrap_or_else(|| "account".to_owned());
-    match status.expires_at {
-        Some(expires) => format!("Connected {account} · expires {expires}"),
-        None if status.premium => format!("Connected {account} · premium active"),
-        None => format!("Connected {account}"),
     }
 }
 
@@ -2290,20 +1339,6 @@ fn persist_profile_setting(key: &'static str, value: &'static str) {
         }
     });
 }
-fn download_filename(title: &str, link: &str) -> String {
-    let extension = url::Url::parse(link)
-        .ok()
-        .and_then(|url| {
-            Path::new(url.path())
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .map(ToOwned::to_owned)
-        })
-        .filter(|extension| extension.len() <= 8)
-        .unwrap_or_else(|| "mp4".to_owned());
-    format!("{title}.{extension}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2315,17 +1350,5 @@ mod tests {
         )));
         assert!(WindowController::is_torrent_file(Path::new("show.TORRENT")));
         assert!(!WindowController::is_torrent_file(Path::new("video.mp4")));
-    }
-
-    #[test]
-    fn download_filename_preserves_short_extension_or_defaults_mp4() {
-        assert_eq!(
-            download_filename("Movie", "https://example.com/stream/video.mkv"),
-            "Movie.mkv"
-        );
-        assert_eq!(
-            download_filename("Movie", "https://example.com/stream"),
-            "Movie.mp4"
-        );
     }
 }

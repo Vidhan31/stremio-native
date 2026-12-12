@@ -29,7 +29,6 @@ class LibraryController final : public QObject {
     Q_PROPERTY(QStringList sortOptions READ sortOptions CONSTANT FINAL)
     Q_PROPERTY(QString activeSort READ activeSort NOTIFY libraryChanged FINAL)
     Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchQueryChanged FINAL)
-    Q_PROPERTY(int columnCount READ columnCount NOTIFY libraryChanged FINAL)
     Q_PROPERTY(stremio::qt::MediaCardListModel* itemsModel READ itemsModel CONSTANT FINAL)
 
 public:
@@ -44,7 +43,6 @@ public:
     QStringList sortOptions() const;
     QString activeSort() const;
     QString searchQuery() const;
-    int columnCount() const;
     MediaCardListModel* itemsModel() const;
 
     Q_INVOKABLE void loadNextPage();
@@ -78,7 +76,6 @@ private:
     QString m_activeType = QStringLiteral("All");
     QString m_activeSort = QStringLiteral("Last Watched");
     QString m_searchQuery;
-    int m_columnCount = 5;
 };
 
 } // namespace stremio::qt

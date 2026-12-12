@@ -377,14 +377,6 @@ struct CallbackAccess {
         });
     }
 
-    static void onRatingsCleared(std::size_t receiver) {
-        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustRatingsCleared(); });
-    }
-
-    static void onRatingsUpdated(std::size_t receiver, const RatingsEntry& ratings) {
-        postToReceiver(receiver, [ratings](BridgeClient* client) { client->handleRustRatingsUpdated(ratings); });
-    }
-
     static void onPlayerOpening(std::size_t receiver, const PlayerOpeningEntry& data) {
         postToReceiver(receiver, [data](BridgeClient* client) { client->handleRustPlayerOpening(data); });
     }
@@ -409,6 +401,23 @@ struct CallbackAccess {
     static void onContentSettingsSyncError(std::size_t receiver, const QString& message) {
         postToReceiver(receiver,
                        [message](BridgeClient* client) { client->handleRustContentSettingsSyncError(message); });
+    }
+
+    static void onSettingsSynced(std::size_t receiver, const SettingsSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustSettingsSynced(state); });
+    }
+
+    static void onSettingsBootstrapped(std::size_t receiver, const SettingsBootstrapState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustSettingsBootstrapped(state); });
+    }
+
+    static void onStreamingServerConfigUpdated(std::size_t receiver, const StreamingServerConfigState& state) {
+        postToReceiver(receiver,
+                       [state](BridgeClient* client) { client->handleRustStreamingServerConfigUpdated(state); });
+    }
+
+    static void onTorrentCacheSize(std::size_t receiver, const QString& cacheSize) {
+        postToReceiver(receiver, [cacheSize](BridgeClient* client) { client->handleRustTorrentCacheSize(cacheSize); });
     }
 
     static void onAddonsSynced(std::size_t receiver, const AddonsSyncState& state) {
@@ -469,7 +478,6 @@ struct BridgeClient::Impl {
     std::size_t callbackToken = 0;
     mutable QMutex sessionMutex;
     std::optional<rust::Box<stremio::bridge::SessionHandle>> session;
-    std::optional<float> pendingLogicalWidth;
 
     std::optional<CloudProfilesState> lastProfiles;
     std::optional<std::tuple<bool, bool, QString>> lastPickerState;
@@ -491,6 +499,9 @@ struct BridgeClient::Impl {
     std::optional<AddonDetailsSyncState> lastAddonDetails;
     std::optional<ContentSettingsSyncState> lastContentSettings;
     QString lastContentSettingsError;
+    std::optional<SettingsSyncState> lastSettings;
+    std::optional<SettingsBootstrapState> lastSettingsBootstrap;
+    std::optional<StreamingServerConfigState> lastStreamingServerConfig;
 };
 
 BridgeClient::BridgeClient(QObject* parent)
@@ -623,9 +634,6 @@ void BridgeClient::startSession() {
             const QMutexLocker gateLock(&freshGate->imageProviderMutex);
             freshGate->imageProvider = m_imageProvider;
         }
-        if (m_imageProvider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {
-            m_imageProvider->setAvatarImage(m_impl->lastAuth->avatarImage);
-        }
         const auto freshToken = registerCallbackGate(freshGate);
         unregisterCallbackGate(previousToken);
         m_impl->callbackGate = std::move(freshGate);
@@ -637,7 +645,6 @@ void BridgeClient::startSession() {
     try {
         const auto receiverToken = m_impl->callbackToken;
         auto started = stremio::bridge::start_session(receiverToken);
-        const std::optional<float> widthToSync = m_impl->pendingLogicalWidth;
         bool startCancelled = false;
         {
             const QMutexLocker lock(&m_impl->sessionMutex);
@@ -663,9 +670,6 @@ void BridgeClient::startSession() {
             emit loadingChanged();
             emit sessionStateChanged();
             return;
-        }
-        if (widthToSync.has_value()) {
-            withSession([width = *widthToSync](const auto& session) { session.set_logical_width(width); });
         }
     } catch (const std::exception& error) {
         {
@@ -761,11 +765,6 @@ void BridgeClient::syncNow() {
     withActiveSession([](const auto& session) { session.sync_now(); });
 }
 
-void BridgeClient::setLogicalWidth(float width) {
-    m_impl->pendingLogicalWidth = width;
-    withSession([width](const auto& session) { session.set_logical_width(width); });
-}
-
 void BridgeClient::setImageProvider(StremioImageProvider* provider) {
     // Retained on BridgeClient so startSession() can initialize each
     // fresh callback gate with it.
@@ -773,9 +772,6 @@ void BridgeClient::setImageProvider(StremioImageProvider* provider) {
     {
         const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
         m_impl->callbackGate->imageProvider = provider;
-    }
-    if (provider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {
-        provider->setAvatarImage(m_impl->lastAuth->avatarImage);
     }
 }
 
@@ -954,6 +950,18 @@ void BridgeClient::replayContentSettingsState() const {
     }
 }
 
+void BridgeClient::replaySettingsState() const {
+    if (m_impl->lastSettingsBootstrap.has_value()) {
+        emit const_cast<BridgeClient*>(this)->settingsBootstrapped(*m_impl->lastSettingsBootstrap);
+    }
+    if (m_impl->lastSettings.has_value()) {
+        emit const_cast<BridgeClient*>(this)->settingsSynced(*m_impl->lastSettings);
+    }
+    if (m_impl->lastStreamingServerConfig.has_value()) {
+        emit const_cast<BridgeClient*>(this)->streamingServerConfigUpdated(*m_impl->lastStreamingServerConfig);
+    }
+}
+
 void BridgeClient::handleRustLoading(bool loading) {
     m_loading = loading;
     if (auto* app = QCoreApplication::instance()) {
@@ -973,9 +981,6 @@ void BridgeClient::handleRustSessionStarted(bool ok, const QString& error) {
     m_sessionShutDown = !ok;
     m_sessionStatus = ok ? QStringLiteral("AppSession ready") : QStringLiteral("AppSession failed");
     m_sessionError = error;
-    if (ok && m_impl->pendingLogicalWidth.has_value()) {
-        withSession([width = *m_impl->pendingLogicalWidth](const auto& session) { session.set_logical_width(width); });
-    }
     emit loadingChanged();
     emit sessionStateChanged();
 }
@@ -1020,6 +1025,11 @@ void BridgeClient::handleRustProfileSwitchedCleanup() {
     m_impl->lastSearchResults.reset();
     m_impl->lastContentSettings.reset();
     m_impl->lastContentSettingsError.clear();
+    m_impl->lastSettings.reset();
+    // lastSettingsBootstrap and lastStreamingServerConfig are
+    // startup/server-global snapshots that Rust does not re-send on
+    // a profile switch; keep their caches so later-created
+    // controllers can still replay them.
     emit profileSwitchedCleanup();
 }
 
@@ -1051,14 +1061,6 @@ void BridgeClient::handleRustProfileManagerCompleted() {
 
 void BridgeClient::handleRustAuthUpdated(const AuthState& state) {
     m_impl->lastAuth = state;
-    StremioImageProvider* provider = nullptr;
-    {
-        const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
-        provider = m_impl->callbackGate->imageProvider;
-    }
-    if (provider != nullptr) {
-        provider->setAvatarImage(state.avatarImage);
-    }
     emit authUpdated(state);
 }
 
@@ -1082,19 +1084,15 @@ void BridgeClient::handleRustLoggedOut() {
     m_impl->lastDetailsUserRating.reset();
     m_impl->lastContentSettings.reset();
     m_impl->lastContentSettingsError.clear();
+    m_impl->lastSettings.reset();
+    // Startup snapshots (bootstrap options, streaming-server config)
+    // are account-independent and are not re-sent after logout, so
+    // keep their caches like the profile-switch cleanup does.
     m_impl->lastAuth = AuthState {};
     // A cloud picker left open across logout must not replay as open
     // for a later-created controller; the picker also closes itself
     // on the loggedOut signal below.
     m_impl->lastPickerState = std::make_tuple(false, false, QString {});
-    StremioImageProvider* provider = nullptr;
-    {
-        const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
-        provider = m_impl->callbackGate->imageProvider;
-    }
-    if (provider != nullptr) {
-        provider->setAvatarImage({});
-    }
     emit loggedOut();
 }
 
@@ -1220,14 +1218,6 @@ void BridgeClient::handleRustRankingSettings(const QString& mode, bool showFilte
     emit rankingSettingsUpdated(mode, showFiltered);
 }
 
-void BridgeClient::handleRustRatingsCleared() {
-    emit ratingsCleared();
-}
-
-void BridgeClient::handleRustRatingsUpdated(const RatingsEntry& ratings) {
-    emit ratingsUpdated(ratings);
-}
-
 void BridgeClient::handleRustPlayerOpening(const PlayerOpeningEntry& data) {
     emit playerOpening(data);
 }
@@ -1253,6 +1243,28 @@ void BridgeClient::handleRustContentSettingsSynced(const ContentSettingsSyncStat
 void BridgeClient::handleRustContentSettingsSyncError(const QString& message) {
     m_impl->lastContentSettingsError = message;
     emit contentSettingsSyncError(message);
+}
+
+void BridgeClient::handleRustSettingsSynced(const SettingsSyncState& state) {
+    m_impl->lastSettings = state;
+    emit settingsSynced(state);
+}
+
+void BridgeClient::handleRustSettingsBootstrapped(const SettingsBootstrapState& state) {
+    m_impl->lastSettingsBootstrap = state;
+    emit settingsBootstrapped(state);
+}
+
+void BridgeClient::handleRustStreamingServerConfigUpdated(const StreamingServerConfigState& state) {
+    m_impl->lastStreamingServerConfig = state;
+    emit streamingServerConfigUpdated(state);
+}
+
+void BridgeClient::handleRustTorrentCacheSize(const QString& cacheSize) {
+    if (m_impl->lastStreamingServerConfig.has_value()) {
+        m_impl->lastStreamingServerConfig->cacheSize = cacheSize;
+    }
+    emit torrentCacheSizeUpdated(cacheSize);
 }
 
 void BridgeClient::handleRustAddonsSynced(const AddonsSyncState& state) {
@@ -1339,11 +1351,6 @@ void on_profile_switched_cleanup(std::size_t receiver) {
     stremio::qt::CallbackAccess::onProfileSwitchedCleanup(receiver);
 }
 
-void on_images_refreshed(std::size_t receiver, rust::Slice<const rust::String> urls) {
-    Q_UNUSED(receiver);
-    Q_UNUSED(urls);
-}
-
 void on_select_tab(std::size_t receiver, std::int32_t tab) {
     stremio::qt::CallbackAccess::onSelectTab(receiver, tab);
 }
@@ -1394,18 +1401,6 @@ void on_profile_manager_completed(std::size_t receiver) {
 }
 
 void on_auth_updated(std::size_t receiver, const AuthStateData& state) {
-    QImage avatarImg;
-    if (state.has_avatar_rgba && state.avatar_width > 0 && state.avatar_height > 0) {
-        const std::size_t expectedBytes =
-            static_cast<std::size_t>(state.avatar_width) * static_cast<std::size_t>(state.avatar_height) * 4U;
-        if (state.avatar_rgba.size() >= expectedBytes) {
-            const QImage view(state.avatar_rgba.data(), static_cast<int>(state.avatar_width),
-                              static_cast<int>(state.avatar_height), static_cast<int>(state.avatar_width * 4U),
-                              QImage::Format_RGBA8888);
-            avatarImg = view.copy();
-        }
-    }
-
     stremio::qt::CallbackAccess::onAuthUpdated(receiver,
                                                stremio::qt::AuthState {
                                                    .authenticated = state.authenticated,
@@ -1413,7 +1408,6 @@ void on_auth_updated(std::size_t receiver, const AuthStateData& state) {
                                                    .email = stremio::qt::toQString(state.email),
                                                    .avatarLetter = stremio::qt::toQString(state.avatar_letter),
                                                    .avatarUrl = stremio::qt::toQString(state.avatar_url),
-                                                   .avatarImage = std::move(avatarImg),
                                                });
 }
 
@@ -1496,7 +1490,6 @@ void on_discover_synced(std::size_t receiver, const DiscoverSyncData& data) {
                       .selectedAddonInstalled = data.selected_addon_installed,
                       .selectedAddonName = stremio::qt::toQString(data.selected_addon_name),
                       .posterShape = stremio::qt::toQString(data.poster_shape),
-                      .columnCount = static_cast<int>(data.column_count),
                       .items = stremio::qt::convertMediaCards(data.items),
                   });
 }
@@ -1516,7 +1509,6 @@ void on_library_synced(std::size_t receiver, const LibrarySyncData& data) {
                                                                .hasActiveType = data.has_active_type,
                                                                .activeType = stremio::qt::toQString(data.active_type),
                                                                .activeSort = stremio::qt::toQString(data.active_sort),
-                                                               .columnCount = static_cast<int>(data.column_count),
                                                                .items = stremio::qt::convertMediaCards(data.items),
                                                            });
 }
@@ -1701,22 +1693,6 @@ void on_ranking_settings(std::size_t receiver, rust::Str mode, bool show_filtere
     stremio::qt::CallbackAccess::onRankingSettings(receiver, stremio::qt::toQString(mode), show_filtered);
 }
 
-void on_ratings_cleared(std::size_t receiver) {
-    stremio::qt::CallbackAccess::onRatingsCleared(receiver);
-}
-
-void on_ratings_updated(std::size_t receiver, const RatingsData& ratings) {
-    stremio::qt::CallbackAccess::onRatingsUpdated(receiver,
-                                                  stremio::qt::RatingsEntry {
-                                                      .mediaId = stremio::qt::toQString(ratings.media_id),
-                                                      .rottenTomatoes = stremio::qt::toQString(ratings.rotten_tomatoes),
-                                                      .metacritic = stremio::qt::toQString(ratings.metacritic),
-                                                      .letterboxd = stremio::qt::toQString(ratings.letterboxd),
-                                                      .anilist = stremio::qt::toQString(ratings.anilist),
-                                                      .kitsu = stremio::qt::toQString(ratings.kitsu),
-                                                  });
-}
-
 void on_player_opening(std::size_t receiver, const PlayerOpeningData& data) {
     stremio::qt::CallbackAccess::onPlayerOpening(receiver,
                                                  stremio::qt::PlayerOpeningEntry {
@@ -1793,6 +1769,48 @@ void on_content_settings_synced(std::size_t receiver, const BridgeContentSetting
 
 void on_content_settings_sync_error(std::size_t receiver, rust::Str message) {
     stremio::qt::CallbackAccess::onContentSettingsSyncError(receiver, stremio::qt::toQString(message));
+}
+
+void on_settings_synced(std::size_t receiver, const SettingsSyncData& data) {
+    stremio::qt::CallbackAccess::onSettingsSynced(
+        receiver, stremio::qt::SettingsSyncState {
+                      .interfaceLanguage = stremio::qt::toQString(data.interface_language),
+                      .subtitlesLanguage = stremio::qt::toQString(data.subtitles_language),
+                      .audioLanguage = stremio::qt::toQString(data.audio_language),
+                      .hardwareAcceleration = data.hardware_acceleration,
+                      .bingeWatching = data.binge_watching,
+                      .discordRpcEnabled = data.discord_rpc_enabled,
+                      .hideSpoilers = data.hide_spoilers,
+                      .gamepadSupport = data.gamepad_support,
+                      .traktAuthenticated = data.trakt_authenticated,
+                      .streamingServerUrls = stremio::qt::toStringList(data.streaming_server_urls),
+                      .streamingHttpsEndpoint = stremio::qt::toQString(data.streaming_https_endpoint),
+                      .streamingTranscodeProfile = stremio::qt::toQString(data.streaming_transcode_profile),
+                  });
+}
+
+void on_settings_bootstrapped(std::size_t receiver, const SettingsBootstrapData& data) {
+    stremio::qt::CallbackAccess::onSettingsBootstrapped(
+        receiver, stremio::qt::SettingsBootstrapState {
+                      .interfaceLanguageOptions = stremio::qt::toStringList(data.interface_language_options),
+                  });
+}
+
+void on_streaming_server_config_updated(std::size_t receiver, const StreamingServerConfigData& data) {
+    stremio::qt::CallbackAccess::onStreamingServerConfigUpdated(
+        receiver, stremio::qt::StreamingServerConfigState {
+                      .cacheSize = stremio::qt::toQString(data.cache_size),
+                      .seeding = data.seeding,
+                      .dht = data.dht,
+                      .pex = data.pex,
+                      .lsd = data.lsd,
+                      .serverVersion = stremio::qt::toQString(data.server_version),
+                      .torrentProfile = stremio::qt::toQString(data.torrent_profile),
+                  });
+}
+
+void on_torrent_cache_size(std::size_t receiver, rust::Str cache_size) {
+    stremio::qt::CallbackAccess::onTorrentCacheSize(receiver, stremio::qt::toQString(cache_size));
 }
 
 void on_addons_synced(std::size_t receiver, const AddonsSyncData& data) {

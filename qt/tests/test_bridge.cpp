@@ -7,9 +7,11 @@
 #include "DetailsController.h"
 #include "DiscoverController.h"
 #include "LibraryController.h"
+#include "MediaCardListModel.h"
 #include "NavigationState.h"
 #include "ProfilePickerController.h"
 #include "SearchController.h"
+#include "SettingsController.h"
 #include "StremioIconProvider.h"
 #include "StremioImageProvider.h"
 #include "ThemeHelper.h"
@@ -423,10 +425,11 @@ private slots:
             auto* splashPage = window->findChild<QQuickItem*>(QStringLiteral("startupSplashPage"));
             auto* authPage = window->findChild<QQuickItem*>(QStringLiteral("authPage"));
             auto* workspaceRow = window->findChild<QQuickItem*>(QStringLiteral("workspaceRow"));
-            QVERIFY(splashPage != nullptr);
+            // The splash is Loader-managed: once startup completes
+            // it is unloaded entirely rather than merely hidden.
+            QVERIFY(splashPage == nullptr);
             QVERIFY(authPage != nullptr);
             QVERIFY(workspaceRow != nullptr);
-            QVERIFY(!splashPage->isVisible());
             QVERIFY(authPage->isVisible());
             QCOMPARE(authPage->size(), QSizeF(1320, 800));
             QVERIFY(!workspaceRow->isVisible());
@@ -501,7 +504,13 @@ private slots:
 
             // Closing the window must NOT shut down AppSession prematurely before Main & render thread exit.
             QVERIFY(window->close());
-            QTest::qWait(150);
+            // Wait until the close has actually been processed (the
+            // visibility flip), not a fixed sleep: a loaded machine can
+            // leave a queued close unprocessed after a timed wait, or
+            // process it instantly, making a sleep-based check race
+            // either way.
+            QTRY_VERIFY_WITH_TIMEOUT(!window->isVisible(), 5000);
+            QCoreApplication::processEvents();
             QVERIFY(!client->sessionShutDown());
             QVERIFY(client->sessionReady());
         }
@@ -546,20 +555,17 @@ private slots:
         QVERIFY(!auth.guest());
         QVERIFY(!auth.authenticated());
 
-        QImage avatar(2, 2, QImage::Format_RGBA8888);
-        avatar.fill(Qt::magenta);
         emit bridge.authUpdated(stremio::qt::AuthState {
             .authenticated = true,
             .guest = false,
             .email = QStringLiteral("viewer@example.com"),
             .avatarLetter = QStringLiteral("V"),
             .avatarUrl = QStringLiteral("https://example.com/avatar.png"),
-            .avatarImage = avatar,
         });
         QVERIFY(auth.authenticated());
         QCOMPARE(auth.email(), QStringLiteral("viewer@example.com"));
         QCOMPARE(auth.avatarLetter(), QStringLiteral("V"));
-        QVERIFY(auth.avatarSource().startsWith(QStringLiteral("image://stremio/avatar?v=")));
+        QVERIFY(auth.avatarSource().startsWith(QStringLiteral("image://stremio/b64/")));
         QVERIFY(auth.errorMessage().isEmpty());
     }
 
@@ -622,7 +628,7 @@ private slots:
         QCOMPARE(details.episodesModel()->count(), 1);
         QVERIFY(details.isInLibrary());
 
-        // Stream provider filtering, ranking mode default, and AniList/Kitsu ratings.
+        // Stream provider filtering and ranking mode default.
         QCOMPARE(details.rankingMode(), QStringLiteral("Smart"));
         QCOMPARE(details.activeProvider(), QStringLiteral("All"));
 
@@ -649,14 +655,6 @@ private slots:
                      ->data(details.streamsModel()->index(0), stremio::qt::StreamListModel::StreamIdRole)
                      .toString(),
                  QStringLiteral("s1"));
-
-        stremio::qt::RatingsEntry ratings;
-        ratings.mediaId = QStringLiteral("tt02");
-        ratings.anilist = QStringLiteral("88%");
-        ratings.kitsu = QStringLiteral("85%");
-        emit bridge.ratingsUpdated(ratings);
-        QCOMPARE(details.anilist(), QStringLiteral("88%"));
-        QCOMPARE(details.kitsu(), QStringLiteral("85%"));
 
         // Discover searchable catalog state syncs and resets on profile switch.
         stremio::qt::DiscoverController discover(&bridge);
@@ -1340,7 +1338,6 @@ private slots:
         state.hasActiveType = true;
         state.activeType = QStringLiteral("Series");
         state.activeSort = QStringLiteral("Most Watched");
-        state.columnCount = 6;
         state.items = {stremio::qt::MediaCardEntry {
             .mediaId = QStringLiteral("tt0903747"),
             .mediaType = QStringLiteral("series"),
@@ -1360,7 +1357,6 @@ private slots:
         QVERIFY(library.authenticated());
         QCOMPARE(library.activeType(), QStringLiteral("Series"));
         QCOMPARE(library.activeSort(), QStringLiteral("Most Watched"));
-        QCOMPARE(library.columnCount(), 6);
         QCOMPARE(library.itemsModel()->count(), 1);
 
         QSignalSpy libraryChangedSpy(&library, &stremio::qt::LibraryController::libraryChanged);
@@ -1475,7 +1471,6 @@ private slots:
 
         QCOMPARE(addons.activeSource(), QStringLiteral("Installed"));
         QCOMPARE(addons.activeType(), QStringLiteral("All"));
-        QVERIFY(addons.canReorder());
         QVERIFY(addons.canMutateAddons());
         QCOMPARE(addons.itemsModel()->count(), 0);
 
@@ -1484,11 +1479,9 @@ private slots:
         QVERIFY(addons.addonsLocked());
         QVERIFY(!addons.canManageAddons());
         QVERIFY(!addons.canMutateAddons());
-        QVERIFY(!addons.canReorder());
 
         emit bridge.addonPermissionsUpdated(false, true);
         QVERIFY(addons.canMutateAddons());
-        QVERIFY(addons.canReorder());
 
         stremio::qt::AddonItemEntry cinemeta;
         cinemeta.id = QStringLiteral("com.stremio.cinemeta");
@@ -1526,7 +1519,6 @@ private slots:
                     .toBool());
 
         addons.setSource(QStringLiteral("Official"));
-        QVERIFY(!addons.canReorder());
         QVERIFY(addons.hasNextPage());
         QCOMPARE(addons.itemsModel()->count(), 2);
 
@@ -1555,6 +1547,110 @@ private slots:
 
         emit bridge.profileSwitchedCleanup();
         QCOMPARE(addons.itemsModel()->count(), 0);
+    }
+
+    void settingsControllerTracksSyncedStateAndDefaults() {
+        stremio::qt::BridgeClient bridge;
+        stremio::qt::SettingsController settings(&bridge);
+
+        QVERIFY(settings.interfaceLanguageOptions().isEmpty());
+
+        stremio::qt::SettingsBootstrapState bootstrap;
+        bootstrap.interfaceLanguageOptions = {QStringLiteral("English"), QStringLiteral("Spanish")};
+        emit bridge.settingsBootstrapped(bootstrap);
+        QCOMPARE(settings.interfaceLanguageOptions().size(), 2);
+
+        stremio::qt::SettingsSyncState sync;
+        sync.interfaceLanguage = QStringLiteral("Spanish");
+        sync.subtitlesLanguage = QStringLiteral("English");
+        sync.audioLanguage = QStringLiteral("English");
+        sync.hardwareAcceleration = true;
+        sync.bingeWatching = true;
+        sync.discordRpcEnabled = false;
+        sync.hideSpoilers = true;
+        sync.gamepadSupport = false;
+        sync.traktAuthenticated = true;
+        sync.streamingServerUrls = {QStringLiteral("https://server.example:11470")};
+        sync.streamingHttpsEndpoint = QStringLiteral("https://remote.example");
+        sync.streamingTranscodeProfile = QStringLiteral("Disabled");
+        emit bridge.settingsSynced(sync);
+        QCOMPARE(settings.interfaceLanguage(), QStringLiteral("Spanish"));
+        QVERIFY(settings.hardwareAcceleration());
+        QVERIFY(settings.bingeWatching());
+        QVERIFY(settings.hideSpoilers());
+        QVERIFY(settings.traktAuthenticated());
+        QCOMPARE(settings.streamingServerUrls().size(), 1);
+        QCOMPARE(settings.streamingHttpsEndpoint(), QStringLiteral("https://remote.example"));
+
+        stremio::qt::StreamingServerConfigState config;
+        config.cacheSize = QStringLiteral("10 GB");
+        config.seeding = true;
+        config.dht = false;
+        config.pex = true;
+        config.lsd = false;
+        config.serverVersion = QStringLiteral("2.0.0");
+        // Rust sends display labels; the picker expects normalized ids.
+        config.torrentProfile = QStringLiteral("Ultra Fast");
+        emit bridge.streamingServerConfigUpdated(config);
+        QCOMPARE(settings.cacheSize(), QStringLiteral("10 GB"));
+        QVERIFY(settings.seedingEnabled());
+        QVERIFY(!settings.dhtEnabled());
+        QVERIFY(settings.pexEnabled());
+        QCOMPARE(settings.torrentProfile(), QStringLiteral("ultrafast"));
+
+        emit bridge.torrentCacheSizeUpdated(QStringLiteral("20 GB"));
+        QCOMPARE(settings.cacheSize(), QStringLiteral("20 GB"));
+
+        // Invokables without a live session are safe no-ops and keep
+        // the synced state untouched.
+        settings.setBingeWatching(false);
+        settings.changeInterfaceLanguage(QStringLiteral("English"));
+        settings.clearSearchHistory();
+        settings.toggleTrakt();
+        settings.exportData();
+        settings.addStreamingServerUrl(QStringLiteral("https://example.com"));
+        settings.applyCacheSettings(2.5);
+        QVERIFY(settings.bingeWatching());
+        QCOMPARE(settings.interfaceLanguage(), QStringLiteral("Spanish"));
+
+        emit bridge.profileSwitchedCleanup();
+        QCOMPARE(settings.interfaceLanguage(), QStringLiteral(""));
+        // Bootstrap language options and the streaming-server config
+        // are startup snapshots Rust does not re-send on a profile
+        // switch, so they must survive the reset.
+        QCOMPARE(settings.interfaceLanguageOptions().size(), 2);
+        QCOMPARE(settings.cacheSize(), QStringLiteral("20 GB"));
+        QVERIFY(settings.seedingEnabled());
+        QCOMPARE(settings.torrentProfile(), QStringLiteral("ultrafast"));
+        QCOMPARE(settings.serverVersion(), QStringLiteral("2.0.0"));
+    }
+
+    void mediaCardListModelDropsDuplicateWhenSnapshotShrinks() {
+        stremio::qt::MediaCardListModel model;
+
+        const auto makeCard = [](const QString& mediaId, const QString& title) {
+            stremio::qt::MediaCardEntry card;
+            card.mediaId = mediaId;
+            card.title = title;
+            return card;
+        };
+
+        // Board catalogs can repeat an ID; shrinking [A, A, B] to
+        // [A, B] must drop the surplus copy instead of stranding it.
+        model.setCards({makeCard(QStringLiteral("a"), QStringLiteral("A1")),
+                        makeCard(QStringLiteral("a"), QStringLiteral("A2")),
+                        makeCard(QStringLiteral("b"), QStringLiteral("B"))});
+        QCOMPARE(model.count(), 3);
+
+        model.setCards(
+            {makeCard(QStringLiteral("a"), QStringLiteral("A1")), makeCard(QStringLiteral("b"), QStringLiteral("B"))});
+        QCOMPARE(model.count(), 2);
+        QCOMPARE(model.data(model.index(0), stremio::qt::MediaCardListModel::MediaIdRole).toString(),
+                 QStringLiteral("a"));
+        QCOMPARE(model.data(model.index(1), stremio::qt::MediaCardListModel::MediaIdRole).toString(),
+                 QStringLiteral("b"));
+        QCOMPARE(model.data(model.index(1), stremio::qt::MediaCardListModel::TitleRole).toString(),
+                 QStringLiteral("B"));
     }
 
     void managesProfilesAndDataExportControllerState() {

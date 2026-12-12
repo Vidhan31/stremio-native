@@ -363,7 +363,6 @@ pub fn build_sync(
                     .as_ref()
                     .map(Url::to_string)
                     .unwrap_or_default(),
-                poster: crate::image_cache::get_cached_image(library_item.poster.as_ref()),
                 description: library_item.r#type.clone(),
                 show_checkmark: false,
                 show_progress: prog > 0.0,

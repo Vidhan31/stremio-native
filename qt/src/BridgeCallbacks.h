@@ -21,9 +21,11 @@ struct ImageResultData;
 struct LibrarySyncData;
 struct NavigationStateData;
 struct PlayerOpeningData;
+struct SettingsSyncData;
+struct SettingsBootstrapData;
+struct StreamingServerConfigData;
 struct CloudProfileItem;
 struct CloudProfilesData;
-struct RatingsData;
 struct SearchResultsSyncData;
 struct SearchSuggestionData;
 struct StreamLinkData;
@@ -35,7 +37,6 @@ void on_show_window(std::size_t receiver);
 void on_error_message(std::size_t receiver, rust::Str message, bool is_core_error);
 void on_server_status(std::size_t receiver, rust::Str url, rust::Str status);
 void on_profile_switched_cleanup(std::size_t receiver);
-void on_images_refreshed(std::size_t receiver, rust::Slice<const rust::String> urls);
 void on_select_tab(std::size_t receiver, std::int32_t tab);
 
 void on_cloud_profiles_updated(std::size_t receiver, const CloudProfilesData& data);
@@ -78,8 +79,6 @@ void on_streams_synced(std::size_t receiver, rust::Slice<const StreamLinkData> s
                        rust::Slice<const rust::String> providers);
 void on_details_stream_loading_count(std::size_t receiver, std::int32_t count);
 void on_ranking_settings(std::size_t receiver, rust::Str mode, bool show_filtered);
-void on_ratings_cleared(std::size_t receiver);
-void on_ratings_updated(std::size_t receiver, const RatingsData& ratings);
 void on_player_opening(std::size_t receiver, const PlayerOpeningData& data);
 
 void on_search_local_synced(std::size_t receiver, rust::Slice<const SearchSuggestionData> suggestions);
@@ -87,6 +86,10 @@ void on_search_submitted(std::size_t receiver, rust::Str query);
 void on_search_results_synced(std::size_t receiver, const SearchResultsSyncData& data);
 void on_content_settings_synced(std::size_t receiver, const BridgeContentSettingsSync& data);
 void on_content_settings_sync_error(std::size_t receiver, rust::Str message);
+void on_settings_synced(std::size_t receiver, const SettingsSyncData& data);
+void on_settings_bootstrapped(std::size_t receiver, const SettingsBootstrapData& data);
+void on_streaming_server_config_updated(std::size_t receiver, const StreamingServerConfigData& data);
+void on_torrent_cache_size(std::size_t receiver, rust::Str cache_size);
 
 void on_addons_synced(std::size_t receiver, const AddonsSyncData& data);
 void on_addon_details_synced(std::size_t receiver, const AddonDetailsSyncData& data);

@@ -53,9 +53,8 @@ Rectangle {
         visible: DetailsController.loading
         spacing: Theme.spaceMd
 
-        T.BusyIndicator {
+        AppBusyIndicator {
             Layout.alignment: Qt.AlignHCenter
-            running: previewLoadingState.visible && !Theme.reducedMotion
             implicitWidth: 32
             implicitHeight: 32
         }

@@ -2,7 +2,6 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Templates as T
 import Stremio
 
 Rectangle {
@@ -57,29 +56,11 @@ Rectangle {
             Accessible.name: qsTr("Stremio")
         }
 
-        T.BusyIndicator {
-            id: splashBusyIndicator
-
+        AppBusyIndicator {
             Layout.alignment: Qt.AlignHCenter
             visible: BridgeClient.sessionError.length === 0
-            running: visible && !Theme.reducedMotion
             implicitWidth: 28
             implicitHeight: 28
-
-            contentItem: Rectangle {
-                radius: width / 2
-                color: "transparent"
-                border.color: Theme.accent
-                border.width: 3
-
-                RotationAnimator on rotation {
-                    from: 0
-                    to: 360
-                    duration: 900
-                    loops: Animation.Infinite
-                    running: splashBusyIndicator.visible && !Theme.reducedMotion
-                }
-            }
         }
 
         Text {

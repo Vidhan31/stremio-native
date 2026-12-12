@@ -7,7 +7,6 @@ pub mod details;
 pub mod discover;
 pub mod events;
 pub mod library;
-pub mod onboarding;
 pub mod pagination;
 pub mod profiles_manager;
 pub mod search;
@@ -462,7 +461,6 @@ pub fn catalog_media_card(item: &MetaItemPreview) -> MediaCardView {
             .as_ref()
             .map(url::Url::to_string)
             .unwrap_or_default(),
-        poster: crate::image_cache::get_cached_image(item.poster.as_ref()),
         description: item.release_info.clone().unwrap_or_default(),
         show_checkmark: false,
         show_progress: false,
@@ -494,49 +492,6 @@ pub fn library_details_video_id<'a>(
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MediaGridMetrics {
-    pub columns: usize,
-}
-
-/// Computes the responsive media-grid column count for a window logical width.
-#[must_use]
-pub fn media_grid_metrics_for_width(logical_width: f32) -> MediaGridMetrics {
-    let provisional_unit = if logical_width > 2800.0 {
-        18.0
-    } else if logical_width > 2200.0 {
-        16.0
-    } else if logical_width > 1600.0 {
-        15.0
-    } else {
-        14.0
-    };
-    let provisional_page_width = logical_width - 6.0 * provisional_unit;
-    let unit = if provisional_page_width > 2700.0 {
-        18.0
-    } else if provisional_page_width > 2100.0 {
-        16.0
-    } else if provisional_page_width > 1500.0 {
-        15.0
-    } else {
-        14.0
-    };
-    let page_width = (logical_width - 6.0 * unit).max(1.0);
-    let columns = if page_width > 2100.0 {
-        9
-    } else if page_width > 1500.0 {
-        8
-    } else if page_width > 1200.0 {
-        7
-    } else if page_width > 900.0 {
-        6
-    } else {
-        4
-    };
-    MediaGridMetrics { columns }
-}
-
-/// Chunks an owned vector into rows of `chunk_size` without cloning elements.
 pub fn chunk_vector_owned<T>(items: Vec<T>, chunk_size: usize) -> Vec<Vec<T>> {
     if items.is_empty() {
         return Vec::new();

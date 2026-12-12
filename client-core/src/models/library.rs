@@ -16,7 +16,6 @@ use crate::{
     app_model::{AppModel, AppModelField},
     models::{
         Fingerprint, SyncFingerprint, clear_sync_fingerprint, library_details_video_id,
-        media_grid_metrics_for_width,
         pagination::{PaginationIdentity, PaginationScope, gate as pagination_gate},
         sync_fingerprint_changed,
     },
@@ -179,10 +178,6 @@ impl LibraryController {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        if label == "Local" {
-            tokio::spawn(crate::local_library::project(self.ui.clone()));
-            return;
-        }
         clear_sync_state();
         let rt = Arc::clone(&self.runtime);
         let r_type = type_from_label(label);
@@ -259,21 +254,14 @@ impl LibraryController {
         );
 
         if let Ok(model) = self.runtime.model() {
-            let logical_width = self.ui_state.logical_width();
             let sync_view = if self.ui_state.continue_watching_mode() {
                 build_sync(
                     &model.continue_watching,
                     &self.runtime,
                     LibraryViewMode::ContinueWatching,
-                    logical_width,
                 )
             } else {
-                build_sync(
-                    &model.library,
-                    &self.runtime,
-                    LibraryViewMode::FullLibrary,
-                    logical_width,
-                )
+                build_sync(&model.library, &self.runtime, LibraryViewMode::FullLibrary)
             };
             if let Some(view) = sync_view.1 {
                 self.ui.emit(crate::ui::UiEvent::LibrarySynced(view));
@@ -355,7 +343,6 @@ pub fn build_sync<F: LibraryFilter>(
     library: &LibraryWithFilters<F>,
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     view_mode: LibraryViewMode,
-    logical_width: f32,
 ) -> ((bool, bool), Option<LibrarySyncView>) {
     let continue_watching_mode = matches!(view_mode, LibraryViewMode::ContinueWatching);
     let pagination_scope = match view_mode {
@@ -406,10 +393,7 @@ pub fn build_sync<F: LibraryFilter>(
         }
         raw_items.push(item);
     }
-    let columns = media_grid_metrics_for_width(logical_width).columns;
-
     let mut fingerprint = Fingerprint::new();
-    fingerprint.usize(columns);
     fingerprint.str(&normalized_query);
     fingerprint.bool(authenticated);
     fingerprint.bool(continue_watching_mode);
@@ -436,21 +420,14 @@ pub fn build_sync<F: LibraryFilter>(
         return ((has_next_page, authenticated), None);
     }
 
-    let active_type = library.selected.as_ref().and_then(|selected| {
-        let is_local = active_type_slot()
-            .lock()
-            .is_ok_and(|t| t.as_str() == "Local");
-        if is_local {
-            None
-        } else {
-            let label = type_label(selected.request.r#type.as_deref()).to_owned();
-            label.clone_into(
-                &mut *active_type_slot()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            Some(label)
-        }
+    let active_type = library.selected.as_ref().map(|selected| {
+        let label = type_label(selected.request.r#type.as_deref()).to_owned();
+        label.clone_into(
+            &mut *active_type_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        label
     });
     let active_sort = library.selected.as_ref().map_or_else(
         || "Last Watched".to_owned(),
@@ -486,7 +463,6 @@ pub fn build_sync<F: LibraryFilter>(
                     .as_ref()
                     .map(url::Url::to_string)
                     .unwrap_or_default(),
-                poster: crate::image_cache::get_cached_image(item.poster.as_ref()),
                 description: item.r#type.clone(),
                 show_checkmark: item.watched(),
                 show_progress: progress > 0.0,
@@ -516,7 +492,6 @@ pub fn build_sync<F: LibraryFilter>(
             authenticated,
             active_type,
             active_sort,
-            column_count: columns,
             items: visible_items,
         }),
     )

@@ -37,18 +37,23 @@ mod bridge_impl {
         community_addons::CommunityAddonsController,
         media_session::MediaSession,
         models::{
-            addons::AddonsController, auth::AuthController, board::BoardController,
-            calendar::CalendarController, content_settings::ContentSettingsController,
-            details::DetailsController, discover::DiscoverController, library::LibraryController,
-            profiles_manager::ProfilesManagerController, search::SearchController,
-            settings::SettingsController,
+            addons::AddonsController,
+            auth::AuthController,
+            board::BoardController,
+            calendar::CalendarController,
+            content_settings::ContentSettingsController,
+            details::DetailsController,
+            discover::DiscoverController,
+            library::LibraryController,
+            profiles_manager::ProfilesManagerController,
+            search::SearchController,
+            settings::{SettingsBootstrapView, SettingsController},
         },
         navigation::NavigationController,
         paths,
         single_instance::{self, InstanceStartup, PrimaryInstance},
         ui::{UiEvent, UiHandle, UiSink},
         ui_state::AppUiState,
-        updater,
     };
     use tokio::{runtime::Runtime, task::JoinHandle};
 
@@ -105,10 +110,6 @@ mod bridge_impl {
             email: String,
             avatar_letter: String,
             avatar_url: String,
-            has_avatar_rgba: bool,
-            avatar_width: u32,
-            avatar_height: u32,
-            avatar_rgba: Vec<u8>,
         }
 
         /// Snapshot of the current navigation route stack and back/forward capability.
@@ -196,7 +197,6 @@ mod bridge_impl {
             selected_addon_installed: bool,
             selected_addon_name: String,
             poster_shape: String,
-            column_count: usize,
             items: Vec<MediaCardData>,
         }
 
@@ -208,7 +208,6 @@ mod bridge_impl {
             has_active_type: bool,
             active_type: String,
             active_sort: String,
-            column_count: usize,
             items: Vec<MediaCardData>,
         }
 
@@ -325,15 +324,39 @@ mod bridge_impl {
             filtered: bool,
         }
 
-        /// Third-party rating badges for a media item.
+        /// Synced profile + streaming-server settings for the settings page.
         #[derive(Debug, Clone, PartialEq, Eq)]
-        struct RatingsData {
-            media_id: String,
-            rotten_tomatoes: String,
-            metacritic: String,
-            letterboxd: String,
-            anilist: String,
-            kitsu: String,
+        struct SettingsSyncData {
+            interface_language: String,
+            subtitles_language: String,
+            audio_language: String,
+            hardware_acceleration: bool,
+            binge_watching: bool,
+            discord_rpc_enabled: bool,
+            hide_spoilers: bool,
+            gamepad_support: bool,
+            trakt_authenticated: bool,
+            streaming_server_urls: Vec<String>,
+            streaming_https_endpoint: String,
+            streaming_transcode_profile: String,
+        }
+
+        /// Streaming-server runtime configuration snapshot.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct StreamingServerConfigData {
+            cache_size: String,
+            seeding: bool,
+            dht: bool,
+            pex: bool,
+            lsd: bool,
+            server_version: String,
+            torrent_profile: String,
+        }
+
+        /// Startup settings snapshot sent before the first sync lands.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct SettingsBootstrapData {
+            interface_language_options: Vec<String>,
         }
 
         /// Player opening banner metadata.
@@ -467,7 +490,6 @@ mod bridge_impl {
             fn on_error_message(receiver: usize, message: &str, is_core_error: bool);
             fn on_server_status(receiver: usize, url: &str, status: &str);
             fn on_profile_switched_cleanup(receiver: usize);
-            fn on_images_refreshed(receiver: usize, urls: &[String]);
             fn on_select_tab(receiver: usize, tab: i32);
 
             fn on_cloud_profiles_updated(receiver: usize, data: &CloudProfilesData);
@@ -518,8 +540,6 @@ mod bridge_impl {
             fn on_streams_synced(receiver: usize, streams: &[StreamLinkData], providers: &[String]);
             fn on_details_stream_loading_count(receiver: usize, count: i32);
             fn on_ranking_settings(receiver: usize, mode: &str, show_filtered: bool);
-            fn on_ratings_cleared(receiver: usize);
-            fn on_ratings_updated(receiver: usize, ratings: &RatingsData);
             fn on_player_opening(receiver: usize, data: &PlayerOpeningData);
 
             fn on_search_local_synced(receiver: usize, suggestions: &[SearchSuggestionData]);
@@ -528,6 +548,13 @@ mod bridge_impl {
 
             fn on_content_settings_synced(receiver: usize, data: &BridgeContentSettingsSync);
             fn on_content_settings_sync_error(receiver: usize, message: &str);
+            fn on_settings_synced(receiver: usize, data: &SettingsSyncData);
+            fn on_settings_bootstrapped(receiver: usize, data: &SettingsBootstrapData);
+            fn on_streaming_server_config_updated(
+                receiver: usize,
+                data: &StreamingServerConfigData,
+            );
+            fn on_torrent_cache_size(receiver: usize, cache_size: &str);
 
             fn on_addons_synced(receiver: usize, data: &AddonsSyncData);
             fn on_addon_details_synced(receiver: usize, data: &AddonDetailsSyncData);
@@ -613,12 +640,31 @@ mod bridge_impl {
             fn select_tab(&self, tab: i32) -> Result<()>;
             fn navigate_back(&self) -> Result<()>;
             fn navigate_forward(&self) -> Result<()>;
-            fn set_logical_width(&self, width: f32);
             fn open_external_url(&self, url: &str) -> Result<()>;
             fn play_clipboard_url(&self) -> Result<()>;
             fn dispatch_focus_sync(&self) -> Result<()>;
             fn sync_now(&self) -> Result<()>;
             fn export_account_data(&self) -> Result<()>;
+            fn settings_change_interface_language(&self, lang: &str) -> Result<()>;
+            fn settings_change_subtitles_language(&self, lang: &str) -> Result<()>;
+            fn settings_change_audio_language(&self, lang: &str) -> Result<()>;
+            fn settings_change_torrent_profile(&self, profile: &str) -> Result<()>;
+            fn settings_change_hardware_acceleration(&self, enabled: bool) -> Result<()>;
+            fn settings_change_binge_watching(&self, enabled: bool) -> Result<()>;
+            fn settings_change_discord_rpc_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_change_hide_spoilers(&self, enabled: bool) -> Result<()>;
+            fn settings_change_gamepad_support(&self, enabled: bool) -> Result<()>;
+            fn settings_clear_search_history(&self) -> Result<()>;
+            fn settings_toggle_trakt(&self) -> Result<()>;
+            fn settings_add_streaming_server_url(&self, value: &str) -> Result<()>;
+            fn settings_delete_streaming_server_url(&self, value: &str) -> Result<()>;
+            fn settings_change_streaming_https_endpoint(&self, value: &str) -> Result<()>;
+            fn settings_change_streaming_transcode_profile(&self, value: &str) -> Result<()>;
+            fn settings_change_seeding_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_change_dht_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_change_pex_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_change_lsd_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_apply_cache_settings(&self, gb: f32) -> Result<()>;
 
             // Authentication
             fn auth_submit_login(&self, email: &str, password: &str) -> Result<()>;
@@ -715,7 +761,6 @@ mod bridge_impl {
             fn stream_show_filtered_changed(&self, show: bool) -> Result<()>;
             fn stream_copy_link(&self, selection_id: &str) -> bool;
             fn stream_copy_magnet(&self, selection_id: &str) -> bool;
-            fn stream_download(&self, selection_id: &str) -> Result<()>;
 
             // Search
             fn search_query_edited(&self, query: &str, generation: u64) -> Result<()>;
@@ -740,7 +785,6 @@ mod bridge_impl {
             fn addons_load_next_page(&self) -> Result<()>;
             fn addons_install(&self, manifest_url: &str) -> Result<()>;
             fn addons_uninstall(&self, transport_url: &str) -> Result<()>;
-            fn addons_reorder(&self, from: i32, to: i32) -> Result<()>;
             fn addons_open_details(&self, transport_url: &str) -> Result<()>;
             fn addons_close_details(&self) -> Result<()>;
             fn addons_configure(&self, configuration_url: &str) -> Result<()>;
@@ -796,6 +840,7 @@ mod bridge_impl {
         pub(crate) details: DetailsController,
         pub(crate) search: SearchController,
         pub(crate) settings: SettingsController,
+        pub(crate) settings_bootstrap: SettingsBootstrapView,
         pub(crate) profiles: ProfilesManagerController,
         pub(crate) streams: StreamActionController,
         pub(crate) window: WindowController,
@@ -819,6 +864,7 @@ mod bridge_impl {
                 details: session.details.clone(),
                 search: session.search.clone(),
                 settings: session.settings.clone(),
+                settings_bootstrap: session.settings_bootstrap.clone(),
                 profiles: session.profiles.clone(),
                 streams: session.streams.clone(),
                 window: session.window.clone(),
@@ -1070,12 +1116,6 @@ mod bridge_impl {
             self.with_controllers(|c| c.streams.navigation_forward())
         }
 
-        fn set_logical_width(&self, width: f32) {
-            if let Some(ui_state) = self.ui_state.as_ref() {
-                ui_state.set_logical_width(width);
-            }
-        }
-
         fn open_external_url(&self, url: &str) -> Result<(), String> {
             self.with_controllers(|c| c.streams.open_external_url(url))
         }
@@ -1094,6 +1134,86 @@ mod bridge_impl {
 
         fn export_account_data(&self) -> Result<(), String> {
             self.with_controllers(|c| c.settings.export_data())
+        }
+
+        fn settings_change_interface_language(&self, lang: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_interface_language(lang))
+        }
+
+        fn settings_change_subtitles_language(&self, lang: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_subtitles_language(lang))
+        }
+
+        fn settings_change_audio_language(&self, lang: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_audio_language(lang))
+        }
+
+        fn settings_change_torrent_profile(&self, profile: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_torrent_profile(profile))
+        }
+
+        fn settings_change_hardware_acceleration(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_hardware_acceleration(enabled))
+        }
+
+        fn settings_change_binge_watching(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_binge_watching(enabled))
+        }
+
+        fn settings_change_discord_rpc_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_discord_rpc_enabled(enabled))
+        }
+
+        fn settings_change_hide_spoilers(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_hide_spoilers(enabled))
+        }
+
+        fn settings_change_gamepad_support(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_gamepad_support(enabled))
+        }
+
+        fn settings_clear_search_history(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.clear_search_history())
+        }
+
+        fn settings_toggle_trakt(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.toggle_trakt())
+        }
+
+        fn settings_add_streaming_server_url(&self, value: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.add_streaming_server_url(value))
+        }
+
+        fn settings_delete_streaming_server_url(&self, value: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.delete_streaming_server_url(value))
+        }
+
+        fn settings_change_streaming_https_endpoint(&self, value: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_streaming_https_endpoint(value))
+        }
+
+        fn settings_change_streaming_transcode_profile(&self, value: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_streaming_transcode_profile(value))
+        }
+
+        fn settings_change_seeding_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_seeding_enabled(enabled))
+        }
+
+        fn settings_change_dht_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_dht_enabled(enabled))
+        }
+
+        fn settings_change_pex_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_pex_enabled(enabled))
+        }
+
+        fn settings_change_lsd_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_lsd_enabled(enabled))
+        }
+
+        fn settings_apply_cache_settings(&self, gb: f32) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.apply_cache_settings(gb))
         }
 
         fn auth_submit_login(&self, email: &str, password: &str) -> Result<(), String> {
@@ -1372,10 +1492,6 @@ mod bridge_impl {
                 .unwrap_or(false)
         }
 
-        fn stream_download(&self, selection_id: &str) -> Result<(), String> {
-            self.with_controllers(|c| c.streams.download_stream(selection_id))
-        }
-
         fn search_query_edited(&self, query: &str, generation: u64) -> Result<(), String> {
             self.with_controllers(|c| c.search.query_edited(query, generation))
         }
@@ -1411,10 +1527,6 @@ mod bridge_impl {
 
         fn addons_uninstall(&self, transport_url: &str) -> Result<(), String> {
             self.with_controllers(|c| c.addons.uninstall_addon(transport_url.to_owned()))
-        }
-
-        fn addons_reorder(&self, from: i32, to: i32) -> Result<(), String> {
-            self.with_controllers(|c| c.addons.reorder_addon(from, to))
         }
 
         fn addons_open_details(&self, transport_url: &str) -> Result<(), String> {
@@ -1754,11 +1866,6 @@ mod bridge_impl {
     }
 
     pub(super) fn start_session(receiver: usize) -> Result<Box<SessionHandle>, String> {
-        // Qt fetches posters/logins itself through StremioImageProvider's
-        // compressed-bytes path; stop client-core from eagerly decoding
-        // RGBA buffers onto every view struct (only the avatar, delivered
-        // through the auth state, still uses decoded images).
-        client_core::image_cache::set_eager_decoding_enabled(false);
         let runtime = build_tokio_runtime()?;
         let PrimaryInstance {
             initial_command,
@@ -1809,8 +1916,6 @@ mod bridge_impl {
         ));
         ui.emit(UiEvent::Loading(true));
 
-        let (installer_request, _installer_launcher) = updater::installer_handoff();
-
         let runtime_handle = runtime.handle().clone();
         let controllers_for_startup = Arc::clone(&controllers);
         let startup_task = runtime.spawn(async move {
@@ -1823,7 +1928,6 @@ mod bridge_impl {
                 initial_command,
                 commands,
                 media_session,
-                updater_installer_request: installer_request,
             })
             .await
             {
@@ -1893,30 +1997,6 @@ mod bridge_impl {
             // Unknown payloads fall back to the Rust decoder.
             assert!(!qt_can_decode_bytes(b"not an image", true));
             assert!(!qt_can_decode_bytes(&[], true));
-        }
-
-        #[test]
-        fn set_logical_width_succeeds_before_controllers_initialize() {
-            let ui_state = Arc::new(AppUiState::default());
-            let handle = SessionHandle {
-                runtime: None,
-                startup_task: None,
-                ui_state: Some(Arc::clone(&ui_state)),
-                controllers: Arc::new(Mutex::new(None)),
-                image_tasks: Arc::new(Mutex::new(HashMap::new())),
-            };
-
-            handle.set_logical_width(1320.0);
-            assert!((ui_state.logical_width() - 1320.0).abs() < f32::EPSILON);
-
-            let forwarded = SessionHandle {
-                runtime: None,
-                startup_task: None,
-                ui_state: None,
-                controllers: Arc::new(Mutex::new(None)),
-                image_tasks: Arc::new(Mutex::new(HashMap::new())),
-            };
-            forwarded.set_logical_width(1280.0);
         }
     }
 }

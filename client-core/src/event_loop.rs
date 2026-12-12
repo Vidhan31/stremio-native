@@ -21,9 +21,9 @@ use stremio_core::{
 use crate::{
     app_model::{AppModel, AppModelField, format_rate},
     discord::DiscordRpc,
-    image_cache, models,
+    models,
     navigation::{NavigationController, NavigationIntent, Tab},
-    playback::{PlaybackSelections, StreamSelectionView, TrailerPreview},
+    playback::{PlaybackSelections, StreamSelectionView},
     ui::{
         CastDeviceView, CloudProfilesSnapshot, EventModalView, StreamLinkView, StreamingStatsView,
         UiEvent, UiHandle,
@@ -74,18 +74,12 @@ pub fn build_stream_selections_event(stream_selection_views: Vec<StreamSelection
         .map(|link| {
             let score_summary = link.score_reasons.join(", ");
             let thumbnail_url = link.thumbnail.clone().unwrap_or_default();
-            let thumbnail = link
-                .thumbnail
-                .as_deref()
-                .and_then(|url_str| url::Url::parse(url_str).ok())
-                .and_then(|url| image_cache::get_poster_image(Some(&url)));
             StreamLinkView {
                 id: link.id,
                 name: link.name,
                 description: link.description,
                 provider: link.provider,
                 thumbnail_url,
-                thumbnail,
                 progress: link.progress,
                 score: link.score,
                 score_reasons: link.score_reasons,
@@ -140,7 +134,7 @@ async fn activate_secure_settings(ui: &UiHandle, scope_id: &str, generation: u64
     {
         let _ = crate::secure_settings::bind_scope_without_key_fenced(generation, scope_id);
         tracing::warn!(%error, scope_id, "could not load profile credential settings");
-        ui.emit(UiEvent::IntegrationsStatus(format!(
+        ui.emit(UiEvent::CoreError(format!(
             "Could not load this profile's credential settings: {error}"
         )));
     }
@@ -155,199 +149,6 @@ fn spawn_secure_settings_rebind(ui: &UiHandle, scope_id: String) {
     core_env::spawn_on_runtime(async move {
         activate_secure_settings(&ui, &scope_id, generation).await;
     });
-}
-
-fn schedule_debrid_annotations(
-    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-    playback_selections: Arc<PlaybackSelections>,
-    ui: UiHandle,
-) {
-    let (generation, candidates) = playback_selections.debrid_candidates();
-    if candidates.is_empty() {
-        return;
-    }
-    tokio::spawn(async move {
-        // Prefer the live session identity over a stored-profile read:
-        // the vault read can lag a profile switch, and account-scoped
-        // debrid annotations must not fall back to the guest scope.
-        let live_scope = runtime
-            .model()
-            .ok()
-            .and_then(|model| model.ctx.profile.uid())
-            .map(|uid| crate::profile_scope::scope_for_uid(Some(&uid)));
-        let scope_id = match live_scope {
-            Some(scope_id) => scope_id,
-            None => match crate::profile_scope::active_scope().await {
-                Ok(scope_id) => scope_id,
-                Err(error) => {
-                    tracing::warn!(%error, "could not read the active profile identity for debrid annotations");
-                    return;
-                }
-            },
-        };
-        let Ok(providers) = crate::integrations::enabled_debrid_providers(&scope_id).await else {
-            return;
-        };
-        if providers.is_empty() {
-            return;
-        }
-        let checks = candidates.into_iter().map(|(selection_id, hash)| {
-            let providers = providers.clone();
-            async move {
-                let results = futures::future::join_all(
-                    providers
-                        .iter()
-                        .map(|provider| provider.availability(&hash)),
-                )
-                .await;
-                let available = if results
-                    .iter()
-                    .any(|result| matches!(result, Ok(debrid::DebridAvailability::Cached)))
-                {
-                    Some(stream_ranking::DebridAvailability::Cached)
-                } else if results
-                    .iter()
-                    .any(|result| matches!(result, Ok(debrid::DebridAvailability::Uncached)))
-                {
-                    Some(stream_ranking::DebridAvailability::Uncached)
-                } else {
-                    None
-                };
-                available.map(|available| (selection_id, available))
-            }
-        });
-        let availability = futures::future::join_all(checks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
-        if !playback_selections.apply_debrid_availability(generation, availability) {
-            return;
-        }
-        let Ok(model) = runtime.model() else {
-            return;
-        };
-        let views = playback_selections.rebuild(
-            &model.meta_details,
-            &model.ctx.profile.addons,
-            &model.ctx.content_settings,
-        );
-        drop(model);
-        project_stream_selection_views(&ui, views);
-    });
-}
-
-/// Controller driving hover trailer preview interactions from catalog cards.
-/// Controller for hover-triggered trailer preview state.
-#[derive(Clone)]
-pub struct HoverPreviewController {
-    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-    playback_selections: Arc<PlaybackSelections>,
-    navigation: NavigationController,
-    ui: UiHandle,
-    active_meta_id: Arc<Mutex<Option<String>>>,
-}
-
-impl_opaque_debug!(HoverPreviewController);
-
-impl HoverPreviewController {
-    #[must_use]
-    pub fn new(
-        runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-        playback_selections: Arc<PlaybackSelections>,
-        navigation: NavigationController,
-        ui: UiHandle,
-    ) -> Self {
-        Self {
-            runtime,
-            playback_selections,
-            navigation,
-            ui,
-            active_meta_id: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub fn requested(&self, meta_id: &str, _media_type: &str) {
-        if let Some(trailer) = resolve_trailer(&self.runtime, &self.playback_selections, meta_id) {
-            *self
-                .active_meta_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trailer.meta_id);
-        } else {
-            tracing::debug!(%meta_id, "no catalog metadata for the hovered item");
-            self.ui.emit(UiEvent::HoverPreviewClose);
-        }
-    }
-
-    pub fn dismissed(&self) {
-        *self
-            .active_meta_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    pub fn toggle_muted(&self) {
-        tracing::debug!("hover trailer preview mute toggled (no video backend)");
-    }
-
-    pub fn play(&self) {
-        let meta_id = self
-            .active_meta_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(meta_id) = meta_id else {
-            return;
-        };
-        crate::models::details::open_details_route(
-            &self.ui,
-            &self.runtime,
-            &self.navigation,
-            &meta_id,
-        );
-    }
-
-    pub fn toggle_library(&self) {
-        let meta_id = self
-            .active_meta_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some(meta_id) = meta_id else {
-            return;
-        };
-        let Some(trailer) = resolve_trailer(&self.runtime, &self.playback_selections, &meta_id)
-        else {
-            return;
-        };
-        let action = if trailer.in_library {
-            Some(ActionCtx::RemoveFromLibrary(trailer.meta_id.clone()))
-        } else {
-            trailer.preview.clone().map(ActionCtx::AddToLibrary)
-        };
-        let Some(action) = action else {
-            tracing::debug!(
-                %meta_id,
-                "hovered item cannot be added without catalog metadata"
-            );
-            return;
-        };
-        self.ui
-            .emit(UiEvent::HoverPreviewInLibrary(!trailer.in_library));
-        self.runtime.dispatch(RuntimeAction {
-            field: None,
-            action: Action::Ctx(action),
-        });
-    }
-}
-
-fn resolve_trailer(
-    runtime: &Runtime<DesktopEnv, AppModel>,
-    playback_selections: &PlaybackSelections,
-    meta_id: &str,
-) -> Option<TrailerPreview> {
-    let model = runtime.model().ok()?;
-    playback_selections.resolve_trailer_for_meta_id(&model, meta_id)
 }
 
 /// Spawns the `stremio-core` runtime event loop that diffs model changes and
@@ -884,7 +685,7 @@ pub fn start_event_loop(
                         ui.emit(UiEvent::ContentSettingsSynced(view));
                     }
 
-                    if let Some((email, avatar_url)) = auth_update.as_ref() {
+                    if let Some((email, _avatar_url)) = auth_update.as_ref() {
                         if !email.is_empty() {
                             ui_state.set_guest_mode(false);
                             let avatar_letter = email
@@ -893,24 +694,14 @@ pub fn start_event_loop(
                                 .unwrap_or('U')
                                 .to_string()
                                 .to_uppercase();
-                            let parsed_url = avatar_url
-                                .as_deref()
-                                .and_then(|url_str| url::Url::parse(url_str).ok());
-                            let avatar_image = parsed_url
-                                .as_ref()
-                                .and_then(|u| image_cache::get_avatar_image(Some(u)));
                             ui.emit(UiEvent::AuthUpdated {
                                 email: email.clone(),
                                 avatar_letter,
-                                avatar_image,
-                                has_avatar_image: parsed_url.is_some(),
                             });
                         } else if !ui_state.guest_mode() {
                             ui.emit(UiEvent::AuthUpdated {
                                 email: String::new(),
                                 avatar_letter: String::new(),
-                                avatar_image: None,
-                                has_avatar_image: false,
                             });
                         }
                     }
@@ -920,18 +711,16 @@ pub fn start_event_loop(
                             id,
                             title,
                             message,
-                            image_url,
+                            _image_url,
                             addon_name,
                             addon_manifest_url,
                             external_url,
                         )) = event
                         {
-                            let artwork = image_cache::get_poster_image(Some(&image_url));
                             ui.emit(UiEvent::EventModalUpdated(Some(EventModalView {
                                 id,
                                 title,
                                 message,
-                                artwork,
                                 addon_name,
                                 addon_manifest_url,
                                 external_url,
@@ -998,11 +787,6 @@ pub fn start_event_loop(
                                 *last = stream_selection_fingerprint;
                             }
                             project_stream_selection_views(&ui, stream_selection_views);
-                            schedule_debrid_annotations(
-                                Arc::clone(&runtime),
-                                Arc::clone(&playback_selections),
-                                ui.clone(),
-                            );
                         }
                         if let Some(loading_count) = detail_stream_loading_count {
                             ui.emit(UiEvent::DetailsStreamLoadingCount(loading_count));
@@ -1018,8 +802,6 @@ pub fn start_event_loop(
                     }
 
                     let current_active_tab = navigation.active_tab_index();
-                    let logical_width = ui_state.logical_width();
-
                     if current_active_tab == 0 && board_sync_needed {
                         if let (Some(cw), Some(brd), Some(ads), Some(bucket)) = (
                             &continue_watching_cloned,
@@ -1047,13 +829,8 @@ pub fn start_event_loop(
                         }
                     } else if discover_tab && discover_sync_needed {
                         if let Some(disc) = &discover_cloned {
-                            let (has_next_page, maybe_view) = models::discover::build_sync(
-                                disc,
-                                &runtime,
-                                &navigation,
-                                &ui,
-                                logical_width,
-                            );
+                            let (has_next_page, maybe_view) =
+                                models::discover::build_sync(disc, &runtime, &navigation, &ui);
                             if let Some(view) = maybe_view {
                                 ui.emit(UiEvent::DiscoverSynced(view));
                             } else {
@@ -1068,7 +845,6 @@ pub fn start_event_loop(
                                         lib,
                                         &runtime,
                                         models::library::LibraryViewMode::ContinueWatching,
-                                        logical_width,
                                     );
                                 if let Some(view) = maybe_view {
                                     ui.emit(UiEvent::LibrarySynced(view));
@@ -1085,7 +861,6 @@ pub fn start_event_loop(
                                     lib,
                                     &runtime,
                                     models::library::LibraryViewMode::FullLibrary,
-                                    logical_width,
                                 );
                             if let Some(view) = maybe_view {
                                 ui.emit(UiEvent::LibrarySynced(view));
@@ -1382,8 +1157,6 @@ fn handle_core_event(
             // for desktop-side caches and restart the board flow.
             playback_selections.clear();
             community_addons.reset_for_profile_switch();
-            crate::metadata_enrichment::clear();
-            crate::models::addons::clear_pending_order();
             models::calendar::clear_sync_state();
             models::board::clear_sync_state();
             reset_content_settings_sync(ui, ui_state);
@@ -1456,11 +1229,6 @@ fn handle_core_event(
                     mode: ranking_mode_str,
                     show_filtered,
                 });
-                // Theme and home layout follow the switched-to profile
-                // (default appearance when it saved no customization).
-                crate::app_session::load_profile_customization_for_scope(&ui, Some(&scope_id))
-                    .await;
-                crate::app_session::refresh_integration_projection(&ui, &scope_id, None).await;
             });
         }
         Event::UserAddonsLocked { addons_locked } => {

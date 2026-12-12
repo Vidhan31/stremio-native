@@ -206,10 +206,7 @@ void AuthController::handleAuthUpdated(const AuthState& state) {
     m_email = state.email;
     m_avatarLetter = state.avatarLetter;
 
-    if (!state.avatarImage.isNull()) {
-        ++m_avatarRevision;
-        m_avatarSource = u"image://stremio/avatar?v=%1"_s.arg(m_avatarRevision);
-    } else if (!state.avatarUrl.isEmpty()) {
+    if (!state.avatarUrl.isEmpty()) {
         m_avatarSource = encodeMediaImageUrl(state.avatarUrl);
     } else {
         m_avatarSource.clear();

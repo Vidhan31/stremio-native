@@ -55,11 +55,6 @@ class DetailsController final : public QObject {
     Q_PROPERTY(QString activeProvider READ activeProvider NOTIFY streamsChanged FINAL)
     Q_PROPERTY(QString rankingMode READ rankingMode NOTIFY rankingChanged FINAL)
     Q_PROPERTY(bool showFilteredStreams READ showFilteredStreams NOTIFY rankingChanged FINAL)
-    Q_PROPERTY(QString rottenTomatoes READ rottenTomatoes NOTIFY ratingsChanged FINAL)
-    Q_PROPERTY(QString metacritic READ metacritic NOTIFY ratingsChanged FINAL)
-    Q_PROPERTY(QString letterboxd READ letterboxd NOTIFY ratingsChanged FINAL)
-    Q_PROPERTY(QString anilist READ anilist NOTIFY ratingsChanged FINAL)
-    Q_PROPERTY(QString kitsu READ kitsu NOTIFY ratingsChanged FINAL)
     Q_PROPERTY(bool userRatingSupported READ userRatingSupported NOTIFY userRatingChanged FINAL)
     Q_PROPERTY(bool userRatingLoading READ userRatingLoading NOTIFY userRatingChanged FINAL)
     Q_PROPERTY(QString userRating READ userRating NOTIFY userRatingChanged FINAL)
@@ -105,11 +100,6 @@ public:
     QString activeProvider() const;
     QString rankingMode() const;
     bool showFilteredStreams() const;
-    QString rottenTomatoes() const;
-    QString metacritic() const;
-    QString letterboxd() const;
-    QString anilist() const;
-    QString kitsu() const;
     bool userRatingSupported() const;
     bool userRatingLoading() const;
     QString userRating() const;
@@ -141,7 +131,6 @@ public:
     Q_INVOKABLE void setShowFilteredStreams(bool show);
     Q_INVOKABLE bool copyStreamLink(const QString& streamId);
     Q_INVOKABLE bool copyMagnetLink(const QString& streamId);
-    Q_INVOKABLE void downloadStream(const QString& streamId);
 
 signals:
     void loadingChanged();
@@ -151,7 +140,6 @@ signals:
     void trailerChanged();
     void streamsChanged();
     void rankingChanged();
-    void ratingsChanged();
     void userRatingChanged();
     void playerOpeningChanged();
 
@@ -165,8 +153,6 @@ private:
     void handleStreamsSynced(const QVector<StreamEntry>& streams, const QStringList& providers);
     void handleStreamLoadingCount(int count);
     void handleRankingSettings(const QString& mode, bool showFiltered);
-    void handleRatingsCleared();
-    void handleRatingsUpdated(const RatingsEntry& ratings);
     void handleDetailsUserRatingUpdated(const DetailsUserRatingState& rating);
     void handleLoggedOut();
     void handlePlayerOpening(const PlayerOpeningEntry& data);
@@ -189,7 +175,6 @@ private:
     QString m_activeProvider = QStringLiteral("All");
     QString m_rankingMode = QStringLiteral("Smart");
     bool m_showFilteredStreams = false;
-    RatingsEntry m_ratings;
     PlayerOpeningEntry m_playerOpening;
 };
 

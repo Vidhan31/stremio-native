@@ -5,7 +5,6 @@ use std::{
 
 use core_env::DesktopEnv;
 use stremio_core::{
-    constants::PROFILE_STORAGE_KEY,
     models::{
         addon_details::{AddonDetails, Selected as AddonDetailsSelected},
         catalog_with_filters::CatalogWithFilters,
@@ -15,10 +14,7 @@ use stremio_core::{
         Env, Runtime, RuntimeAction,
         msg::{Action, ActionCatalogWithFilters, ActionCtx, ActionLoad},
     },
-    types::{
-        addon::Descriptor,
-        api::{APIRequest, APIResult, AddonAction, SuccessResponse, fetch_api},
-    },
+    types::addon::Descriptor,
 };
 use url::Url;
 
@@ -35,118 +31,10 @@ use crate::{
 };
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
-type PendingAddonOrder = Mutex<Option<Vec<String>>>;
-
-static PENDING_ADDON_ORDER: OnceLock<PendingAddonOrder> = OnceLock::new();
-static ADDON_REORDER_WRITER: OnceLock<tokio::sync::mpsc::UnboundedSender<AddonReorderPersistTask>> =
-    OnceLock::new();
-const ADDON_ORDER_STORAGE_KEY: &str = "stremio-native-addon-order";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AddonInstallation {
     Installed,
     Available,
-}
-
-pub fn clear_pending_order() {
-    if let Some(pending) = PENDING_ADDON_ORDER.get() {
-        *pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-}
-
-struct AddonReorderPersistTask {
-    profile: stremio_core::types::profile::Profile,
-    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-    ui: UiHandle,
-    ui_state: Arc<AppUiState>,
-}
-
-fn reorder_writer() -> &'static tokio::sync::mpsc::UnboundedSender<AddonReorderPersistTask> {
-    ADDON_REORDER_WRITER.get_or_init(|| {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AddonReorderPersistTask>();
-        tokio::spawn(async move {
-            while let Some(task) = rx.recv().await {
-                persist_addon_reorder(task).await;
-            }
-        });
-        tx
-    })
-}
-
-async fn persist_addon_reorder(task: AddonReorderPersistTask) {
-    let AddonReorderPersistTask {
-        profile,
-        runtime,
-        ui,
-        ui_state,
-    } = task;
-    let order = profile
-        .addons
-        .iter()
-        .map(|addon| addon.transport_url.to_string())
-        .collect::<Vec<_>>();
-    if let Err(error) = core_env::set_profile_storage(ADDON_ORDER_STORAGE_KEY, Some(&order)).await {
-        tracing::error!(%error, "failed to persist addon order");
-    }
-
-    let Some(auth_key) = profile.auth_key().cloned() else {
-        let stored_profile =
-            core_env::get_profile_storage::<stremio_core::types::profile::Profile>(
-                PROFILE_STORAGE_KEY,
-            )
-            .await;
-        let mut stored_profile = match stored_profile {
-            Ok(Some(stored_profile)) => stored_profile,
-            Ok(None) => profile,
-            Err(error) => {
-                tracing::error!(%error, "failed to read the local addon profile");
-                return;
-            }
-        };
-        apply_transport_order(&mut stored_profile.addons, &order);
-        if let Err(error) =
-            core_env::set_profile_storage(PROFILE_STORAGE_KEY, Some(&stored_profile)).await
-        {
-            tracing::error!(%error, "failed to persist the local addon profile");
-        }
-        return;
-    };
-    let request = APIRequest::AddonCollectionSet {
-        auth_key,
-        action: AddonAction::SetAddons {
-            addons: profile.addons,
-        },
-    };
-    match fetch_api::<DesktopEnv, _, _, SuccessResponse>(&request).await {
-        Ok(APIResult::Ok(_)) => {
-            // Serialized behind any in-flight pull; when busy the pull is
-            // queued and dispatched by the event loop on its completion.
-            let claim_key = runtime
-                .model()
-                .ok()
-                .and_then(|model| model.ctx.profile.auth_key().cloned());
-            if ui_state.try_claim_standalone_addon_pull(claim_key) {
-                runtime.dispatch(RuntimeAction {
-                    field: None,
-                    action: Action::Ctx(ActionCtx::PullAddonsFromAPI),
-                });
-            }
-        }
-        Ok(APIResult::Err(error)) => {
-            tracing::error!(?error, "addon order was rejected by the API");
-            ui.emit(UiEvent::ErrorMessage(
-                "Could not sync the new addon order to your account.".to_owned(),
-            ));
-        }
-        Err(error) => {
-            tracing::error!(%error, "failed to sync addon order");
-            ui.emit(UiEvent::ErrorMessage(
-                "Could not sync the new addon order to your account.".to_owned(),
-            ));
-        }
-    }
 }
 
 fn normalize_manifest_url(raw: &str) -> String {
@@ -156,49 +44,6 @@ fn normalize_manifest_url(raw: &str) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-fn move_item<T>(items: &mut Vec<T>, from: i32, to: i32) -> bool {
-    let (Ok(from), Ok(to)) = (usize::try_from(from), usize::try_from(to)) else {
-        return false;
-    };
-    if from == to || from >= items.len() || to >= items.len() {
-        return false;
-    }
-    let item = items.remove(from);
-    items.insert(to, item);
-    true
-}
-
-fn apply_transport_order(addons: &mut [Descriptor], order: &[String]) -> bool {
-    if addons.len() != order.len() {
-        return false;
-    }
-    let ranks = order
-        .iter()
-        .enumerate()
-        .map(|(index, transport_url)| (transport_url.as_str(), index))
-        .collect::<std::collections::HashMap<_, _>>();
-    if addons
-        .iter()
-        .any(|addon| !ranks.contains_key(addon.transport_url.as_str()))
-    {
-        return false;
-    }
-    addons.sort_by_key(|addon| ranks[addon.transport_url.as_str()]);
-    true
-}
-
-fn ordered_installed(addons: &[Descriptor]) -> Vec<Descriptor> {
-    let mut ordered = addons.to_vec();
-    let pending = PENDING_ADDON_ORDER
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(order) = pending.as_ref() {
-        apply_transport_order(&mut ordered, order);
-    }
-    ordered
 }
 
 fn hash_addon(
@@ -284,7 +129,6 @@ pub fn project_addon(descriptor: &Descriptor, installation: AddonInstallation) -
             .as_ref()
             .map(Url::to_string)
             .unwrap_or_default(),
-        logo: crate::image_cache::get_poster_image(descriptor.manifest.logo.as_ref()),
         is_installed: matches!(installation, AddonInstallation::Installed),
         transport_url: descriptor.transport_url.to_string(),
         configuration_url: descriptor
@@ -304,9 +148,6 @@ pub fn project_addon(descriptor: &Descriptor, installation: AddonInstallation) -
             .as_ref()
             .map(Url::to_string)
             .unwrap_or_default(),
-        background_image: crate::image_cache::get_poster_image(
-            descriptor.manifest.background.as_ref(),
-        ),
         adult: descriptor.manifest.behavior_hints.adult,
         p2p: descriptor.manifest.behavior_hints.p2p,
         official: descriptor.flags.official,
@@ -350,40 +191,6 @@ impl AddonsController {
                 &crate::models::profiles_manager::project_snapshot(&model),
             )
         })
-    }
-
-    pub fn load_persisted_order(&self) {
-        let runtime = Arc::clone(&self.runtime);
-        let ui = self.ui.clone();
-        let ui_state = Arc::clone(&self.ui_state);
-        tokio::spawn(async move {
-            let Ok(Some(order)) =
-                core_env::get_profile_storage::<Vec<String>>(ADDON_ORDER_STORAGE_KEY).await
-            else {
-                return;
-            };
-            *PENDING_ADDON_ORDER
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(order);
-
-            let Some((remote_addons, installed)) = runtime.model().ok().map(|model| {
-                (
-                    model.remote_addons.clone(),
-                    model.ctx.profile.addons.clone(),
-                )
-            }) else {
-                return;
-            };
-            if let Some((has_next_page, items)) =
-                build_sync(&remote_addons, &installed, &ui_state.addons_search_query())
-            {
-                ui.emit(UiEvent::AddonsSynced {
-                    has_next_page,
-                    items,
-                });
-            }
-        });
     }
 
     pub fn load_next_page(&self) {
@@ -491,58 +298,6 @@ impl AddonsController {
             } else {
                 ui.emit(UiEvent::Loading(false));
             }
-        });
-    }
-
-    pub fn reorder_addon(&self, from: i32, to: i32) {
-        if !self.mutations_allowed() {
-            tracing::debug!("ignoring addon reorder while add-on mutations are not permitted");
-            return;
-        }
-        let Some((mut profile, remote_addons)) = self
-            .runtime
-            .model()
-            .ok()
-            .map(|model| (model.ctx.profile.clone(), model.remote_addons.clone()))
-        else {
-            return;
-        };
-        {
-            let mut pending = PENDING_ADDON_ORDER
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(order) = pending.as_ref() {
-                apply_transport_order(&mut profile.addons, order);
-            }
-            if !move_item(&mut profile.addons, from, to) {
-                return;
-            }
-            *pending = Some(
-                profile
-                    .addons
-                    .iter()
-                    .map(|addon| addon.transport_url.to_string())
-                    .collect(),
-            );
-        }
-
-        if let Some((has_next_page, items)) = build_sync(
-            &remote_addons,
-            &profile.addons,
-            &self.ui_state.addons_search_query(),
-        ) {
-            self.ui.emit(UiEvent::AddonsSynced {
-                has_next_page,
-                items,
-            });
-        }
-
-        let _ = reorder_writer().send(AddonReorderPersistTask {
-            profile,
-            runtime: Arc::clone(&self.runtime),
-            ui: self.ui.clone(),
-            ui_state: Arc::clone(&self.ui_state),
         });
     }
 
@@ -697,7 +452,6 @@ pub fn build_sync(
     installed: &[Descriptor],
     raw_query: &str,
 ) -> Option<(bool, Vec<AddonItemView>)> {
-    let installed = ordered_installed(installed);
     let pagination_identity = remote_addons
         .selectable
         .next_page
@@ -719,7 +473,7 @@ pub fn build_sync(
     let mut fingerprint = Fingerprint::new();
     fingerprint.bool(has_next_page);
     fingerprint.str(&query);
-    for addon in &installed {
+    for addon in installed {
         hash_addon(&mut fingerprint, addon, AddonInstallation::Installed);
     }
     for page in &remote_addons.catalog {
@@ -764,7 +518,7 @@ pub fn build_sync(
         .map(|addon| addon.transport_url.as_str())
         .collect::<HashSet<_>>();
 
-    for addon in &installed {
+    for addon in installed {
         if matches_query(addon) {
             items_out.push(project_addon(addon, AddonInstallation::Installed));
         }
@@ -781,25 +535,4 @@ pub fn build_sync(
     }
 
     Some((has_next_page, items_out))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::move_item;
-
-    #[test]
-    fn move_item_places_the_source_at_the_requested_index() {
-        let mut items = vec!["one", "two", "three", "four"];
-
-        move_item(&mut items, 0, 2);
-
-        assert_eq!(items, vec!["two", "three", "one", "four"]);
-    }
-
-    #[test]
-    fn move_item_rejects_an_out_of_bounds_target() {
-        let mut items = vec![1, 2, 3];
-
-        assert!(!move_item(&mut items, 1, 3));
-    }
 }

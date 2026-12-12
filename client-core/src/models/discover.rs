@@ -23,7 +23,6 @@ use crate::{
     app_model::{AppModel, AppModelField},
     models::{
         Fingerprint, SyncFingerprint, catalog_media_card, clear_sync_fingerprint,
-        media_grid_metrics_for_width,
         pagination::{PaginationIdentity, PaginationScope, gate as pagination_gate},
         sync_fingerprint_changed,
     },
@@ -451,7 +450,6 @@ pub fn build_sync(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     navigation: &NavigationController,
     ui: &UiHandle,
-    logical_width: f32,
 ) -> (bool, Option<DiscoverSyncView>) {
     let pagination_identity = discover
         .selectable
@@ -510,8 +508,6 @@ pub fn build_sync(
         }
     }
 
-    let metrics = media_grid_metrics_for_width(logical_width);
-    let columns = metrics.columns.saturating_sub(2).max(4);
     let poster_shape = raw_items
         .first()
         .map_or("poster", |item| match item.poster_shape {
@@ -617,7 +613,6 @@ pub fn build_sync(
     drop(model_guard);
 
     let mut fingerprint = Fingerprint::new();
-    fingerprint.usize(columns);
     fingerprint.bool(loading);
     fingerprint.bool(loading_next_page);
     fingerprint.str(&error_message);
@@ -765,7 +760,6 @@ pub fn build_sync(
             selected_addon_installed,
             selected_addon_name,
             poster_shape,
-            column_count: columns,
             items: visible_items,
         }),
     )
