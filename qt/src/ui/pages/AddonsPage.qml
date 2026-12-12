@@ -9,24 +9,6 @@ Item {
     id: addonsPageRoot
 
     property string lastSyncedSearch: ""
-    // Identity of the addon being reordered; the delegate that receives
-    // this transportUrl after the model sync reclaims focus (the model
-    // reuses delegate objects per row, so focus would otherwise stay on
-    // the row's new occupant).
-    property string pendingReorderTransportUrl: ""
-    property string pendingReorderName: ""
-
-    Timer {
-        id: pendingReorderClearTimer
-
-        interval: 0
-        repeat: false
-        onTriggered: {
-            addonsPageRoot.pendingReorderTransportUrl = "";
-            addonsPageRoot.pendingReorderName = "";
-        }
-    }
-
     Timer {
         id: addonsSearchDebounce
 
@@ -46,14 +28,6 @@ Item {
                 addonsPageRoot.lastSyncedSearch = AddonsController.searchQuery;
                 addonsSearchField.text = AddonsController.searchQuery;
             }
-        }
-
-        function onAddonsChanged(): void {
-            // Clear any stale pending reorder after the sync turn, so a
-            // failed reorder cannot make a later data change steal focus.
-            // A delegate that matched during setItems has already cleared
-            // and announced by then.
-            pendingReorderClearTimer.restart();
         }
     }
 
@@ -310,52 +284,9 @@ Item {
                                                                                addonCard.typesLabel
                     Accessible.onPressAction: AddonsController.openDetails(addonCard.transportUrl)
 
-                    onTransportUrlChanged: {
-                        if (addonsPageRoot.pendingReorderTransportUrl.length > 0 && addonCard.transportUrl
-                                === addonsPageRoot.pendingReorderTransportUrl) {
-                            const movedName = addonsPageRoot.pendingReorderName;
-                            const movedIndex = addonCard.index;
-                            addonsPageRoot.pendingReorderTransportUrl = "";
-                            addonsPageRoot.pendingReorderName = "";
-                            addonsListView.currentIndex = movedIndex;
-                            addonsListView.positionViewAtIndex(movedIndex, ListView.Contain);
-                            addonCard.forceActiveFocus();
-                            ThemeHelper.announce(addonCard, qsTr("%1 moved to position %2 of %3").arg(movedName).arg(
-                                                     movedIndex + 1).arg(AddonsController.itemsModel.count), false);
-                        }
-                    }
-
-                    function moveUp(): void {
-                        if (addonCard.index > 0 && AddonsController.canReorder) {
-                            addonsPageRoot.pendingReorderTransportUrl = addonCard.transportUrl;
-                            addonsPageRoot.pendingReorderName = addonCard.name;
-                            AddonsController.moveAddonUp(addonCard.index);
-                        }
-                    }
-
-                    function moveDown(): void {
-                        if (addonCard.index + 1 < AddonsController.itemsModel.count && AddonsController.canReorder) {
-                            addonsPageRoot.pendingReorderTransportUrl = addonCard.transportUrl;
-                            addonsPageRoot.pendingReorderName = addonCard.name;
-                            AddonsController.moveAddonDown(addonCard.index);
-                        }
-                    }
-
                     Keys.onReturnPressed: AddonsController.openDetails(addonCard.transportUrl)
                     Keys.onEnterPressed: AddonsController.openDetails(addonCard.transportUrl)
                     Keys.onSpacePressed: AddonsController.openDetails(addonCard.transportUrl)
-                    Keys.onPressed: event => {
-                        if ((event.key === Qt.Key_Up || event.key === Qt.Key_Down) && (event.modifiers
-                                                                                       & Qt.ControlModifier) !== 0) {
-                            if (event.key === Qt.Key_Up) {
-                                addonCard.moveUp();
-                            } else {
-                                addonCard.moveDown();
-                            }
-                            event.accepted = true;
-                        }
-                    }
-
                     MouseArea {
                         id: cardMouseArea
 
@@ -505,28 +436,6 @@ Item {
                         RowLayout {
                             Layout.alignment: Qt.AlignVCenter
                             spacing: Theme.spaceSm
-
-                            AppIconButton {
-                                visible: AddonsController.canReorder
-                                enabled: addonCard.index > 0
-                                iconName: "chevron-up"
-                                iconSize: 16
-                                buttonSize: 34
-                                tooltipText: qsTr("Move up")
-                                accessibleName: qsTr("Move %1 up").arg(addonCard.name)
-                                onClicked: addonCard.moveUp()
-                            }
-
-                            AppIconButton {
-                                visible: AddonsController.canReorder
-                                enabled: addonCard.index + 1 < AddonsController.itemsModel.count
-                                iconName: "chevron-down"
-                                iconSize: 16
-                                buttonSize: 34
-                                tooltipText: qsTr("Move down")
-                                accessibleName: qsTr("Move %1 down").arg(addonCard.name)
-                                onClicked: addonCard.moveDown()
-                            }
 
                             AppIconButton {
                                 visible: addonCard.configurable

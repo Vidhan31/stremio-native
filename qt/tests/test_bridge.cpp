@@ -647,14 +647,6 @@ private slots:
                      .toString(),
                  QStringLiteral("s1"));
 
-        stremio::qt::RatingsEntry ratings;
-        ratings.mediaId = QStringLiteral("tt02");
-        ratings.anilist = QStringLiteral("88%");
-        ratings.kitsu = QStringLiteral("85%");
-        emit bridge.ratingsUpdated(ratings);
-        QCOMPARE(details.anilist(), QStringLiteral("88%"));
-        QCOMPARE(details.kitsu(), QStringLiteral("85%"));
-
         // Discover searchable catalog state syncs and resets on profile switch.
         stremio::qt::DiscoverController discover(&bridge);
         stremio::qt::DiscoverSyncState discoverState;
@@ -1470,7 +1462,6 @@ private slots:
 
         QCOMPARE(addons.activeSource(), QStringLiteral("Installed"));
         QCOMPARE(addons.activeType(), QStringLiteral("All"));
-        QVERIFY(addons.canReorder());
         QVERIFY(addons.canMutateAddons());
         QCOMPARE(addons.itemsModel()->count(), 0);
 
@@ -1479,11 +1470,9 @@ private slots:
         QVERIFY(addons.addonsLocked());
         QVERIFY(!addons.canManageAddons());
         QVERIFY(!addons.canMutateAddons());
-        QVERIFY(!addons.canReorder());
 
         emit bridge.addonPermissionsUpdated(false, true);
         QVERIFY(addons.canMutateAddons());
-        QVERIFY(addons.canReorder());
 
         stremio::qt::AddonItemEntry cinemeta;
         cinemeta.id = QStringLiteral("com.stremio.cinemeta");
@@ -1521,7 +1510,6 @@ private slots:
                     .toBool());
 
         addons.setSource(QStringLiteral("Official"));
-        QVERIFY(!addons.canReorder());
         QVERIFY(addons.hasNextPage());
         QCOMPARE(addons.itemsModel()->count(), 2);
 

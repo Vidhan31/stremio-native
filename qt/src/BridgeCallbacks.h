@@ -23,7 +23,6 @@ struct NavigationStateData;
 struct PlayerOpeningData;
 struct CloudProfileItem;
 struct CloudProfilesData;
-struct RatingsData;
 struct SearchResultsSyncData;
 struct SearchSuggestionData;
 struct StreamLinkData;
@@ -77,8 +76,6 @@ void on_streams_synced(std::size_t receiver, rust::Slice<const StreamLinkData> s
                        rust::Slice<const rust::String> providers);
 void on_details_stream_loading_count(std::size_t receiver, std::int32_t count);
 void on_ranking_settings(std::size_t receiver, rust::Str mode, bool show_filtered);
-void on_ratings_cleared(std::size_t receiver);
-void on_ratings_updated(std::size_t receiver, const RatingsData& ratings);
 void on_player_opening(std::size_t receiver, const PlayerOpeningData& data);
 
 void on_search_local_synced(std::size_t receiver, rust::Slice<const SearchSuggestionData> suggestions);

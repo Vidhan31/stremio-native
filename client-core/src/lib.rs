@@ -49,7 +49,6 @@ pub mod performance;
 pub mod playback;
 pub mod player_features;
 pub mod profile_scope;
-pub mod ratings;
 pub mod secure_settings;
 pub mod single_instance;
 pub mod theintrodb;

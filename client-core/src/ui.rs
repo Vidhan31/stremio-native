@@ -10,7 +10,6 @@ use crate::{
     config::RgbaColor,
     navigation::{DetailsPresentation, NavigationSnapshot, Tab},
     playback::TrailerPreview,
-    ratings::MediaRatings,
 };
 
 /// UI-agnostic media card view model shared across board, discover, library, and search.
@@ -878,14 +877,6 @@ pub enum UiEvent {
     TorrentCacheSize(String),
     /// Combined application + streaming logs text updated.
     StreamingLogsText(String),
-
-    /// Clears third-party rating badges on the details view.
-    RatingsCleared,
-    /// Updates third-party rating badges if `media_id` is still active.
-    RatingsUpdated {
-        media_id: String,
-        ratings: MediaRatings,
-    },
 
     /// Community addons request started.
     CommunityAddonsLoading,

@@ -377,14 +377,6 @@ struct CallbackAccess {
         });
     }
 
-    static void onRatingsCleared(std::size_t receiver) {
-        postToReceiver(receiver, [](BridgeClient* client) { client->handleRustRatingsCleared(); });
-    }
-
-    static void onRatingsUpdated(std::size_t receiver, const RatingsEntry& ratings) {
-        postToReceiver(receiver, [ratings](BridgeClient* client) { client->handleRustRatingsUpdated(ratings); });
-    }
-
     static void onPlayerOpening(std::size_t receiver, const PlayerOpeningEntry& data) {
         postToReceiver(receiver, [data](BridgeClient* client) { client->handleRustPlayerOpening(data); });
     }
@@ -1185,14 +1177,6 @@ void BridgeClient::handleRustRankingSettings(const QString& mode, bool showFilte
     emit rankingSettingsUpdated(mode, showFiltered);
 }
 
-void BridgeClient::handleRustRatingsCleared() {
-    emit ratingsCleared();
-}
-
-void BridgeClient::handleRustRatingsUpdated(const RatingsEntry& ratings) {
-    emit ratingsUpdated(ratings);
-}
-
 void BridgeClient::handleRustPlayerOpening(const PlayerOpeningEntry& data) {
     emit playerOpening(data);
 }
@@ -1644,22 +1628,6 @@ void on_details_stream_loading_count(std::size_t receiver, std::int32_t count) {
 
 void on_ranking_settings(std::size_t receiver, rust::Str mode, bool show_filtered) {
     stremio::qt::CallbackAccess::onRankingSettings(receiver, stremio::qt::toQString(mode), show_filtered);
-}
-
-void on_ratings_cleared(std::size_t receiver) {
-    stremio::qt::CallbackAccess::onRatingsCleared(receiver);
-}
-
-void on_ratings_updated(std::size_t receiver, const RatingsData& ratings) {
-    stremio::qt::CallbackAccess::onRatingsUpdated(receiver,
-                                                  stremio::qt::RatingsEntry {
-                                                      .mediaId = stremio::qt::toQString(ratings.media_id),
-                                                      .rottenTomatoes = stremio::qt::toQString(ratings.rotten_tomatoes),
-                                                      .metacritic = stremio::qt::toQString(ratings.metacritic),
-                                                      .letterboxd = stremio::qt::toQString(ratings.letterboxd),
-                                                      .anilist = stremio::qt::toQString(ratings.anilist),
-                                                      .kitsu = stremio::qt::toQString(ratings.kitsu),
-                                                  });
 }
 
 void on_player_opening(std::size_t receiver, const PlayerOpeningData& data) {

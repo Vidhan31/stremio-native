@@ -226,7 +226,7 @@ Item {
                         Layout.preferredHeight: Theme.spaceLg
                     }
 
-                    // Meta info line: year, runtime, IMDb, third-party ratings
+                    // Meta info line: year, runtime, IMDb
                     Flow {
                         Layout.fillWidth: true
                         spacing: Theme.spaceLg
@@ -278,36 +278,6 @@ Item {
                                     font.weight: Font.Black
                                 }
                             }
-                        }
-
-                        AppChip {
-                            visible: DetailsController.rottenTomatoes.length > 0
-                            text: "RT " + DetailsController.rottenTomatoes
-                            enabled: false
-                        }
-
-                        AppChip {
-                            visible: DetailsController.metacritic.length > 0
-                            text: "MC " + DetailsController.metacritic
-                            enabled: false
-                        }
-
-                        AppChip {
-                            visible: DetailsController.letterboxd.length > 0
-                            text: "LB " + DetailsController.letterboxd
-                            enabled: false
-                        }
-
-                        AppChip {
-                            visible: DetailsController.anilist.length > 0
-                            text: qsTr("AniList %1").arg(DetailsController.anilist)
-                            enabled: false
-                        }
-
-                        AppChip {
-                            visible: DetailsController.kitsu.length > 0
-                            text: qsTr("Kitsu %1").arg(DetailsController.kitsu)
-                            enabled: false
                         }
                     }
 

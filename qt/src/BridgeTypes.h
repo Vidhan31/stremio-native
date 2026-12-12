@@ -220,15 +220,6 @@ struct StreamEntry {
     bool filtered = false;
 };
 
-struct RatingsEntry {
-    QString mediaId;
-    QString rottenTomatoes;
-    QString metacritic;
-    QString letterboxd;
-    QString anilist;
-    QString kitsu;
-};
-
 struct PlayerOpeningEntry {
     QString title;
     QString streamName;

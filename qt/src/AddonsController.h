@@ -33,7 +33,6 @@ class AddonsController final : public QObject {
     Q_PROPERTY(QString activeCommunitySort READ activeCommunitySort NOTIFY filtersChanged FINAL)
     Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchQueryChanged FINAL)
     Q_PROPERTY(bool hasNextPage READ hasNextPage NOTIFY addonsChanged FINAL)
-    Q_PROPERTY(bool canReorder READ canReorder NOTIFY addonsChanged FINAL)
     Q_PROPERTY(bool addonsLocked READ addonsLocked NOTIFY addonsChanged FINAL)
     Q_PROPERTY(bool canManageAddons READ canManageAddons NOTIFY addonsChanged FINAL)
     Q_PROPERTY(bool canMutateAddons READ canMutateAddons NOTIFY addonsChanged FINAL)
@@ -73,7 +72,6 @@ public:
     QString activeCommunitySort() const;
     QString searchQuery() const;
     bool hasNextPage() const;
-    bool canReorder() const;
     bool addonsLocked() const;
     bool canManageAddons() const;
     bool canMutateAddons() const;
@@ -108,9 +106,6 @@ public:
     Q_INVOKABLE void loadNextPage();
     Q_INVOKABLE void installAddon(const QString& manifestUrl);
     Q_INVOKABLE void uninstallAddon(const QString& transportUrl);
-    Q_INVOKABLE void moveAddonUp(int index);
-    Q_INVOKABLE void moveAddonDown(int index);
-    Q_INVOKABLE void reorderAddon(int from, int to);
     Q_INVOKABLE void configureAddon(const QString& configurationUrl);
     Q_INVOKABLE bool shareAddon(const QString& transportUrl);
     Q_INVOKABLE void shareSocial(const QString& platform, const QString& transportUrl);

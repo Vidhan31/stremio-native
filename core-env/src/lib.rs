@@ -544,33 +544,19 @@ async fn set_profile_storage_json(
         drop(get_db_conn().await?);
         let store = credential_store().as_ref();
         if let Some(mut value) = value_json {
-            // Stage replacements in separate vault slots first; the
-            // live entries stay untouched until the profile row has
-            // committed, so a database failure cannot strand the row
-            // paired with new secrets (or vice versa).
-            let old_auth = capture_final_secret(store, &auth_vault_reference()).await?;
-            let old_master = capture_final_secret(store, &master_key_vault_reference()).await?;
-            let old_row = query_storage_value(key).await?;
-            let staged = stage_profile_for_storage(store, &mut value).await?;
+            // Accepted partial-write window: secrets land in their
+            // live vault slots first, then the profile row that
+            // references them commits. SQLite and the OS keyring
+            // cannot commit atomically together, so a crash or
+            // keyring error mid-write can pair the old row with new
+            // secrets (or vice versa). The worst case is signing in
+            // once more; Stremio cloud-syncs the profile contents,
+            // so no permanent data loss is possible. The credential
+            // lock above still serializes writers, and no DB lock is
+            // held across vault awaits.
+            write_profile_secrets(store, &mut value).await?;
             let conn = get_db_conn().await?;
-            let write_result = write_profile_storage_row(&conn, key, Some(value)).await;
-            drop(conn);
-            if let Err(error) = write_result {
-                discard_staged_profile_write(store, &staged).await;
-                return Err(error);
-            }
-            if let Err(error) = publish_staged_profile_write(store, &staged).await {
-                rollback_profile_write(
-                    store,
-                    key,
-                    old_row.as_deref(),
-                    old_auth,
-                    old_master,
-                    &staged,
-                )
-                .await;
-                return Err(error);
-            }
+            write_profile_storage_row(&conn, key, Some(value)).await?;
             return Ok(());
         }
         // Deletion commits the row removal first: a vault failure
@@ -675,17 +661,9 @@ async fn delete_profile_secrets(
     // Master key first, then auth, attempting every slot: callers
     // delete the profile row before this runs, so a failure here only
     // orphans entries instead of leaving a row bound to missing
-    // credentials. Staged replacements are deleted too (a missing
-    // staged entry is success, like a missing live entry), so no
-    // staged secret from the signed-out profile can be promoted by a
-    // later write.
+    // credentials.
     let mut first_error: Option<EnvError> = None;
-    for reference in [
-        master_key_vault_reference(),
-        auth_vault_reference(),
-        credential_store::CredentialRef::stremio_master_key_staged(),
-        credential_store::CredentialRef::stremio_auth_account_staged(),
-    ] {
+    for reference in [master_key_vault_reference(), auth_vault_reference()] {
         match store.delete(&reference).await {
             Ok(()) | Err(credential_store::CredentialError::Missing) => {}
             Err(error) => {
@@ -700,219 +678,61 @@ async fn delete_profile_secrets(
     }
 }
 
-/// Snapshot of one live vault entry taken before a staged replacement,
-/// for rollback if publishing after the row commit fails.
-async fn capture_final_secret(
-    store: &dyn credential_store::CredentialStore,
-    reference: &credential_store::CredentialRef,
-) -> Result<Option<Vec<u8>>, EnvError> {
-    match store.get(reference).await {
-        Ok(secret) => Ok(Some(secret.into_bytes())),
-        Err(credential_store::CredentialError::Missing) => Ok(None),
-        Err(error) => Err(credential_error("read profile credential", &error)),
-    }
-}
-
-/// What publishing one staged slot must do to its live vault entry.
-enum StagedSlot {
-    /// The value already held the sentinel: keep the live entry.
-    Unchanged,
-    /// A replacement secret staged in a separate vault slot.
-    Replace {
-        reference: credential_store::CredentialRef,
-        staged_reference: credential_store::CredentialRef,
-        secret: Vec<u8>,
-    },
-    /// The slot was absent: delete the live entry on publish.
-    Delete {
-        reference: credential_store::CredentialRef,
-    },
-}
-
-impl StagedSlot {
-    fn staged_reference(&self) -> Option<&credential_store::CredentialRef> {
-        match self {
-            Self::Replace {
-                staged_reference, ..
-            } => Some(staged_reference),
-            Self::Unchanged | Self::Delete { .. } => None,
-        }
-    }
-}
-
-struct StagedProfileWrite {
-    auth: StagedSlot,
-    master: StagedSlot,
-}
-
-/// Stages one secret slot into its staging vault entry (without
-/// touching the live entry) and replaces the slot with `sentinel`.
-/// A failure of the staging write leaves the live entry untouched.
-async fn stage_slot_for_write(
-    store: &dyn credential_store::CredentialStore,
-    reference: credential_store::CredentialRef,
-    staged_reference: credential_store::CredentialRef,
-    slot: Option<&mut serde_json::Value>,
-    sentinel: &str,
-    operation: &str,
-) -> Result<StagedSlot, EnvError> {
-    match slot {
-        Some(slot_value) if slot_value.as_str() == Some(sentinel) => Ok(StagedSlot::Unchanged),
-        Some(slot_value) => {
-            let secret = serde_json::to_vec(slot_value)
-                .map_err(|error| EnvError::Serde(error.to_string()))?;
-            store
-                .put(
-                    &staged_reference,
-                    credential_store::SecretKind::StremioAuth,
-                    credential_store::SecretValue::new(secret.clone()),
-                )
-                .await
-                .map_err(|error| credential_error(operation, &error))?;
-            *slot_value = serde_json::Value::String(sentinel.to_owned());
-            Ok(StagedSlot::Replace {
-                reference,
-                staged_reference,
-                secret,
-            })
-        }
-        None => Ok(StagedSlot::Delete { reference }),
-    }
-}
-
-/// Stages both slots of a profile value and rewrites them to their
-/// sentinels. Live vault entries are not modified; if staging the
-/// second slot fails, the first staged entry is cleaned up.
-async fn stage_profile_for_storage(
+/// Writes both profile secret slots directly to their live vault
+/// entries and rewrites the slots in `value` to their sentinels.
+async fn write_profile_secrets(
     store: &dyn credential_store::CredentialStore,
     value: &mut serde_json::Value,
-) -> Result<StagedProfileWrite, EnvError> {
-    let auth = stage_slot_for_write(
+) -> Result<(), EnvError> {
+    write_secret_slot(
         store,
         auth_vault_reference(),
-        credential_store::CredentialRef::stremio_auth_account_staged(),
         profile_auth_key(value),
         AUTH_VAULT_SENTINEL,
         "store profile credential",
     )
     .await?;
-    let master = match stage_slot_for_write(
+    write_secret_slot(
         store,
         master_key_vault_reference(),
-        credential_store::CredentialRef::stremio_master_key_staged(),
         profile_master_key(value),
         MASTER_KEY_VAULT_SENTINEL,
         "store profile master key",
     )
     .await
-    {
-        Ok(master) => master,
-        Err(error) => {
-            if let Some(staged_reference) = auth.staged_reference() {
-                let _ = store.delete(staged_reference).await;
-            }
-            return Err(error);
-        }
-    };
-    Ok(StagedProfileWrite { auth, master })
 }
 
-/// Promotes staged replacements to their live vault entries (and
-/// deletes entries for absent slots). Staging slots are cleared after
-/// their replacement lands.
-async fn publish_staged_profile_write(
+/// Writes one secret slot to its live vault entry (or deletes the
+/// entry for an absent slot) and replaces the slot with `sentinel`.
+/// A slot already holding the sentinel keeps its live entry.
+async fn write_secret_slot(
     store: &dyn credential_store::CredentialStore,
-    staged: &StagedProfileWrite,
+    reference: credential_store::CredentialRef,
+    slot: Option<&mut serde_json::Value>,
+    sentinel: &str,
+    operation: &str,
 ) -> Result<(), EnvError> {
-    for slot in [&staged.auth, &staged.master] {
-        match slot {
-            StagedSlot::Unchanged => {}
-            StagedSlot::Replace {
-                reference,
-                staged_reference,
-                secret,
-            } => {
-                store
-                    .put(
-                        reference,
-                        credential_store::SecretKind::StremioAuth,
-                        credential_store::SecretValue::new(secret.clone()),
-                    )
-                    .await
-                    .map_err(|error| credential_error("store profile credential", &error))?;
-                let _ = store.delete(staged_reference).await;
-            }
-            StagedSlot::Delete { reference } => match store.delete(reference).await {
-                Ok(()) | Err(credential_store::CredentialError::Missing) => {}
-                Err(error) => {
-                    return Err(credential_error("delete profile credential", &error));
-                }
-            },
+    match slot {
+        Some(slot_value) if slot_value.as_str() == Some(sentinel) => Ok(()),
+        Some(slot_value) => {
+            let secret = serde_json::to_vec(slot_value)
+                .map_err(|error| EnvError::Serde(error.to_string()))?;
+            store
+                .put(
+                    &reference,
+                    credential_store::SecretKind::StremioAuth,
+                    credential_store::SecretValue::new(secret),
+                )
+                .await
+                .map_err(|error| credential_error(operation, &error))?;
+            *slot_value = serde_json::Value::String(sentinel.to_owned());
+            Ok(())
         }
+        None => match store.delete(&reference).await {
+            Ok(()) | Err(credential_store::CredentialError::Missing) => Ok(()),
+            Err(error) => Err(credential_error("delete profile credential", &error)),
+        },
     }
-    Ok(())
-}
-
-/// Removes staged replacements without touching live entries.
-async fn discard_staged_profile_write(
-    store: &dyn credential_store::CredentialStore,
-    staged: &StagedProfileWrite,
-) {
-    for slot in [&staged.auth, &staged.master] {
-        if let Some(staged_reference) = slot.staged_reference() {
-            let _ = store.delete(staged_reference).await;
-        }
-    }
-}
-
-/// Best-effort restoration of the pre-write row and live vault
-/// entries after publishing failed against an already-committed row.
-async fn rollback_profile_write(
-    store: &dyn credential_store::CredentialStore,
-    key: &str,
-    old_row: Option<&str>,
-    old_auth: Option<Vec<u8>>,
-    old_master: Option<Vec<u8>>,
-    staged: &StagedProfileWrite,
-) {
-    for (reference, old_secret) in [
-        (auth_vault_reference(), old_auth),
-        (master_key_vault_reference(), old_master),
-    ] {
-        match old_secret {
-            Some(secret) => {
-                let _ = store
-                    .put(
-                        &reference,
-                        credential_store::SecretKind::StremioAuth,
-                        credential_store::SecretValue::new(secret),
-                    )
-                    .await;
-            }
-            None => {
-                let _ = store.delete(&reference).await;
-            }
-        }
-    }
-    if let Ok(conn) = get_db_conn().await {
-        match old_row {
-            Some(raw_row) => {
-                let _ = conn
-                    .execute(
-                        "INSERT INTO core_storage (key, value) VALUES (?, ?)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (key, raw_row),
-                    )
-                    .await;
-            }
-            None => {
-                let _ = conn
-                    .execute("DELETE FROM core_storage WHERE key = ?", [key])
-                    .await;
-            }
-        }
-    }
-    discard_staged_profile_write(store, staged).await;
 }
 
 #[cfg(test)]
@@ -920,12 +740,7 @@ async fn prepare_profile_for_storage(
     store: &dyn credential_store::CredentialStore,
     value: &mut serde_json::Value,
 ) -> Result<(), EnvError> {
-    let staged = stage_profile_for_storage(store, value).await?;
-    if let Err(error) = publish_staged_profile_write(store, &staged).await {
-        discard_staged_profile_write(store, &staged).await;
-        return Err(error);
-    }
-    Ok(())
+    write_profile_secrets(store, value).await
 }
 
 /// Reads the active local profile id recorded by pre-migration builds,
@@ -1882,7 +1697,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn staging_leaves_live_vault_entries_untouched_until_publish() {
+    async fn profile_write_stores_secrets_in_live_vault_slots() {
         use credential_store::{
             CredentialStore as _, MemoryCredentialStore, SecretKind, SecretValue,
         };
@@ -1903,9 +1718,9 @@ mod tests {
             "auth": {"key": "new-auth"},
             "masterKey": "new-master",
         });
-        let staged = super::stage_profile_for_storage(&store, &mut value)
+        super::write_profile_secrets(&store, &mut value)
             .await
-            .expect("stage replacements");
+            .expect("write secrets");
         assert_eq!(value["auth"]["key"], super::AUTH_VAULT_SENTINEL);
         assert_eq!(value["masterKey"], super::MASTER_KEY_VAULT_SENTINEL);
 
@@ -1916,81 +1731,28 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(live_auth.expose())
                 .expect("parse live auth"),
-            serde_json::json!("old-auth"),
-            "staging must not overwrite the live entry"
-        );
-        assert!(
-            store
-                .get(&credential_store::CredentialRef::stremio_auth_account_staged())
-                .await
-                .is_ok(),
-            "the replacement is staged separately"
-        );
-
-        super::discard_staged_profile_write(&store, &staged).await;
-        assert!(
-            store
-                .get(&credential_store::CredentialRef::stremio_auth_account_staged())
-                .await
-                .is_err(),
-            "discarding removes the staged entry"
-        );
-        assert!(
-            store
-                .get(&credential_store::CredentialRef::stremio_master_key_staged())
-                .await
-                .is_err(),
-            "discarding removes the staged master key"
-        );
-
-        let mut value = serde_json::json!({
-            "auth": {"key": "new-auth"},
-            "masterKey": "new-master",
-        });
-        let staged = super::stage_profile_for_storage(&store, &mut value)
-            .await
-            .expect("stage replacements");
-        super::publish_staged_profile_write(&store, &staged)
-            .await
-            .expect("publish replacements");
-        let live_auth = store
-            .get(&super::auth_vault_reference())
-            .await
-            .expect("read live auth");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(live_auth.expose())
-                .expect("parse live auth"),
-            serde_json::json!("new-auth")
+            serde_json::json!("new-auth"),
+            "the live entry holds the replacement after the direct write"
         );
         assert!(
             store
                 .get(&super::master_key_vault_reference())
                 .await
                 .is_ok(),
-            "publish promotes the staged master key"
-        );
-        assert!(
-            store
-                .get(&credential_store::CredentialRef::stremio_auth_account_staged())
-                .await
-                .is_err(),
-            "publish clears the staging slot"
+            "the master key is stored"
         );
     }
 
     #[tokio::test]
-    async fn deleting_profile_secrets_clears_live_and_staged_slots() {
+    async fn deleting_profile_secrets_clears_live_slots() {
         use credential_store::{
-            CredentialError, CredentialRef, CredentialStore as _, MemoryCredentialStore,
-            SecretKind, SecretValue,
+            CredentialError, CredentialStore as _, MemoryCredentialStore, SecretKind, SecretValue,
         };
 
         let store = MemoryCredentialStore::default();
         let references = [
             super::auth_vault_reference(),
             super::master_key_vault_reference(),
-            CredentialRef::stremio_auth_account_staged(),
-            CredentialRef::stremio_master_key_staged(),
         ];
         for reference in &references {
             store

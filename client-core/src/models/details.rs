@@ -1178,7 +1178,6 @@ pub fn sync(
         meta_details,
         membership,
         navigation,
-        ui,
         filter_revision,
         route_revision,
         authenticated,
@@ -1216,8 +1215,7 @@ pub fn sync(
     }
 }
 
-/// Builds a [`DetailsSyncView`] snapshot and triggers enrichment/rating side
-/// effects when navigating into a new full details item.
+/// Builds a [`DetailsSyncView`] snapshot for a full details item.
 #[expect(
     clippy::too_many_lines,
     reason = "this builds one complete details snapshot and coordinates its route-scoped enrichment side effects"
@@ -1230,7 +1228,6 @@ pub fn build_sync(
     meta_details: &MetaDetails,
     membership: &LibraryMembership,
     navigation: &NavigationController,
-    ui: &UiHandle,
     filter_revision: u64,
     route_revision: u64,
     authenticated: bool,
@@ -1369,35 +1366,6 @@ pub fn build_sync(
             false
         }
     };
-
-    if id_changed {
-        let is_anime = selected_id.starts_with("kitsu:")
-            || meta_item.preview.r#type.eq_ignore_ascii_case("anime")
-            || meta_item.preview.links.iter().any(|link| {
-                category_matches(&link.category, &["genre", "genres"])
-                    && (link.name.eq_ignore_ascii_case("anime")
-                        || link.name.eq_ignore_ascii_case("animation"))
-            });
-        let release_year = meta_item.preview.release_info.clone().or_else(|| {
-            meta_item
-                .preview
-                .released
-                .map(|date| date.format("%Y").to_string())
-        });
-        let rated_media_kind = match (is_series, is_anime) {
-            (false, false) => crate::ratings::RatedMediaKind::Movie,
-            (true, false) => crate::ratings::RatedMediaKind::Series,
-            (false, true) => crate::ratings::RatedMediaKind::AnimeMovie,
-            (true, true) => crate::ratings::RatedMediaKind::AnimeSeries,
-        };
-        crate::ratings::fetch_and_project(
-            ui.clone(),
-            selected_id.to_owned(),
-            meta_item.preview.name.clone(),
-            release_year,
-            rated_media_kind,
-        );
-    }
 
     let route_reset = id_changed || route_opened;
     if route_reset {
@@ -2188,13 +2156,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one fixture covers the resolved item, membership, and complete snapshot"
-    )]
     async fn complete_details_uses_resolved_library_item_flags() {
-        use std::sync::mpsc;
-
         use stremio_core::{
             models::common::ResourceLoadable,
             types::{
@@ -2205,19 +2167,6 @@ mod tests {
         };
         use url::Url;
 
-        use crate::ui::UiSink;
-
-        struct ChannelSink(Mutex<mpsc::Sender<UiEvent>>);
-
-        impl UiSink for ChannelSink {
-            fn send(&self, event: UiEvent) {
-                let _ = self.0.lock().expect("lock").send(event);
-            }
-            fn quit(&self) {}
-        }
-
-        let (tx, _rx) = mpsc::channel();
-        let ui = UiHandle::new(ChannelSink(Mutex::new(tx)));
         let navigation = NavigationController::new(0);
         let transition = navigation.dispatch(NavigationIntent::OpenDetails {
             media_id: "tmdb:999".to_owned(),
@@ -2299,7 +2248,6 @@ mod tests {
             &meta_details,
             &membership,
             &navigation,
-            &ui,
             current_filter_revision(),
             transition.after.revision,
             true,

@@ -545,18 +545,6 @@ fn dispatch_details_event(receiver: usize, event: &UiEvent) -> bool {
             mode,
             show_filtered,
         } => ffi::on_ranking_settings(receiver, mode, *show_filtered),
-        UiEvent::RatingsCleared => ffi::on_ratings_cleared(receiver),
-        UiEvent::RatingsUpdated { media_id, ratings } => {
-            let data = ffi::RatingsData {
-                media_id: media_id.clone(),
-                rotten_tomatoes: ratings.rotten_tomatoes.clone().unwrap_or_default(),
-                metacritic: ratings.metacritic.clone().unwrap_or_default(),
-                letterboxd: ratings.letterboxd.clone().unwrap_or_default(),
-                anilist: ratings.anilist.clone().unwrap_or_default(),
-                kitsu: ratings.kitsu.clone().unwrap_or_default(),
-            };
-            ffi::on_ratings_updated(receiver, &data);
-        }
         UiEvent::PlayerOpening(view) => {
             let data = to_player_opening(view);
             ffi::on_player_opening(receiver, &data);

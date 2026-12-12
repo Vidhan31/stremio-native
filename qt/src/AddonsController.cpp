@@ -113,11 +113,6 @@ bool AddonsController::hasNextPage() const {
     return false;
 }
 
-bool AddonsController::canReorder() const {
-    return canMutateAddons() && m_activeSource == QStringLiteral("Installed") &&
-           m_activeType == QStringLiteral("All") && m_searchQuery.trimmed().isEmpty();
-}
-
 bool AddonsController::addonsLocked() const {
     return m_addonsLocked;
 }
@@ -323,25 +318,6 @@ void AddonsController::uninstallAddon(const QString& transportUrl) {
     m_bridge->withActiveSession([&urlUtf8](const auto& session) {
         session.addons_uninstall(rust::Str(urlUtf8.constData(), static_cast<size_t>(urlUtf8.size())));
     });
-}
-
-void AddonsController::moveAddonUp(int index) {
-    if (index > 0) {
-        reorderAddon(index, index - 1);
-    }
-}
-
-void AddonsController::moveAddonDown(int index) {
-    if (index >= 0 && index + 1 < m_itemsModel->count()) {
-        reorderAddon(index, index + 1);
-    }
-}
-
-void AddonsController::reorderAddon(int from, int to) {
-    if (m_bridge.isNull() || !canReorder() || from == to) {
-        return;
-    }
-    m_bridge->withActiveSession([from, to](const auto& session) { session.addons_reorder(from, to); });
 }
 
 void AddonsController::configureAddon(const QString& configurationUrl) {

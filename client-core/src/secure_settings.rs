@@ -72,19 +72,16 @@ async fn prepare_scope(
                 SecretValue::new(legacy.as_bytes().to_vec()),
             )
             .await?;
-        persist_integration(scope_id, &reference, true).await?;
         // Strings cannot be guaranteed to zero their capacity, but removing it
         // from SQLite and replacing the active cache happens in this operation.
         legacy.clear();
     }
-    let configured = integration_configured(scope_id).await?;
-    let key = if configured {
-        match store.get(&reference).await {
-            Ok(value) => value.into_bytes(),
-            Err(error) => return Err(error),
-        }
-    } else {
-        Vec::new()
+    // The vault entry itself is the configured state: a missing entry
+    // means no key was ever stored for this scope.
+    let key = match store.get(&reference).await {
+        Ok(value) => value.into_bytes(),
+        Err(CredentialError::Missing) => Vec::new(),
+        Err(error) => return Err(error),
     };
     Ok(PreparedScope {
         scope_id: scope_id.to_owned(),
@@ -193,7 +190,6 @@ pub async fn set_tidb_api_key(value: &str) -> Result<(), CredentialError> {
     let store = STORE.get().ok_or(CredentialError::Unavailable)?;
     if value.trim().is_empty() {
         store.delete(&reference).await?;
-        persist_integration(&scope_id, &reference, false).await?;
         update_cached_key(&scope_id, Vec::new());
     } else {
         store
@@ -203,7 +199,6 @@ pub async fn set_tidb_api_key(value: &str) -> Result<(), CredentialError> {
                 SecretValue::new(value.as_bytes().to_vec()),
             )
             .await?;
-        persist_integration(&scope_id, &reference, true).await?;
         update_cached_key(&scope_id, value.as_bytes().to_vec());
     }
     Ok(())
@@ -229,52 +224,6 @@ pub fn has_tidb_api_key() -> bool {
 
 fn tidb_reference(scope_id: &str) -> Result<CredentialRef, CredentialError> {
     CredentialRef::new(format!("provider/{scope_id}/theintrodb"))
-}
-
-async fn integration_configured(scope_id: &str) -> Result<bool, CredentialError> {
-    let conn = crate::db::get_conn()
-        .await
-        .map_err(|_| CredentialError::OperationFailed)?;
-    let mut rows = conn
-        .query(
-            "SELECT enabled FROM profile_integrations
-             WHERE profile_id = ? AND provider = 'theintrodb'",
-            [scope_id],
-        )
-        .await
-        .map_err(|_| CredentialError::OperationFailed)?;
-    Ok(rows
-        .next()
-        .await
-        .map_err(|_| CredentialError::OperationFailed)?
-        .and_then(|row| row.get::<i64>(0).ok())
-        .is_some_and(|enabled| enabled != 0))
-}
-
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "enabled is stored directly in the integration's binary database column"
-)]
-async fn persist_integration(
-    scope_id: &str,
-    reference: &CredentialRef,
-    enabled: bool,
-) -> Result<(), CredentialError> {
-    let conn = crate::db::get_conn()
-        .await
-        .map_err(|_| CredentialError::OperationFailed)?;
-    conn.execute(
-        "INSERT INTO profile_integrations(
-            profile_id, provider, enabled, credential_ref, metadata_json
-         ) VALUES (?, 'theintrodb', ?, ?, '{}')
-         ON CONFLICT(profile_id, provider) DO UPDATE SET
-            enabled = excluded.enabled,
-            credential_ref = excluded.credential_ref",
-        (scope_id, i64::from(enabled), reference.expose_id()),
-    )
-    .await
-    .map_err(|_| CredentialError::OperationFailed)?;
-    Ok(())
 }
 
 #[cfg(test)]

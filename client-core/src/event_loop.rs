@@ -1270,7 +1270,6 @@ fn handle_core_event(
             // for desktop-side caches and restart the board flow.
             playback_selections.clear();
             community_addons.reset_for_profile_switch();
-            crate::models::addons::clear_pending_order();
             models::calendar::clear_sync_state();
             models::board::clear_sync_state();
             reset_content_settings_sync(ui, ui_state);

@@ -318,17 +318,6 @@ mod bridge_impl {
             filtered: bool,
         }
 
-        /// Third-party rating badges for a media item.
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        struct RatingsData {
-            media_id: String,
-            rotten_tomatoes: String,
-            metacritic: String,
-            letterboxd: String,
-            anilist: String,
-            kitsu: String,
-        }
-
         /// Player opening banner metadata.
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct PlayerOpeningData {
@@ -510,8 +499,6 @@ mod bridge_impl {
             fn on_streams_synced(receiver: usize, streams: &[StreamLinkData], providers: &[String]);
             fn on_details_stream_loading_count(receiver: usize, count: i32);
             fn on_ranking_settings(receiver: usize, mode: &str, show_filtered: bool);
-            fn on_ratings_cleared(receiver: usize);
-            fn on_ratings_updated(receiver: usize, ratings: &RatingsData);
             fn on_player_opening(receiver: usize, data: &PlayerOpeningData);
 
             fn on_search_local_synced(receiver: usize, suggestions: &[SearchSuggestionData]);
@@ -730,7 +717,6 @@ mod bridge_impl {
             fn addons_load_next_page(&self) -> Result<()>;
             fn addons_install(&self, manifest_url: &str) -> Result<()>;
             fn addons_uninstall(&self, transport_url: &str) -> Result<()>;
-            fn addons_reorder(&self, from: i32, to: i32) -> Result<()>;
             fn addons_open_details(&self, transport_url: &str) -> Result<()>;
             fn addons_close_details(&self) -> Result<()>;
             fn addons_configure(&self, configuration_url: &str) -> Result<()>;
@@ -1391,10 +1377,6 @@ mod bridge_impl {
 
         fn addons_uninstall(&self, transport_url: &str) -> Result<(), String> {
             self.with_controllers(|c| c.addons.uninstall_addon(transport_url.to_owned()))
-        }
-
-        fn addons_reorder(&self, from: i32, to: i32) -> Result<(), String> {
-            self.with_controllers(|c| c.addons.reorder_addon(from, to))
         }
 
         fn addons_open_details(&self, transport_url: &str) -> Result<(), String> {

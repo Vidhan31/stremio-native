@@ -147,8 +147,6 @@ signals:
     void streamsSynced(const QVector<stremio::qt::StreamEntry>& streams, const QStringList& providers);
     void detailsStreamLoadingCountChanged(int count);
     void rankingSettingsUpdated(const QString& mode, bool showFiltered);
-    void ratingsCleared();
-    void ratingsUpdated(const stremio::qt::RatingsEntry& ratings);
     void playerOpening(const stremio::qt::PlayerOpeningEntry& data);
 
     void searchLocalSynced(const QVector<stremio::qt::SearchSuggestionEntry>& suggestions);
@@ -208,8 +206,6 @@ private:
     void handleRustStreamsSynced(const QVector<StreamEntry>& streams, const QStringList& providers);
     void handleRustDetailsStreamLoadingCount(int count);
     void handleRustRankingSettings(const QString& mode, bool showFiltered);
-    void handleRustRatingsCleared();
-    void handleRustRatingsUpdated(const RatingsEntry& ratings);
     void handleRustPlayerOpening(const PlayerOpeningEntry& data);
     void handleRustSearchLocalSynced(const QVector<SearchSuggestionEntry>& suggestions);
     void handleRustSearchSubmitted(const QString& query);

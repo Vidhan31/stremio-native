@@ -114,7 +114,7 @@ impl From<Option<AuthKey>> for PullAccountKey {
 pub enum QueuedAddonPull {
     /// Pull owned by the pending profile sync; dispatching it arms the sync.
     Profile,
-    /// Standalone refresh pull (manual sync or add-on reorder).
+    /// Standalone refresh pull (manual sync).
     Standalone,
 }
 

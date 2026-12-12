@@ -25,7 +25,7 @@ const DB_BUSY_TIMEOUT_MS: u64 = 1_000;
 const SHUTDOWN_CHECKPOINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_LOG_ROWS: i64 = 10_000;
 const LOG_CLEANUP_INTERVAL: usize = 64;
-const LATEST_SCHEMA_VERSION: i64 = 5;
+const LATEST_SCHEMA_VERSION: i64 = 6;
 
 #[tracing::instrument(skip(database_path))]
 #[cfg_attr(feature = "profiling", hotpath::measure)]
@@ -227,11 +227,13 @@ async fn run_migrations(conn: &mut Connection) -> anyhow::Result<()> {
     for version in (current_version + 1)..=LATEST_SCHEMA_VERSION {
         let transaction = conn.transaction().await?;
         match version {
-            1 => migrate_profiles(&transaction).await?,
-            2 => migrate_downloads_and_local_media(&transaction).await?,
-            3 => migrate_to_single_account_scope(&transaction).await?,
-            4 => migrate_profile_settings_scope(&transaction).await?,
-            5 => migrate_legacy_integration_scope(&transaction).await?,
+            1 => migrate_create_final_schema(&transaction).await?,
+            // Versions 2-5 were the pre-release local-profiles era
+            // (downloads, local media, single-account rescoping);
+            // the squash creates only the final schema in v1, so
+            // they have nothing left to do.
+            2..=5 => {}
+            6 => migrate_drop_legacy_tables(&transaction).await?,
             unsupported => {
                 return Err(anyhow::anyhow!(
                     "no database migration is registered for version {unsupported}"
@@ -250,338 +252,41 @@ async fn run_migrations(conn: &mut Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn migrate_downloads_and_local_media(
+async fn migrate_create_final_schema(
     transaction: &turso::transaction::Transaction<'_>,
 ) -> anyhow::Result<()> {
     transaction
         .execute_batch(
-            "CREATE TABLE IF NOT EXISTS download_jobs (
-                id TEXT PRIMARY KEY,
-                profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
-                title TEXT NOT NULL,
-                filename TEXT NOT NULL,
-                destination TEXT NOT NULL,
-                state TEXT NOT NULL,
-                source_kind TEXT NOT NULL,
-                credential_ref TEXT NOT NULL,
-                bytes_downloaded INTEGER NOT NULL DEFAULT 0,
-                bytes_total INTEGER,
-                error_code TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                completed_at INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS download_jobs_profile_state
-                ON download_jobs(profile_id, state, created_at);
-            CREATE TABLE IF NOT EXISTS local_roots (
-                id TEXT PRIMARY KEY,
-                path TEXT NOT NULL UNIQUE,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                recursive INTEGER NOT NULL DEFAULT 1,
-                last_scan_at INTEGER,
-                last_error TEXT
-            );
-            CREATE TABLE IF NOT EXISTS local_media_items (
-                id TEXT PRIMARY KEY,
-                root_id TEXT NOT NULL REFERENCES local_roots(id) ON DELETE CASCADE,
-                path TEXT NOT NULL UNIQUE,
-                size_bytes INTEGER NOT NULL,
-                modified_at INTEGER NOT NULL,
-                fingerprint TEXT NOT NULL,
-                media_type TEXT NOT NULL,
-                title TEXT NOT NULL,
-                season INTEGER,
-                episode INTEGER,
-                metadata_json TEXT NOT NULL DEFAULT '{}'
-            );
-            CREATE INDEX IF NOT EXISTS local_media_fingerprint
-                ON local_media_items(fingerprint);",
-        )
-        .await?;
-    Ok(())
-}
-
-async fn migrate_profiles(transaction: &turso::transaction::Transaction<'_>) -> anyhow::Result<()> {
-    transaction
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS local_profiles (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                avatar TEXT,
-                role TEXT NOT NULL CHECK(role IN ('owner', 'standard', 'kids')),
-                pin_hash TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS app_state (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS profile_settings (
-                profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
-                key TEXT NOT NULL,
-                value TEXT NOT NULL,
-                PRIMARY KEY(profile_id, key)
-            );
-            CREATE TABLE IF NOT EXISTS profile_core_storage (
-                profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
-                key TEXT NOT NULL,
-                value TEXT NOT NULL,
-                PRIMARY KEY(profile_id, key)
-            );
-            CREATE TABLE IF NOT EXISTS profile_integrations (
-                profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
-                provider TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 0,
-                credential_ref TEXT,
-                metadata_json TEXT NOT NULL DEFAULT '{}',
-                PRIMARY KEY(profile_id, provider)
-            );",
-        )
-        .await?;
-
-    let mut rows = transaction
-        .query(
-            "SELECT id FROM local_profiles ORDER BY created_at LIMIT 1",
-            (),
-        )
-        .await?;
-    let existing_profile = rows
-        .next()
-        .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()?;
-    drop(rows);
-    if existing_profile.is_some() {
-        return Ok(());
-    }
-
-    let profile_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().timestamp();
-    transaction
-        .execute(
-            "INSERT INTO local_profiles(id, name, role, created_at, updated_at)
-             VALUES (?, 'Owner', 'owner', ?, ?)",
-            (profile_id.clone(), now, now),
-        )
-        .await?;
-    transaction
-        .execute(
-            "INSERT INTO app_state(key, value) VALUES ('active_profile_id', ?)",
-            [profile_id.clone()],
-        )
-        .await?;
-    transaction
-        .execute(
-            "INSERT INTO profile_settings(profile_id, key, value)
-             SELECT ?, key, value FROM settings",
-            [profile_id.clone()],
-        )
-        .await?;
-    transaction
-        .execute(
-            "INSERT INTO profile_core_storage(profile_id, key, value)
-             SELECT ?, key, value FROM core_storage",
-            [profile_id],
-        )
-        .await?;
-    Ok(())
-}
-
-/// Moves core storage to the single account scope used now that
-/// upstream `stremio-core` cloud profiles own profile switching:
-///
-/// - every bucket row of the previously active local profile is copied
-///   into the unscoped `core_storage` table, replacing any stale
-///   unscoped value for the same key while preserving unscoped keys
-///   the active profile has no scoped row for (the legacy
-///   `profile_core_storage` table is left in place, ignored);
-/// - desktop-only tables whose `profile_id` now holds a plain scope
-///   key (upstream `UserId`, or `"default"`) are rebuilt without the
-///   foreign key to `local_profiles`, which a `UserId` scope could
-///   never satisfy;
-/// - download jobs are device-wide, so their rows are re-keyed to
-///   `"default"` to stay visible after the move;
-/// - enabled Real-Debrid, `AllDebrid`, TMDB, and notification rows are
-///   re-keyed to the upstream-user scope by the v5 migration (their
-///   vault references are preserved).
-async fn migrate_to_single_account_scope(
-    transaction: &turso::transaction::Transaction<'_>,
-) -> anyhow::Result<()> {
-    transaction
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS core_storage (
+            "CREATE TABLE IF NOT EXISTS app_state (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
              );
-             INSERT INTO core_storage (key, value)
-             SELECT key, value FROM profile_core_storage
-             WHERE profile_id = COALESCE(
-                 (SELECT value FROM app_state WHERE key = 'active_profile_id'),
-                 (SELECT id FROM local_profiles ORDER BY created_at, id LIMIT 1)
-             )
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
-        )
-        .await?;
-
-    transaction
-        .execute_batch(
-            "CREATE TABLE profile_integrations_new (
-                 profile_id TEXT NOT NULL,
-                 provider TEXT NOT NULL,
-                 enabled INTEGER NOT NULL DEFAULT 0,
-                 credential_ref TEXT,
-                 metadata_json TEXT NOT NULL DEFAULT '{}',
-                 PRIMARY KEY(profile_id, provider)
-             );
-             INSERT OR IGNORE INTO profile_integrations_new (
-                 profile_id, provider, enabled, credential_ref, metadata_json
-             ) SELECT profile_id, provider, enabled, credential_ref, metadata_json
-               FROM profile_integrations;
-             DROP TABLE profile_integrations;
-             ALTER TABLE profile_integrations_new RENAME TO profile_integrations;",
-        )
-        .await?;
-
-    transaction
-        .execute_batch(
-            "CREATE TABLE download_jobs_new (
-                 id TEXT PRIMARY KEY,
-                 profile_id TEXT NOT NULL,
-                 title TEXT NOT NULL,
-                 filename TEXT NOT NULL,
-                 destination TEXT NOT NULL,
-                 state TEXT NOT NULL,
-                 source_kind TEXT NOT NULL,
-                 credential_ref TEXT NOT NULL,
-                 bytes_downloaded INTEGER NOT NULL DEFAULT 0,
-                 bytes_total INTEGER,
-                 error_code TEXT,
-                 created_at INTEGER NOT NULL,
-                 updated_at INTEGER NOT NULL,
-                 completed_at INTEGER
-             );
-             INSERT OR IGNORE INTO download_jobs_new (
-                 id, profile_id, title, filename, destination, state, source_kind,
-                 credential_ref, bytes_downloaded, bytes_total, error_code,
-                 created_at, updated_at, completed_at
-             ) SELECT id, 'default', title, filename, destination, state, source_kind,
-                     credential_ref, bytes_downloaded, bytes_total, error_code,
-                     created_at, updated_at, completed_at
-                FROM download_jobs;
-             DROP TABLE download_jobs;
-             ALTER TABLE download_jobs_new RENAME TO download_jobs;
-             CREATE INDEX IF NOT EXISTS download_jobs_profile_state
-                 ON download_jobs(profile_id, state, created_at);",
-        )
-        .await?;
-    Ok(())
-}
-
-/// Rebuilds `profile_settings` without the `local_profiles` foreign
-/// key: desktop per-account settings are now keyed by the plain
-/// upstream scope string (active `UserId`, or `"default"`), which has
-/// no row in the legacy local-profiles table.
-async fn migrate_profile_settings_scope(
-    transaction: &turso::transaction::Transaction<'_>,
-) -> anyhow::Result<()> {
-    transaction
-        .execute_batch(
-            "CREATE TABLE profile_settings_new (
+             CREATE TABLE IF NOT EXISTS profile_settings (
                  profile_id TEXT NOT NULL,
                  key TEXT NOT NULL,
                  value TEXT NOT NULL,
                  PRIMARY KEY(profile_id, key)
-             );
-             INSERT OR IGNORE INTO profile_settings_new (profile_id, key, value)
-             SELECT profile_id, key, value FROM profile_settings;
-             DROP TABLE profile_settings;
-             ALTER TABLE profile_settings_new RENAME TO profile_settings;",
+             );",
         )
         .await?;
     Ok(())
 }
 
-/// Re-keys the selected legacy profile's enabled integration rows
-/// to that profile's upstream-user scope (the `auth.user._id` in
-/// the copied `profile` bucket, or `"default"` for a guest profile
-/// — including when no profile row was stored at all), preserving
-/// each row's vault `credential_ref`. Every provider migrates: the
-/// account-scoped lookups match on `profile_id` alone, so a
-/// provider whitelist here would strand any provider it omitted.
-/// The v3 rebuild above copied `profile_id`
-/// verbatim, which the account-scoped integration lookups can never
-/// match. Rows already keyed by an upstream scope are untouched, so
-/// this also repairs databases that already applied v3.
-async fn migrate_legacy_integration_scope(
+/// Drops the pre-release local-profile tables. The v1 squash creates
+/// only the final tables, so these only exist in databases written
+/// by earlier builds; children drop before their `local_profiles`
+/// parent.
+async fn migrate_drop_legacy_tables(
     transaction: &turso::transaction::Transaction<'_>,
 ) -> anyhow::Result<()> {
-    let mut rows = transaction
-        .query(
-            "SELECT value FROM app_state WHERE key = 'active_profile_id'",
-            (),
-        )
-        .await?;
-    let legacy_id = match rows.next().await? {
-        Some(row) => Some(row.get::<String>(0)?),
-        None => None,
-    };
-    drop(rows);
-    let legacy_id = if let Some(id) = legacy_id {
-        Some(id)
-    } else {
-        let mut rows = transaction
-            .query(
-                "SELECT id FROM local_profiles ORDER BY created_at, id LIMIT 1",
-                (),
-            )
-            .await?;
-        let oldest = match rows.next().await? {
-            Some(row) => Some(row.get::<String>(0)?),
-            None => None,
-        };
-        drop(rows);
-        oldest
-    };
-    let Some(legacy_id) = legacy_id else {
-        return Ok(());
-    };
-
-    let mut rows = transaction
-        .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
-        .await?;
-    let profile_json = match rows.next().await? {
-        Some(row) => Some(row.get::<String>(0)?),
-        None => None,
-    };
-    drop(rows);
-    // An absent stored profile is the guest case (read errors above
-    // still propagate): migrate to the guest scope instead of
-    // leaving the legacy rows keyed by the local profile id.
-    let destination = profile_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|value| value["auth"]["user"]["_id"].as_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| crate::profile_scope::DEFAULT_SCOPE.to_owned());
-    if destination == legacy_id {
-        return Ok(());
-    }
-
     transaction
-        .execute(
-            "INSERT OR IGNORE INTO profile_integrations (
-                 profile_id, provider, enabled, credential_ref, metadata_json
-             ) SELECT ?, provider, enabled, credential_ref, metadata_json
-                 FROM profile_integrations
-                WHERE profile_id = ? AND enabled = 1",
-            (destination, legacy_id.clone()),
-        )
-        .await?;
-    transaction
-        .execute(
-            "DELETE FROM profile_integrations
-              WHERE profile_id = ? AND enabled = 1",
-            (legacy_id,),
+        .execute_batch(
+            "DROP TABLE IF EXISTS download_jobs;
+             DROP TABLE IF EXISTS local_media_items;
+             DROP TABLE IF EXISTS local_roots;
+             DROP TABLE IF EXISTS profile_integrations;
+             DROP TABLE IF EXISTS profile_core_storage;
+             DROP TABLE IF EXISTS local_profiles;",
         )
         .await?;
     Ok(())
@@ -1079,343 +784,60 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the migration test seeds a full legacy schema and asserts each moved row"
-    )]
-    async fn single_account_scope_migration_copies_active_profile_rows() {
+    async fn migrations_drop_legacy_tables_and_keep_final_schema() {
         let mut conn = memory_connection().await;
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE core_storage (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE local_profiles (
-                 id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT,
-                 role TEXT NOT NULL, pin_hash TEXT,
-                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-             );
-             CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE profile_settings (
-                 profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
-                 key TEXT NOT NULL, value TEXT NOT NULL,
-                 PRIMARY KEY(profile_id, key)
-             );
-             CREATE TABLE profile_core_storage (
-                 profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
-                 key TEXT NOT NULL, value TEXT NOT NULL,
-                 PRIMARY KEY(profile_id, key)
-             );
-             CREATE TABLE profile_integrations (
-                 profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
-                 provider TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
-                 credential_ref TEXT, metadata_json TEXT NOT NULL DEFAULT '{}',
-                 PRIMARY KEY(profile_id, provider)
-             );
-             CREATE TABLE download_jobs (
-                 id TEXT PRIMARY KEY,
-                 profile_id TEXT NOT NULL REFERENCES local_profiles(id) ON DELETE CASCADE,
-                 title TEXT NOT NULL, filename TEXT NOT NULL, destination TEXT NOT NULL,
-                 state TEXT NOT NULL, source_kind TEXT NOT NULL,
-                 credential_ref TEXT NOT NULL, bytes_downloaded INTEGER NOT NULL DEFAULT 0,
-                 bytes_total INTEGER, error_code TEXT,
-                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed_at INTEGER
-             );",
+            "CREATE TABLE local_profiles (id TEXT PRIMARY KEY);
+             CREATE TABLE profile_core_storage (profile_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL);
+             CREATE TABLE profile_integrations (profile_id TEXT NOT NULL, provider TEXT NOT NULL);
+             CREATE TABLE download_jobs (id TEXT PRIMARY KEY, profile_id TEXT NOT NULL);
+             CREATE TABLE local_roots (id TEXT PRIMARY KEY);
+             CREATE TABLE local_media_items (id TEXT PRIMARY KEY, root_id TEXT NOT NULL);",
         )
         .await
-        .expect("create legacy schema");
-        // Seed schema version 2 so the test exercises the v3/v4 upgrade
-        // path rather than creating the legacy schema from scratch.
-        conn.execute_batch(
-            "CREATE TABLE schema_migrations (
-                 version INTEGER PRIMARY KEY,
-                 applied_at INTEGER NOT NULL
-             );
-             INSERT INTO schema_migrations (version, applied_at) VALUES (2, 0);",
-        )
-        .await
-        .expect("seed schema version 2");
+        .expect("seed legacy tables");
 
-        let active = "11111111-1111-4111-8111-111111111111";
-        let other = "22222222-2222-4222-8222-222222222222";
-        // `other` is the oldest profile: only selecting by the recorded
-        // active profile (not by age) copies `active`'s rows below.
-        for (id, created) in [(active, 2_i64), (other, 1_i64)] {
-            conn.execute(
-                "INSERT INTO local_profiles (id, name, role, created_at, updated_at)
-                 VALUES (?, 'P', 'owner', ?, ?)",
-                (id, created, created),
-            )
-            .await
-            .expect("insert local profile");
-        }
-        conn.execute(
-            "INSERT INTO app_state (key, value) VALUES ('active_profile_id', ?)",
-            [active],
-        )
-        .await
-        .expect("set active profile");
-        // A stale unscoped value must be replaced by the active
-        // profile's scoped row, while an unscoped-only key survives.
-        conn.execute_batch(
-            "INSERT INTO core_storage (key, value) VALUES ('profile', 'stale-unscoped');
-             INSERT INTO core_storage (key, value) VALUES ('unscoped-only', 'kept');",
-        )
-        .await
-        .expect("seed unscoped buckets");
-        let active_profile_bucket =
-            r#"{"auth":{"user":{"_id":"upstream-user-1"},"key":"__STREMIO_NATIVE_OS_VAULT__"}}"#;
-        for (profile_id, value) in [(active, active_profile_bucket), (other, "other-bucket")] {
-            conn.execute(
-                "INSERT INTO profile_core_storage (profile_id, key, value) VALUES (?, 'profile', ?)",
-                (profile_id, value),
-            )
-            .await
-            .expect("insert scoped bucket");
-        }
-        conn.execute(
-            "INSERT INTO download_jobs (id, profile_id, title, filename, destination, state,
-                source_kind, credential_ref, created_at, updated_at)
-             VALUES ('job-1', ?, 'T', 't.mkv', '/tmp/t.mkv', 'queued', 'direct-http', 'ref', 1, 1)",
-            [active],
-        )
-        .await
-        .expect("insert legacy download job");
-        conn.execute(
-            "INSERT INTO profile_integrations (profile_id, provider, enabled, credential_ref, metadata_json)
-             VALUES (?, 'debrid:real-debrid', 1, ?, '{}')",
-            (
-                active,
-                format!("debrid/{active}/real-debrid"),
-            ),
-        )
-        .await
-        .expect("insert legacy Real-Debrid row");
-        for (provider, credential_ref) in [
-            ("debrid:all-debrid", format!("debrid/{active}/all-debrid")),
-            ("debrid:premiumize", format!("debrid/{active}/premiumize")),
-            ("debrid:debrid-link", format!("debrid/{active}/debrid-link")),
-            ("debrid:torbox", format!("debrid/{active}/torbox")),
-            ("metadata:tmdb", format!("metadata/{active}/tmdb")),
-            ("metadata:omdb", format!("metadata/{active}/omdb")),
-            ("webhook", format!("notification/{active}/webhook")),
-            ("telegram", format!("notification/{active}/telegram")),
-            ("theintrodb", format!("provider/{active}/theintrodb")),
+        run_migrations(&mut conn).await.expect("run migrations");
+
+        for table in [
+            "local_profiles",
+            "profile_core_storage",
+            "profile_integrations",
+            "download_jobs",
+            "local_roots",
+            "local_media_items",
         ] {
-            conn.execute(
-                "INSERT INTO profile_integrations (profile_id, provider, enabled, credential_ref, metadata_json)
-                 VALUES (?, ?, 1, ?, '{}')",
-                (active, provider, credential_ref),
-            )
-            .await
-            .expect("insert legacy integration row");
-        }
-
-        run_migrations(&mut conn)
-            .await
-            .expect("run migrations to latest schema");
-
-        let mut rows = conn
-            .query("SELECT value FROM core_storage WHERE key = 'profile'", ())
-            .await
-            .expect("query copied bucket");
-        let copied = rows
-            .next()
-            .await
-            .expect("next row")
-            .map(|row| row.get::<String>(0).expect("bucket value"));
-        assert_eq!(
-            copied.as_deref(),
-            Some(active_profile_bucket),
-            "the active profile's scoped bucket replaces the stale unscoped value"
-        );
-        drop(rows);
-
-        let mut rows = conn
-            .query(
-                "SELECT value FROM core_storage WHERE key = 'unscoped-only'",
-                (),
-            )
-            .await
-            .expect("query unscoped-only bucket");
-        let kept = rows
-            .next()
-            .await
-            .expect("next row")
-            .map(|row| row.get::<String>(0).expect("bucket value"));
-        assert_eq!(
-            kept.as_deref(),
-            Some("kept"),
-            "unscoped keys without a scoped counterpart are preserved"
-        );
-        drop(rows);
-
-        let mut rows = conn
-            .query(
-                "SELECT profile_id FROM download_jobs WHERE id = 'job-1'",
-                (),
-            )
-            .await
-            .expect("query download job");
-        let scope = rows
-            .next()
-            .await
-            .expect("next row")
-            .map(|row| row.get::<String>(0).expect("job scope"));
-        assert_eq!(
-            scope.as_deref(),
-            Some(crate::profile_scope::DEFAULT_SCOPE),
-            "downloads are device-wide after the move"
-        );
-        drop(rows);
-
-        let mut rows = conn
-            .query(
-                "SELECT provider, profile_id, credential_ref FROM profile_integrations \
-                 ORDER BY provider",
-                (),
-            )
-            .await
-            .expect("query migrated integration rows");
-        let mut migrated = Vec::new();
-        while let Some(row) = rows.next().await.expect("next row") {
-            migrated.push((
-                row.get::<String>(0).expect("provider"),
-                row.get::<String>(1).expect("migrated scope"),
-                row.get::<String>(2).expect("preserved credential ref"),
-            ));
-        }
-        assert_eq!(
-            migrated,
-            vec![
-                (
-                    "debrid:all-debrid".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("debrid/{active}/all-debrid"),
-                ),
-                (
-                    "debrid:debrid-link".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("debrid/{active}/debrid-link"),
-                ),
-                (
-                    "debrid:premiumize".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("debrid/{active}/premiumize"),
-                ),
-                (
-                    "debrid:real-debrid".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("debrid/{active}/real-debrid"),
-                ),
-                (
-                    "debrid:torbox".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("debrid/{active}/torbox"),
-                ),
-                (
-                    "metadata:omdb".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("metadata/{active}/omdb"),
-                ),
-                (
-                    "metadata:tmdb".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("metadata/{active}/tmdb"),
-                ),
-                (
-                    "telegram".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("notification/{active}/telegram"),
-                ),
-                (
-                    "theintrodb".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("provider/{active}/theintrodb"),
-                ),
-                (
-                    "webhook".to_owned(),
-                    "upstream-user-1".to_owned(),
-                    format!("notification/{active}/webhook"),
-                ),
-            ],
-            "enabled legacy integration rows move to the upstream-user scope keeping their vault references"
-        );
-        drop(rows);
-
-        // Scope keys are upstream user ids now, which have no
-        // `local_profiles` row: inserts must not fail the legacy FK.
-        conn.execute(
-            "INSERT INTO profile_integrations (profile_id, provider, enabled)
-             VALUES ('upstream-user-1', 'metadata:fanart', 1)",
-            (),
-        )
-        .await
-        .expect("integration row accepts a non-local scope key");
-        conn.execute(
-            "INSERT INTO download_jobs (id, profile_id, title, filename, destination, state,
-                source_kind, credential_ref, created_at, updated_at)
-             VALUES ('job-2', 'default', 'T2', 't2.mkv', '/tmp/t2.mkv', 'queued',
-                'direct-http', 'ref-2', 2, 2)",
-            (),
-        )
-        .await
-        .expect("download row accepts the device scope");
-    }
-
-    #[tokio::test]
-    async fn legacy_integration_migration_without_profile_row_uses_guest_scope() {
-        let mut conn = memory_connection().await;
-        conn.execute_batch(
-            "CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE local_profiles (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
-             CREATE TABLE core_storage (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE profile_integrations (
-                 profile_id TEXT NOT NULL, provider TEXT NOT NULL,
-                 enabled INTEGER NOT NULL DEFAULT 0, credential_ref TEXT,
-                 metadata_json TEXT NOT NULL DEFAULT '{}',
-                 PRIMARY KEY(profile_id, provider)
-             );
-             INSERT INTO app_state VALUES ('active_profile_id', 'legacy-guest');
-             INSERT INTO profile_integrations VALUES (
-                 'legacy-guest', 'debrid:real-debrid', 1,
-                 'debrid/legacy-guest/real-debrid', '{}'
-             );",
-        )
-        .await
-        .expect("seed guest legacy integration schema");
-
-        let transaction = conn.transaction().await.expect("begin migration");
-        migrate_legacy_integration_scope(&transaction)
-            .await
-            .expect("migrate legacy integrations");
-        transaction.commit().await.expect("commit migration");
-
-        let mut rows = conn
-            .query(
-                "SELECT profile_id, credential_ref FROM profile_integrations",
-                (),
-            )
-            .await
-            .expect("query migrated guest row");
-        let migrated = rows
-            .next()
-            .await
-            .expect("next row")
-            .map(|row| {
-                (
-                    row.get::<String>(0).expect("migrated scope"),
-                    row.get::<String>(1).expect("preserved credential ref"),
+            let mut rows = conn
+                .query(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    [table],
                 )
-            })
-            .expect("guest Real-Debrid row survives the migration");
-        assert_eq!(
-            migrated,
-            (
-                crate::profile_scope::DEFAULT_SCOPE.to_owned(),
-                "debrid/legacy-guest/real-debrid".to_owned()
-            ),
-            "with no stored upstream profile the guest scope receives the legacy row"
-        );
+                .await
+                .expect("query legacy table presence");
+            let count: i64 = rows
+                .next()
+                .await
+                .expect("presence row")
+                .expect("presence row")
+                .get(0)
+                .expect("presence count");
+            assert_eq!(count, 0, "legacy table {table} must be dropped");
+        }
+        let mut rows = conn
+            .query(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'profile_settings'",
+                (),
+            )
+            .await
+            .expect("query final table presence");
+        let count: i64 = rows
+            .next()
+            .await
+            .expect("presence row")
+            .expect("presence row")
+            .get(0)
+            .expect("presence count");
+        assert_eq!(count, 1, "final profile_settings table must exist");
     }
 
     #[tokio::test]
