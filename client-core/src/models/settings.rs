@@ -575,10 +575,6 @@ impl SettingsController {
         (controller, bootstrap)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "initial settings synchronization applies ordered persisted and profile-backed values to one UI session"
-    )]
     fn spawn_initial_sync(&self, initial_spatial_audio_mode: SpatialAudioMode) {
         {
             let ui = self.ui.clone();
@@ -617,84 +613,9 @@ impl SettingsController {
             let conn = Arc::clone(&self.connector);
             let ui = self.ui.clone();
             tokio::spawn(async move {
-                let db_settings = crate::db::get_settings(&[
-                    "seeding_enabled",
-                    "bt_enable_dht",
-                    "bt_enable_pex",
-                    "bt_enable_lsd",
-                ])
-                .await
-                .unwrap_or_default();
-                let db_seeding = db_settings
-                    .get("seeding_enabled")
-                    .map(|value| value == "true");
-                let db_dht = db_settings
-                    .get("bt_enable_dht")
-                    .map(|value| value == "true");
-                let db_pex = db_settings
-                    .get("bt_enable_pex")
-                    .map(|value| value == "true");
-                let db_lsd = db_settings
-                    .get("bt_enable_lsd")
-                    .map(|value| value == "true");
-
                 if let Ok(snapshot) = conn.get_settings_snapshot().await {
-                    let mut settings = snapshot.settings;
+                    let settings = snapshot.settings;
                     let server_version = snapshot.server_version;
-                    let mut dirty = false;
-                    let seeding_value = settings.seeding_enabled.to_string();
-                    let dht_value = settings.bt_enable_dht.to_string();
-                    let pex_value = settings.bt_enable_pex.to_string();
-                    let lsd_value = settings.bt_enable_lsd.to_string();
-                    let mut missing_settings = Vec::with_capacity(4);
-                    if let Some(seeding) = db_seeding {
-                        if settings.seeding_enabled != seeding {
-                            settings.seeding_enabled = seeding;
-                            dirty = true;
-                        }
-                    } else {
-                        missing_settings.push(("seeding_enabled", seeding_value.as_str()));
-                    }
-
-                    if let Some(dht) = db_dht {
-                        if settings.bt_enable_dht != dht {
-                            settings.bt_enable_dht = dht;
-                            dirty = true;
-                        }
-                    } else {
-                        missing_settings.push(("bt_enable_dht", dht_value.as_str()));
-                    }
-
-                    if let Some(pex) = db_pex {
-                        if settings.bt_enable_pex != pex {
-                            settings.bt_enable_pex = pex;
-                            dirty = true;
-                        }
-                    } else {
-                        missing_settings.push(("bt_enable_pex", pex_value.as_str()));
-                    }
-
-                    if let Some(lsd) = db_lsd {
-                        if settings.bt_enable_lsd != lsd {
-                            settings.bt_enable_lsd = lsd;
-                            dirty = true;
-                        }
-                    } else {
-                        missing_settings.push(("bt_enable_lsd", lsd_value.as_str()));
-                    }
-
-                    if !missing_settings.is_empty() {
-                        let _ = crate::db::set_settings(&missing_settings).await;
-                    }
-
-                    if dirty {
-                        let _ = conn.apply_settings(settings.clone()).await;
-                        let _ = crate::db::insert_log(
-                            "INFO",
-                            "Streaming settings synchronized from Turso DB.",
-                        )
-                        .await;
-                    }
 
                     let torrent_profile = if settings.bt_max_connections >= 200 {
                         "Ultra Fast"
@@ -798,7 +719,6 @@ impl SettingsController {
                 } else if profile == "ultrafast" {
                     settings.bt_max_connections = 200;
                 }
-                let _ = crate::db::set_setting("torrent_profile", &profile).await;
                 let _ = crate::db::insert_log(
                     "INFO",
                     &format!("Torrent connections profile set to: {profile}"),
@@ -1207,7 +1127,6 @@ impl SettingsController {
     pub fn change_seeding_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
-            let _ = crate::db::set_setting("seeding_enabled", &enabled.to_string()).await;
             let _ =
                 crate::db::insert_log("INFO", &format!("Torrent seeding changed to: {enabled}"))
                     .await;
@@ -1225,7 +1144,6 @@ impl SettingsController {
     pub fn change_dht_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
-            let _ = crate::db::set_setting("bt_enable_dht", &enabled.to_string()).await;
             let _ =
                 crate::db::insert_log("INFO", &format!("DHT network changed to: {enabled}")).await;
             if let Ok(mut settings) = conn.get_settings().await {
@@ -1242,7 +1160,6 @@ impl SettingsController {
     pub fn change_pex_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
-            let _ = crate::db::set_setting("bt_enable_pex", &enabled.to_string()).await;
             let _ =
                 crate::db::insert_log("INFO", &format!("PEX network changed to: {enabled}")).await;
             if let Ok(mut settings) = conn.get_settings().await {
@@ -1259,7 +1176,6 @@ impl SettingsController {
     pub fn change_lsd_enabled(&self, enabled: bool) {
         let conn = Arc::clone(&self.connector);
         tokio::spawn(async move {
-            let _ = crate::db::set_setting("bt_enable_lsd", &enabled.to_string()).await;
             let _ =
                 crate::db::insert_log("INFO", &format!("LSD network changed to: {enabled}")).await;
             if let Ok(mut settings) = conn.get_settings().await {

@@ -139,12 +139,6 @@ Item {
             }
 
             AppCheckBox {
-                text: qsTr("Thumbnail previews")
-                checked: SettingsController.thumbnailPreviewsEnabled
-                onToggled: SettingsController.setThumbnailPreviews(checked)
-            }
-
-            AppCheckBox {
                 text: qsTr("Binge watching")
                 checked: SettingsController.bingeWatching
                 onToggled: SettingsController.setBingeWatching(checked)
@@ -386,46 +380,6 @@ Item {
                         }
                     }
                 }
-            }
-
-            // Stream ranking defaults
-            Text {
-                text: qsTr("Stream ranking")
-                color: Theme.textPrimary
-                font.family: Theme.fontFamily
-                font.pixelSize: Theme.fontH2
-                font.weight: Font.Medium
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.spaceMd
-
-                Text {
-                    Layout.fillWidth: true
-                    text: qsTr("Default ranking mode")
-                    color: Theme.textSecondary
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontBody
-                }
-
-                AppComboBox {
-                    model: SettingsController.rankingModeOptions
-                    currentIndex: Math.max(0, SettingsController.rankingModeOptions.indexOf(
-                                               SettingsController.rankingMode))
-                    Accessible.name: qsTr("Default ranking mode")
-                    onActivated: idx => {
-                        if (idx >= 0 && idx < SettingsController.rankingModeOptions.length) {
-                            SettingsController.setRankingMode(SettingsController.rankingModeOptions[idx]);
-                        }
-                    }
-                }
-            }
-
-            AppCheckBox {
-                text: qsTr("Show filtered streams")
-                checked: SettingsController.showFilteredStreams
-                onToggled: SettingsController.setShowFilteredStreams(checked)
             }
 
             // Catalog customization
