@@ -48,7 +48,6 @@ mod bridge_impl {
         single_instance::{self, InstanceStartup, PrimaryInstance},
         ui::{UiEvent, UiHandle, UiSink},
         ui_state::AppUiState,
-        updater,
     };
     use tokio::{runtime::Runtime, task::JoinHandle};
 
@@ -715,7 +714,6 @@ mod bridge_impl {
             fn stream_show_filtered_changed(&self, show: bool) -> Result<()>;
             fn stream_copy_link(&self, selection_id: &str) -> bool;
             fn stream_copy_magnet(&self, selection_id: &str) -> bool;
-            fn stream_download(&self, selection_id: &str) -> Result<()>;
 
             // Search
             fn search_query_edited(&self, query: &str, generation: u64) -> Result<()>;
@@ -1372,10 +1370,6 @@ mod bridge_impl {
                 .unwrap_or(false)
         }
 
-        fn stream_download(&self, selection_id: &str) -> Result<(), String> {
-            self.with_controllers(|c| c.streams.download_stream(selection_id))
-        }
-
         fn search_query_edited(&self, query: &str, generation: u64) -> Result<(), String> {
             self.with_controllers(|c| c.search.query_edited(query, generation))
         }
@@ -1809,8 +1803,6 @@ mod bridge_impl {
         ));
         ui.emit(UiEvent::Loading(true));
 
-        let (installer_request, _installer_launcher) = updater::installer_handoff();
-
         let runtime_handle = runtime.handle().clone();
         let controllers_for_startup = Arc::clone(&controllers);
         let startup_task = runtime.spawn(async move {
@@ -1823,7 +1815,6 @@ mod bridge_impl {
                 initial_command,
                 commands,
                 media_session,
-                updater_installer_request: installer_request,
             })
             .await
             {

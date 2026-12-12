@@ -11,8 +11,6 @@ stream-server.workspace = true
 core-env = { path = "../core-env" }
 server-connector = { path = "../server-connector" }
 credential-store = { path = "../credential-store" }
-debrid = { path = "../debrid" }
-media-integrations = { path = "../media-integrations" }
 stream-ranking = { path = "../stream-ranking" }
 
 tokio = { workspace = true, features = ["full"] }
@@ -20,10 +18,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 futures.workspace = true
-fluent-bundle.workspace = true
 anyhow.workspace = true
-argon2.workspace = true
-async-trait.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
@@ -31,34 +26,24 @@ tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 tracing-chrome.workspace = true
 url.workspace = true
-unic-langid.workspace = true
-walkdir.workspace = true
 http.workspace = true
 reqwest = { workspace = true, features = ["rustls", "charset", "http2"] }
-rand.workspace = true
 image = { workspace = true, default-features = false, features = ["webp", "png", "jpeg"] }
 moka = { workspace = true, features = ["sync", "future"] }
-notify.workspace = true
 turso = { workspace = true }
 chrono = { workspace = true }
-chacha20poly1305.workspace = true
 crash-handler.workspace = true
 minidumper.workspace = true
 arboard = { version = "3.7", default-features = false }
 hex = "0.4.3"
 open = "5.4.5"
 percent-encoding.workspace = true
-self_update.workspace = true
-zip.workspace = true
-sys-locale.workspace = true
 uuid = { version = "1.29.3", features = ["v4"] }
 discord-rich-presence = { workspace = true }
 dirs.workspace = true
 souvlaki = { workspace = true }
 keepawake = { workspace = true }
-rodio.workspace = true
-mlua = { workspace = true, optional = true }
-hotpath = { version = "0.32.1", default-features = false }
+hotpath = { version = "0.32.1", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
@@ -85,8 +70,7 @@ default = [
     "in-process",
 ]
 in-process = ["core-env/in-process", "server-connector/in-process"]
-plugins = ["dep:mlua"]
-profiling = ["hotpath/hotpath", "hotpath/hotpath-alloc", "hotpath/tokio", "hotpath/reqwest-0-12"]
+profiling = ["dep:hotpath", "hotpath/hotpath", "hotpath/hotpath-alloc", "hotpath/tokio", "hotpath/reqwest-0-12"]
 
 [lints]
 workspace = true

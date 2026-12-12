@@ -420,14 +420,6 @@ bool DetailsController::copyMagnetLink(const QString& streamId) {
     return dispatched && copied;
 }
 
-void DetailsController::downloadStream(const QString& streamId) {
-    if (m_bridge.isNull()) {
-        return;
-    }
-    const QByteArray utf8 = streamId.toUtf8();
-    m_bridge->withActiveSession([&utf8](const auto& session) { session.stream_download(toRustStr(utf8)); });
-}
-
 void DetailsController::handleLoadingChanged(bool loading) {
     if (m_loading == loading) {
         return;

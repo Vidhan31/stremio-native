@@ -457,23 +457,7 @@ pub fn map_interface_language_to_locale(value: &str) -> &'static str {
 /// Returns ordered interface language display names with the host locale promoted first.
 #[must_use]
 pub fn interface_language_options() -> Vec<String> {
-    let preferred_locale = sys_locale::get_locale()
-        .map(|locale| locale.replace('_', "-"))
-        .and_then(|locale| {
-            INTERFACE_LANGUAGES
-                .iter()
-                .find(|language| language.locale.eq_ignore_ascii_case(&locale))
-                .or_else(|| {
-                    let language_code = locale.get(..2)?;
-                    INTERFACE_LANGUAGES.iter().find(|language| {
-                        language
-                            .locale
-                            .get(..2)
-                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(language_code))
-                    })
-                })
-        })
-        .map_or("en-US", |language| language.locale);
+    let preferred_locale = "en-US";
 
     let mut languages = INTERFACE_LANGUAGES.iter().collect::<Vec<_>>();
     languages.sort_by_key(|language| language.name.to_lowercase());

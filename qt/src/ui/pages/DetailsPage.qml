@@ -1097,16 +1097,6 @@ Item {
                                     }
 
                                     AppIconButton {
-                                        iconName: "download"
-                                        iconSize: 13
-                                        buttonSize: 26
-                                        iconColor: Theme.textSecondary
-                                        tooltipText: qsTr("Download stream")
-                                        accessibleName: qsTr("Download %1").arg(streamDelegate.name)
-                                        onClicked: DetailsController.downloadStream(streamDelegate.streamId)
-                                    }
-
-                                    AppIconButton {
                                         iconName: "external-player"
                                         iconSize: 13
                                         buttonSize: 26

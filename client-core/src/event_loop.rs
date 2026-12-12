@@ -140,7 +140,7 @@ async fn activate_secure_settings(ui: &UiHandle, scope_id: &str, generation: u64
     {
         let _ = crate::secure_settings::bind_scope_without_key_fenced(generation, scope_id);
         tracing::warn!(%error, scope_id, "could not load profile credential settings");
-        ui.emit(UiEvent::IntegrationsStatus(format!(
+        ui.emit(UiEvent::CoreError(format!(
             "Could not load this profile's credential settings: {error}"
         )));
     }
@@ -154,86 +154,6 @@ fn spawn_secure_settings_rebind(ui: &UiHandle, scope_id: String) {
     let ui = ui.clone();
     core_env::spawn_on_runtime(async move {
         activate_secure_settings(&ui, &scope_id, generation).await;
-    });
-}
-
-fn schedule_debrid_annotations(
-    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-    playback_selections: Arc<PlaybackSelections>,
-    ui: UiHandle,
-) {
-    let (generation, candidates) = playback_selections.debrid_candidates();
-    if candidates.is_empty() {
-        return;
-    }
-    tokio::spawn(async move {
-        // Prefer the live session identity over a stored-profile read:
-        // the vault read can lag a profile switch, and account-scoped
-        // debrid annotations must not fall back to the guest scope.
-        let live_scope = runtime
-            .model()
-            .ok()
-            .and_then(|model| model.ctx.profile.uid())
-            .map(|uid| crate::profile_scope::scope_for_uid(Some(&uid)));
-        let scope_id = match live_scope {
-            Some(scope_id) => scope_id,
-            None => match crate::profile_scope::active_scope().await {
-                Ok(scope_id) => scope_id,
-                Err(error) => {
-                    tracing::warn!(%error, "could not read the active profile identity for debrid annotations");
-                    return;
-                }
-            },
-        };
-        let Ok(providers) = crate::integrations::enabled_debrid_providers(&scope_id).await else {
-            return;
-        };
-        if providers.is_empty() {
-            return;
-        }
-        let checks = candidates.into_iter().map(|(selection_id, hash)| {
-            let providers = providers.clone();
-            async move {
-                let results = futures::future::join_all(
-                    providers
-                        .iter()
-                        .map(|provider| provider.availability(&hash)),
-                )
-                .await;
-                let available = if results
-                    .iter()
-                    .any(|result| matches!(result, Ok(debrid::DebridAvailability::Cached)))
-                {
-                    Some(stream_ranking::DebridAvailability::Cached)
-                } else if results
-                    .iter()
-                    .any(|result| matches!(result, Ok(debrid::DebridAvailability::Uncached)))
-                {
-                    Some(stream_ranking::DebridAvailability::Uncached)
-                } else {
-                    None
-                };
-                available.map(|available| (selection_id, available))
-            }
-        });
-        let availability = futures::future::join_all(checks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
-        if !playback_selections.apply_debrid_availability(generation, availability) {
-            return;
-        }
-        let Ok(model) = runtime.model() else {
-            return;
-        };
-        let views = playback_selections.rebuild(
-            &model.meta_details,
-            &model.ctx.profile.addons,
-            &model.ctx.content_settings,
-        );
-        drop(model);
-        project_stream_selection_views(&ui, views);
     });
 }
 
@@ -998,11 +918,6 @@ pub fn start_event_loop(
                                 *last = stream_selection_fingerprint;
                             }
                             project_stream_selection_views(&ui, stream_selection_views);
-                            schedule_debrid_annotations(
-                                Arc::clone(&runtime),
-                                Arc::clone(&playback_selections),
-                                ui.clone(),
-                            );
                         }
                         if let Some(loading_count) = detail_stream_loading_count {
                             ui.emit(UiEvent::DetailsStreamLoadingCount(loading_count));
@@ -1382,7 +1297,6 @@ fn handle_core_event(
             // for desktop-side caches and restart the board flow.
             playback_selections.clear();
             community_addons.reset_for_profile_switch();
-            crate::metadata_enrichment::clear();
             crate::models::addons::clear_pending_order();
             models::calendar::clear_sync_state();
             models::board::clear_sync_state();
@@ -1456,11 +1370,6 @@ fn handle_core_event(
                     mode: ranking_mode_str,
                     show_filtered,
                 });
-                // Theme and home layout follow the switched-to profile
-                // (default appearance when it saved no customization).
-                crate::app_session::load_profile_customization_for_scope(&ui, Some(&scope_id))
-                    .await;
-                crate::app_session::refresh_integration_projection(&ui, &scope_id, None).await;
             });
         }
         Event::UserAddonsLocked { addons_locked } => {

@@ -7,7 +7,6 @@ pub mod details;
 pub mod discover;
 pub mod events;
 pub mod library;
-pub mod onboarding;
 pub mod pagination;
 pub mod profiles_manager;
 pub mod search;

@@ -85,7 +85,7 @@ set_target_properties(qt_bridge_cxx qt_bridge PROPERTIES
 )
 
 # Corrosion propagates Rust std native-static-libs, but not native dependencies
-# emitted by workspace build scripts (libtorrent-sys/vcpkg, playback-mpv, rodio/alsa).
+# emitted by workspace build scripts (libtorrent-sys/vcpkg, playback-mpv).
 set(STREMIO_RUST_NATIVE_LIBS "")
 if(UNIX AND NOT APPLE)
     set(_stremio_vcpkg_triplet "$ENV{VCPKGRS_TRIPLET}")
@@ -104,12 +104,8 @@ if(UNIX AND NOT APPLE)
         HINTS "$ENV{STREMIO_MPV_DIR}/lib" "/opt/stremio-mpv/lib"
         REQUIRED
     )
-    find_library(STREMIO_ASOUND_LIBRARY NAMES asound REQUIRED)
 
-    list(APPEND STREMIO_RUST_NATIVE_LIBS
-        "${STREMIO_MPV_LIBRARY}"
-        "${STREMIO_ASOUND_LIBRARY}"
-    )
+    list(APPEND STREMIO_RUST_NATIVE_LIBS "${STREMIO_MPV_LIBRARY}")
 
     if(NOT _stremio_vcpkg_lib_dir STREQUAL "")
         foreach(_vcpkg_lib IN ITEMS

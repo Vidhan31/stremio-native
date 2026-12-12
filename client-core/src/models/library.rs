@@ -179,10 +179,6 @@ impl LibraryController {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        if label == "Local" {
-            tokio::spawn(crate::local_library::project(self.ui.clone()));
-            return;
-        }
         clear_sync_state();
         let rt = Arc::clone(&self.runtime);
         let r_type = type_from_label(label);
@@ -436,21 +432,14 @@ pub fn build_sync<F: LibraryFilter>(
         return ((has_next_page, authenticated), None);
     }
 
-    let active_type = library.selected.as_ref().and_then(|selected| {
-        let is_local = active_type_slot()
-            .lock()
-            .is_ok_and(|t| t.as_str() == "Local");
-        if is_local {
-            None
-        } else {
-            let label = type_label(selected.request.r#type.as_deref()).to_owned();
-            label.clone_into(
-                &mut *active_type_slot()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            Some(label)
-        }
+    let active_type = library.selected.as_ref().map(|selected| {
+        let label = type_label(selected.request.r#type.as_deref()).to_owned();
+        label.clone_into(
+            &mut *active_type_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        label
     });
     let active_sort = library.selected.as_ref().map_or_else(
         || "Last Watched".to_owned(),

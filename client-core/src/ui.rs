@@ -4,7 +4,7 @@
 //! depending on any UI toolkit (Qt/QML, etc.). Frontends implement
 //! [`UiSink`] to marshal events onto their own UI event loop.
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use crate::{
     config::RgbaColor,
@@ -543,33 +543,6 @@ pub struct CloudProfilesSnapshot {
     pub profile_lock_last_activity_ms: i64,
 }
 
-/// Theme / appearance payload emitted by `client-core` customization loaders.
-#[derive(Clone, Debug)]
-pub enum ThemeAppearanceUpdate {
-    Config(Box<crate::config::AppConfig>),
-    Manifest(Box<crate::customization::ThemeManifestV1>),
-}
-
-/// Profile-specific startup config & paths snapshot projected after DB activation.
-#[derive(Clone, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "startup readiness properties are independent frontend protocol flags"
-)]
-pub struct StartupConfigView {
-    pub hardware_acceleration: bool,
-    pub thumbnail_previews: bool,
-    pub tidb_has_api_key: bool,
-    pub tidb_show_intro: bool,
-    pub tidb_show_recap: bool,
-    pub tidb_show_credits: bool,
-    pub tidb_show_preview: bool,
-    pub operations_region: String,
-    pub operations_bandwidth_mbps: String,
-    pub operations_backup_path: String,
-    pub operations_diagnostic_path: String,
-}
-
 /// UI-agnostic player episode selector projection for series playback.
 #[derive(Clone, Debug)]
 pub struct PlayerEpisodeSelectorView {
@@ -665,91 +638,6 @@ pub enum TaskbarButtonState {
     Hidden,
     Playing,
     Paused,
-}
-
-/// UI-agnostic download row view model.
-#[derive(Clone, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "download actions are independent capabilities in the frontend protocol"
-)]
-pub struct DownloadItemView {
-    pub id: String,
-    pub title: String,
-    pub filename: String,
-    pub destination: String,
-    pub status: String,
-    pub progress: f32,
-    pub can_pause: bool,
-    pub can_resume: bool,
-    pub can_play: bool,
-    pub can_cancel: bool,
-    pub can_delete: bool,
-}
-
-/// UI-agnostic Lua plugin action descriptor.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PluginActionView {
-    pub id: String,
-    pub label: String,
-    pub icon: String,
-}
-
-/// UI-agnostic hotkey editor row view model.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HotkeyItemView {
-    pub id: String,
-    pub label: String,
-    pub context: String,
-    pub binding: String,
-}
-
-/// Update status reflected in settings and tray views.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i32)]
-pub enum UpdateSettingsState {
-    Current = 0,
-    Checking = 1,
-    Available = 2,
-    UpToDate = 3,
-    Failed = 4,
-}
-
-/// Action button state for the updater settings control.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i32)]
-pub enum UpdateActionKind {
-    CheckNow = 0,
-    Checking = 1,
-    ViewUpdate = 2,
-    CheckAgain = 3,
-}
-
-/// Status indicator inside the update confirmation dialog.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i32)]
-pub enum UpdateDialogStatus {
-    None = 0,
-    Downloading = 1,
-    OpenReleaseFailed = 2,
-    InstallFailed = 3,
-}
-
-/// Updater settings and tray status snapshot.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UpdateSettingsView {
-    pub state: UpdateSettingsState,
-    pub version: String,
-    pub action: UpdateActionKind,
-    pub enabled: bool,
-}
-
-/// Update release details presented in the update dialog.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct UpdateAvailableView {
-    pub version: String,
-    pub notes_markdown: String,
-    pub can_install: bool,
 }
 
 /// Hover trailer preview state snapshot.
@@ -865,11 +753,6 @@ pub enum UiEvent {
 
     /// System event modal opened or closed.
     EventModalUpdated(Option<EventModalView>),
-    /// Onboarding dialog opened with optional changelog markdown.
-    OnboardingOpen(bool),
-    /// Onboarding changelog markdown fetched from GitHub.
-    OnboardingChangelog(String),
-
     /// Board projection updated.
     BoardSynced(BoardSyncView),
     /// Discover projection updated.
@@ -1053,19 +936,6 @@ pub enum UiEvent {
         ratings: MediaRatings,
     },
 
-    /// Resets enrichment summary when starting enrichment for a new ID.
-    EnrichmentStarted {
-        external_id: String,
-        token: u64,
-    },
-    /// Updates enrichment summary and attribution link if still current.
-    EnrichmentUpdated {
-        external_id: String,
-        summary: String,
-        attribution_url: String,
-        token: u64,
-    },
-
     /// Community addons request started.
     CommunityAddonsLoading,
     /// Community addons page loaded.
@@ -1082,45 +952,6 @@ pub enum UiEvent {
     },
     /// Owner unlocked NSFW addons in community directory.
     CommunityAdultUnlocked,
-
-    /// Downloads list and error/loading flags changed.
-    DownloadsUpdated {
-        profile_id: String,
-        items: Vec<DownloadItemView>,
-        error: Option<String>,
-        loading: bool,
-    },
-    /// Downloads-specific error banner message.
-    DownloadsError(String),
-    /// Requests the frontend/playback host to play a completed local file.
-    PlayLocalFile {
-        path: PathBuf,
-        title: String,
-    },
-
-    /// Local library items and scan status updated.
-    LocalLibraryUpdated {
-        items: Vec<MediaCardView>,
-        status: String,
-    },
-    /// Local library scan status text changed.
-    LocalLibraryScanStatus(String),
-
-    /// Updater settings & tray state changed.
-    UpdateSettingsChanged(UpdateSettingsView),
-    /// Update release details are ready for display.
-    UpdateDialogAvailable(UpdateAvailableView),
-    /// Update installer download/launch started.
-    UpdateDialogInstalling {
-        version: String,
-    },
-    /// Update installation/open-release failed.
-    UpdateDialogError(UpdateDialogStatus),
-    /// Update dialog should close.
-    UpdateDialogClosed,
-
-    /// Registered Lua plugin actions changed.
-    PluginActions(Vec<PluginActionView>),
 
     /// Hover trailer preview metadata changed.
     HoverPreviewMetadata(Box<TrailerPreview>),
@@ -1141,12 +972,6 @@ pub enum UiEvent {
         frame: Option<RgbaImage>,
     },
 
-    /// Profile-specific config values synchronized during startup.
-    StartupConfigLoaded(StartupConfigView),
-    /// Theme colors or manifest changed.
-    ThemeAppearance(ThemeAppearanceUpdate),
-    /// Home layout preset label changed.
-    HomeLayoutPreset(String),
     /// Embedded streaming server URL and online status changed.
     ServerStatus {
         url: String,
@@ -1187,17 +1012,4 @@ pub enum UiEvent {
     ProfileManagerCompleted,
     /// Clears transient UI dialogs and caches immediately on profile switch.
     ProfileSwitchedCleanup,
-
-    /// Configured third-party integrations list and status changed.
-    ConfiguredIntegrationsUpdated {
-        names: Vec<String>,
-        status: String,
-    },
-    /// Integration status message changed.
-    IntegrationsStatus(String),
-    /// Operations status banner and restore confirmation availability changed.
-    OperationsStatus {
-        message: String,
-        restore_ready: bool,
-    },
 }

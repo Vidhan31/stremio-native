@@ -1377,7 +1377,6 @@ pub fn build_sync(
     };
 
     if id_changed {
-        crate::metadata_enrichment::request(ui.clone(), selected_id.to_owned());
         let is_anime = selected_id.starts_with("kitsu:")
             || meta_item.preview.r#type.eq_ignore_ascii_case("anime")
             || meta_item.preview.links.iter().any(|link| {

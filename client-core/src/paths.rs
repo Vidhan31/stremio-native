@@ -16,9 +16,6 @@ pub struct AppPaths {
     streaming_server: PathBuf,
     streaming_server_cache: PathBuf,
     mpv: PathBuf,
-    plugins: PathBuf,
-    updates: PathBuf,
-    downloads: PathBuf,
 }
 
 impl AppPaths {
@@ -31,9 +28,6 @@ impl AppPaths {
             streaming_server: root.join("streaming-server"),
             streaming_server_cache: cache.join("streaming-server"),
             mpv: root.join("mpv"),
-            plugins: root.join("plugins"),
-            updates: root.join("updates"),
-            downloads: root.join("downloads"),
             root,
         }
     }
@@ -60,9 +54,6 @@ impl AppPaths {
             &self.streaming_server.join("localFiles"),
             &self.streaming_server_cache,
             &self.mpv,
-            &self.plugins,
-            &self.updates,
-            &self.downloads,
         ] {
             std::fs::create_dir_all(directory)
                 .with_context(|| format!("failed to create {}", directory.display()))?;
@@ -96,20 +87,6 @@ impl AppPaths {
 
     pub fn mpv(&self) -> &Path {
         &self.mpv
-    }
-
-    #[cfg(any(feature = "plugins", test))]
-    pub fn plugins(&self) -> &Path {
-        &self.plugins
-    }
-
-    #[cfg(any(target_os = "windows", test))]
-    pub fn updates(&self) -> &Path {
-        &self.updates
-    }
-
-    pub fn downloads(&self) -> &Path {
-        &self.downloads
     }
 }
 
@@ -162,9 +139,6 @@ mod tests {
             paths.streaming_server(),
             paths.streaming_server_cache(),
             paths.mpv(),
-            paths.plugins(),
-            paths.updates(),
-            paths.downloads(),
         ];
 
         assert!(
