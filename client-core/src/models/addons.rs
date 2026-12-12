@@ -284,7 +284,6 @@ pub fn project_addon(descriptor: &Descriptor, installation: AddonInstallation) -
             .as_ref()
             .map(Url::to_string)
             .unwrap_or_default(),
-        logo: crate::image_cache::get_poster_image(descriptor.manifest.logo.as_ref()),
         is_installed: matches!(installation, AddonInstallation::Installed),
         transport_url: descriptor.transport_url.to_string(),
         configuration_url: descriptor
@@ -304,9 +303,6 @@ pub fn project_addon(descriptor: &Descriptor, installation: AddonInstallation) -
             .as_ref()
             .map(Url::to_string)
             .unwrap_or_default(),
-        background_image: crate::image_cache::get_poster_image(
-            descriptor.manifest.background.as_ref(),
-        ),
         adult: descriptor.manifest.behavior_hints.adult,
         p2p: descriptor.manifest.behavior_hints.p2p,
         official: descriptor.flags.official,

@@ -6,8 +6,8 @@ use client_core::{
         AddonDetailsSyncView, AddonItemView, BoardSectionView, BoardSyncView, CalendarCellView,
         CalendarMediaItemView, CalendarRowView, CalendarSyncView, ContentSettingsItemView,
         ContentSettingsSyncView, DetailsSyncView, DetailsUserRatingView, DiscoverSyncView,
-        EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView, RgbaImage,
-        SearchResultsSyncView, SearchSuggestionView, StreamLinkView, UiEvent,
+        EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView, SearchResultsSyncView,
+        SearchSuggestionView, StreamLinkView, UiEvent,
     },
     ui_state::AppUiState,
 };
@@ -124,7 +124,6 @@ pub(crate) fn to_discover_sync(view: &DiscoverSyncView) -> ffi::DiscoverSyncData
         selected_addon_installed: view.selected_addon_installed,
         selected_addon_name: view.selected_addon_name.clone(),
         poster_shape: view.poster_shape.clone(),
-        column_count: view.column_count,
         items: view.items.iter().map(to_media_card).collect(),
     }
 }
@@ -136,7 +135,6 @@ pub(crate) fn to_library_sync(view: &LibrarySyncView) -> ffi::LibrarySyncData {
         has_active_type: view.active_type.is_some(),
         active_type: view.active_type.clone().unwrap_or_default(),
         active_sort: view.active_sort.clone(),
-        column_count: view.column_count,
         items: view.items.iter().map(to_media_card).collect(),
     }
 }
@@ -321,22 +319,13 @@ pub(crate) fn to_auth_state(
     email: String,
     avatar_letter: String,
     avatar_url: String,
-    avatar_image: Option<&RgbaImage>,
 ) -> ffi::AuthStateData {
-    let (has_avatar_rgba, avatar_width, avatar_height, avatar_rgba) = match avatar_image {
-        Some(image) => (true, image.width, image.height, image.pixels.to_vec()),
-        None => (false, 0, 0, Vec::new()),
-    };
     ffi::AuthStateData {
         authenticated: presence == AuthPresence::Authenticated,
         guest: presence == AuthPresence::Guest,
         email,
         avatar_letter,
         avatar_url,
-        has_avatar_rgba,
-        avatar_width,
-        avatar_height,
-        avatar_rgba,
     }
 }
 
@@ -439,7 +428,7 @@ pub(crate) fn dispatch_image_fetched(receiver: usize, result: &ffi::ImageResultD
 pub(crate) fn dispatch_initial_state(receiver: usize, active: &ActiveControllers) {
     #[cfg(not(test))]
     {
-        let (auth_snapshot, avatar_image) = active.auth.current_snapshot();
+        let auth_snapshot = active.auth.current_snapshot();
         let presence = if auth_snapshot.authenticated {
             AuthPresence::Authenticated
         } else if active.ui_state.guest_mode() {
@@ -452,7 +441,6 @@ pub(crate) fn dispatch_initial_state(receiver: usize, active: &ActiveControllers
             auth_snapshot.email,
             auth_snapshot.avatar_letter,
             auth_snapshot.avatar_url.unwrap_or_default(),
-            avatar_image.as_ref(),
         );
         ffi::on_auth_updated(receiver, &auth_state);
 
@@ -475,10 +463,10 @@ fn dispatch_auth_event(
         UiEvent::AuthUpdated {
             email,
             avatar_letter,
-            avatar_image,
-            has_avatar_image,
         } => {
-            let avatar_url = if *has_avatar_image && !email.is_empty() {
+            let avatar_url = if email.is_empty() {
+                String::new()
+            } else {
                 let auth = controllers.upgrade().and_then(|controllers| {
                     controllers
                         .lock()
@@ -486,10 +474,8 @@ fn dispatch_auth_event(
                         .as_ref()
                         .map(|c| c.auth.clone())
                 });
-                auth.and_then(|a| a.current_snapshot().0.avatar_url)
+                auth.and_then(|a| a.current_snapshot().avatar_url)
                     .unwrap_or_default()
-            } else {
-                String::new()
             };
             let presence = if !email.is_empty() {
                 AuthPresence::Authenticated
@@ -498,13 +484,7 @@ fn dispatch_auth_event(
             } else {
                 AuthPresence::SignedOut
             };
-            let state = to_auth_state(
-                presence,
-                email.clone(),
-                avatar_letter.clone(),
-                avatar_url,
-                avatar_image.as_ref(),
-            );
+            let state = to_auth_state(presence, email.clone(), avatar_letter.clone(), avatar_url);
             ffi::on_auth_updated(receiver, &state);
             true
         }
@@ -709,7 +689,6 @@ pub(crate) fn dispatch_ui_event(
             UiEvent::Loading(loading) => ffi::on_ui_loading(receiver, *loading),
             UiEvent::ErrorMessage(message) => ffi::on_error_message(receiver, message, false),
             UiEvent::CoreError(message) => ffi::on_error_message(receiver, message, true),
-            UiEvent::ImagesRefreshed(urls) => ffi::on_images_refreshed(receiver, urls),
             UiEvent::ServerStatus { url, status } => ffi::on_server_status(receiver, url, status),
             UiEvent::ProfileSwitchedCleanup => ffi::on_profile_switched_cleanup(receiver),
             UiEvent::SelectTab(tab) => ffi::on_select_tab(receiver, tab.index()),
@@ -799,8 +778,8 @@ mod tests {
             CalendarMediaItemView, CalendarRowView, CalendarSyncView, ContentSettingsItemView,
             ContentSettingsSyncView, DetailsSyncView, DetailsUserRatingView,
             DiscoverFilterOptionView, DiscoverSyncView, EpisodeItemView, LibrarySyncView,
-            MediaCardView, PlayerOpeningView, RgbaImage, SearchResultsSyncView,
-            SearchSuggestionView, StreamLinkView, UiEvent, UiHandle,
+            MediaCardView, PlayerOpeningView, SearchResultsSyncView, SearchSuggestionView,
+            StreamLinkView, UiEvent, UiHandle,
         },
     };
 
@@ -819,7 +798,6 @@ mod tests {
             video_id: "tt01".to_owned(),
             title: "Odyssey".to_owned(),
             poster_url: "https://example.com/p.jpg".to_owned(),
-            poster: None,
             description: "Epic".to_owned(),
             show_checkmark: true,
             show_progress: true,
@@ -906,32 +884,25 @@ mod tests {
     }
 
     #[test]
-    fn converts_auth_state_and_rgba_avatar() {
-        let avatar = RgbaImage::from_rgba8(1, 1, vec![255, 0, 128, 255]);
+    fn converts_auth_state() {
         let state = to_auth_state(
             AuthPresence::Authenticated,
             "user@example.com".to_owned(),
             "U".to_owned(),
             "https://example.com/avatar.png".to_owned(),
-            Some(&avatar),
         );
         assert!(state.authenticated);
         assert!(!state.guest);
-        assert!(state.has_avatar_rgba);
-        assert_eq!(state.avatar_width, 1);
-        assert_eq!(state.avatar_height, 1);
-        assert_eq!(state.avatar_rgba, vec![255, 0, 128, 255]);
+        assert_eq!(state.avatar_url, "https://example.com/avatar.png");
 
         let signed_out = to_auth_state(
             AuthPresence::SignedOut,
             String::new(),
             String::new(),
             String::new(),
-            None,
         );
         assert!(!signed_out.authenticated);
         assert!(!signed_out.guest);
-        assert!(!signed_out.has_avatar_rgba);
     }
 
     #[test]
@@ -1031,7 +1002,6 @@ mod tests {
             selected_addon_installed: true,
             selected_addon_name: "Cinemeta".to_owned(),
             poster_shape: "poster".to_owned(),
-            column_count: 5,
             items: vec![card],
         });
         assert!(discover.has_next_page);
@@ -1054,11 +1024,8 @@ mod tests {
             runtime: "173 min".to_owned(),
             rating: "8.4".to_owned(),
             poster_url: String::new(),
-            poster: None,
             logo_url: String::new(),
-            logo: None,
             background_url: String::new(),
-            background: None,
             has_trailer: true,
             genres: vec!["Action".to_owned()],
             cast: vec!["Cast".to_owned()],
@@ -1078,7 +1045,6 @@ mod tests {
                 title: "Ep 1".to_owned(),
                 released: "2026-01-01".to_owned(),
                 thumbnail_url: String::new(),
-                thumbnail: None,
                 season: 1,
                 episode_num: 1,
                 is_upcoming: false,
@@ -1123,7 +1089,6 @@ mod tests {
             description: "HDR".to_owned(),
             provider: "Addon".to_owned(),
             thumbnail_url: String::new(),
-            thumbnail: None,
             progress: 0.2,
             score: 10,
             score_reasons: vec!["1080p".to_owned()],
@@ -1138,7 +1103,6 @@ mod tests {
             title: "Odyssey".to_owned(),
             release_info: "2026".to_owned(),
             poster_url: String::new(),
-            poster: None,
             query: "odyssey".to_owned(),
             generation: 1,
         });
@@ -1156,7 +1120,6 @@ mod tests {
             stream_name: "1080p".to_owned(),
             is_series: false,
             active_video_id: "tt01".to_owned(),
-            poster: None,
             clear_menus: true,
         });
         assert_eq!(opening.stream_name, "1080p");
@@ -1166,7 +1129,6 @@ mod tests {
             authenticated: true,
             active_type: Some("Movies".to_owned()),
             active_sort: "A–Z".to_owned(),
-            column_count: 6,
             items: vec![sample_card()],
         });
         assert!(library.has_next_page);
@@ -1174,7 +1136,6 @@ mod tests {
         assert!(library.has_active_type);
         assert_eq!(library.active_type, "Movies");
         assert_eq!(library.active_sort, "A–Z");
-        assert_eq!(library.column_count, 6);
         assert_eq!(library.items.len(), 1);
 
         let calendar = to_calendar_sync(&CalendarSyncView {
@@ -1200,7 +1161,6 @@ mod tests {
                             video_id: "tt0944947:1:1".to_owned(),
                             title: "Winter Is Coming".to_owned(),
                             poster_url: "https://example.com/got.jpg".to_owned(),
-                            poster: None,
                         }],
                     },
                 ],
@@ -1224,7 +1184,6 @@ mod tests {
             version: "v.3.0.14".to_owned(),
             description: "The official addon".to_owned(),
             logo_url: "https://example.com/logo.png".to_owned(),
-            logo: None,
             is_installed: true,
             transport_url: "https://v3-cinemeta.strem.io/manifest.json".to_owned(),
             configuration_url: "https://v3-cinemeta.strem.io/configure".to_owned(),
@@ -1236,7 +1195,6 @@ mod tests {
             supports_anime: false,
             supports_tv: false,
             background_url: String::new(),
-            background_image: None,
             adult: false,
             p2p: false,
             official: true,

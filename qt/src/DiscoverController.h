@@ -38,7 +38,6 @@ class DiscoverController final : public QObject {
     Q_PROPERTY(bool selectedAddonInstalled READ selectedAddonInstalled NOTIFY discoverChanged FINAL)
     Q_PROPERTY(QString selectedAddonName READ selectedAddonName NOTIFY discoverChanged FINAL)
     Q_PROPERTY(QString posterShape READ posterShape NOTIFY discoverChanged FINAL)
-    Q_PROPERTY(int columnCount READ columnCount NOTIFY discoverChanged FINAL)
     Q_PROPERTY(stremio::qt::DiscoverFilterModel* extraOptionsModel READ extraOptionsModel CONSTANT FINAL)
     Q_PROPERTY(stremio::qt::MediaCardListModel* itemsModel READ itemsModel CONSTANT FINAL)
 
@@ -62,7 +61,6 @@ public:
     bool selectedAddonInstalled() const;
     QString selectedAddonName() const;
     QString posterShape() const;
-    int columnCount() const;
     DiscoverFilterModel* extraOptionsModel() const;
     MediaCardListModel* itemsModel() const;
 
@@ -108,7 +106,6 @@ private:
     bool m_selectedAddonInstalled = true;
     QString m_selectedAddonName;
     QString m_posterShape = QStringLiteral("poster");
-    int m_columnCount = 5;
 };
 
 } // namespace stremio::qt

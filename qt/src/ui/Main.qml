@@ -89,10 +89,7 @@ T.ApplicationWindow {
 
     Component.onCompleted: {
         BridgeClient.startSession();
-        BridgeClient.setLogicalWidth(window.width);
     }
-
-    onWidthChanged: BridgeClient.setLogicalWidth(window.width)
 
     onClosing: Qt.quit()
 

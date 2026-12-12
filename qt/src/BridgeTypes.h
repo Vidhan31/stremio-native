@@ -42,7 +42,6 @@ struct AuthState {
     QString email;
     QString avatarLetter;
     QString avatarUrl;
-    QImage avatarImage;
 };
 
 struct NavigationSnapshotState {
@@ -118,7 +117,6 @@ struct DiscoverSyncState {
     bool selectedAddonInstalled = false;
     QString selectedAddonName;
     QString posterShape = QStringLiteral("poster");
-    int columnCount = 5;
     QVector<MediaCardEntry> items;
 };
 
@@ -128,7 +126,6 @@ struct LibrarySyncState {
     bool hasActiveType = false;
     QString activeType;
     QString activeSort;
-    int columnCount = 5;
     QVector<MediaCardEntry> items;
 };
 

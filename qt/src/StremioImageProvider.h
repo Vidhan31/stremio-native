@@ -28,7 +28,6 @@ struct ImageRequestRegistry {
     /// decode worker checks this before starting (and delivery erases
     /// entries for ids that were cancelled before any result arrived).
     std::unordered_set<std::uint64_t> cancelled;
-    QImage avatarImage;
     bool detached = false;
     /// Owning bridge, used by responses to forward cancellation to Rust.
     BridgeClient* bridge = nullptr;
@@ -40,7 +39,6 @@ public:
     ~StremioImageProvider() override;
 
     void setBridgeClient(BridgeClient* bridge);
-    void setAvatarImage(const QImage& image);
     void detach();
 
     QQuickImageResponse* requestImageResponse(const QString& id, const QSize& requestedSize) override;

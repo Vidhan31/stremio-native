@@ -253,7 +253,6 @@ pub fn build_local_search_sync(
                     .as_ref()
                     .map(url::Url::to_string)
                     .unwrap_or_default(),
-                poster: crate::image_cache::get_poster_image(item.poster.as_ref()),
                 query: query.to_owned(),
                 generation,
             })

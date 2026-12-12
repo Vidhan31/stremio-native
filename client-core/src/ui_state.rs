@@ -9,7 +9,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -18,7 +18,6 @@ use stremio_core::types::{api::AuthRequest, profile::AuthKey};
 
 #[derive(Debug)]
 pub struct AppUiState {
-    logical_width_bits: AtomicU32,
     continue_watching_mode: AtomicBool,
     pending_continue_watching_entry: AtomicBool,
     addon_details_open: AtomicBool,
@@ -303,7 +302,6 @@ impl AppUiState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            logical_width_bits: AtomicU32::new(1280.0_f32.to_bits()),
             continue_watching_mode: AtomicBool::new(false),
             pending_continue_watching_entry: AtomicBool::new(false),
             addon_details_open: AtomicBool::new(false),
@@ -364,18 +362,6 @@ impl AppUiState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front()
-    }
-
-    pub fn set_logical_width(&self, logical_width: f32) {
-        if logical_width.is_finite() && logical_width > 0.0 {
-            self.logical_width_bits
-                .store(logical_width.to_bits(), Ordering::Release);
-        }
-    }
-
-    #[must_use]
-    pub fn logical_width(&self) -> f32 {
-        f32::from_bits(self.logical_width_bits.load(Ordering::Acquire))
     }
 
     #[expect(

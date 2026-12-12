@@ -11,12 +11,28 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{Semaphore, oneshot};
-use url::Url;
 
-use crate::ui::{RgbaImage, UiEvent, UiHandle};
+/// A decoded RGBA8 image buffer held by the image cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<[u8]>,
+}
 
-type ImageEntry = RgbaImage;
-type RefreshFn = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+impl DecodedImage {
+    /// Creates from raw RGBA8 bytes.
+    #[must_use]
+    pub fn from_rgba8(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            pixels: Arc::from(pixels.into_boxed_slice()),
+        }
+    }
+}
+
+type ImageEntry = DecodedImage;
 type PendingImageWaiters = Mutex<HashMap<String, Vec<oneshot::Sender<Result<ImageEntry, String>>>>>;
 type PendingBytesWaiters = Mutex<HashMap<String, Vec<oneshot::Sender<Result<Arc<[u8]>, String>>>>>;
 
@@ -31,22 +47,13 @@ static IMAGE_CACHE: OnceLock<Cache<String, ImageEntry>> = OnceLock::new();
 static REQUIRED_IMAGE_CACHE: OnceLock<Cache<String, ImageEntry>> = OnceLock::new();
 static COMPRESSED_IMAGE_CACHE: OnceLock<Cache<String, Arc<[u8]>>> = OnceLock::new();
 static PENDING_BYTES_WAITERS: OnceLock<PendingBytesWaiters> = OnceLock::new();
-/// Eager decoded-image fetching for view models. Defaults to `true` so tests
-/// keep working; the Qt bridge disables it so
-/// catalog/search/calendar views never decode posters that Qt will fetch
-/// again itself through `StremioImageProvider`.
-static EAGER_DECODING_ENABLED: AtomicBool = AtomicBool::new(true);
 static DOWNLOAD_STATE: OnceLock<Cache<String, DownloadState>> = OnceLock::new();
 static FETCH_QUEUE: OnceLock<Mutex<FetchQueue>> = OnceLock::new();
 static NETWORK_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static DISK_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static DECODE_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
-static REFRESH_CALLBACK: OnceLock<RefreshFn> = OnceLock::new();
-static UI_HANDLE: OnceLock<Mutex<Option<UiHandle>>> = OnceLock::new();
-static REFRESH_URLS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static PENDING_IMAGE_WAITERS: OnceLock<PendingImageWaiters> = OnceLock::new();
 static READY_CACHE_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static MAINTENANCE_STARTED: AtomicBool = AtomicBool::new(false);
 
 const MEMORY_CAPACITY_BYTES: u64 = 32 * 1024 * 1024;
@@ -78,79 +85,8 @@ struct FetchQueue {
     active_workers: usize,
 }
 
-pub fn set_refresh_callback(f: impl Fn(Vec<String>) + Send + Sync + 'static) {
-    let _ = REFRESH_CALLBACK.set(Arc::new(f));
-}
-
-pub fn set_ui_handle(ui: UiHandle) {
-    let slot = UI_HANDLE.get_or_init(|| Mutex::new(None));
-    *slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ui);
-}
-
-/// Enables or disables eager decoded-image fetching for view models.
-///
-/// When disabled, [`get_poster_image`], [`get_cached_image`],
-/// [`get_cached_image_url`], and [`request_image`] return immediately
-/// without scheduling background fetches, and no `ImagesRefreshed` refresh
-/// is emitted. The explicit async helpers ([`request_image_async`],
-/// [`request_image_bytes_async`]) and [`get_avatar_image`] are unaffected.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "Single toggle flag; call sites read naturally as set_...(true/false)"
-)]
-pub fn set_eager_decoding_enabled(enabled: bool) {
-    EAGER_DECODING_ENABLED.store(enabled, Ordering::Release);
-}
-
-/// Whether view-model eager decoded-image fetching is enabled.
-#[must_use]
-pub fn eager_decoding_enabled() -> bool {
-    EAGER_DECODING_ENABLED.load(Ordering::Acquire)
-}
-
-pub fn get_poster_image(url: Option<&Url>) -> Option<RgbaImage> {
-    if !eager_decoding_enabled() {
-        return None;
-    }
-    url.and_then(|url| get_image(url.as_str(), CacheMissBehavior::FetchOnMiss))
-}
-
-/// Fetches the decoded avatar image, bypassing the eager-decoding toggle.
-///
-/// The Qt frontend renders the avatar from decoded RGBA delivered through
-/// the auth state, so avatar fetching must keep working even while poster
-/// eager decoding is disabled for Qt.
-pub fn get_avatar_image(url: Option<&Url>) -> Option<RgbaImage> {
-    url.and_then(|url| get_image(url.as_str(), CacheMissBehavior::FetchOnMiss))
-}
-
-/// Returns an already-decoded image without initiating I/O.
-#[cfg_attr(feature = "profiling", hotpath::measure)]
-pub fn get_cached_image(url: Option<&Url>) -> Option<RgbaImage> {
-    if !eager_decoding_enabled() {
-        return None;
-    }
-    url.and_then(|url| get_image(url.as_str(), CacheMissBehavior::CachedOnly))
-}
-
-pub fn get_cached_image_url(url: &str) -> Option<RgbaImage> {
-    if url.is_empty() || !eager_decoding_enabled() {
-        None
-    } else {
-        get_image(url, CacheMissBehavior::CachedOnly)
-    }
-}
-
-pub fn request_image(url: &str) {
-    if !url.is_empty() && eager_decoding_enabled() {
-        let _ = get_image(url, CacheMissBehavior::FetchOnMiss);
-    }
-}
-
 /// Loads `url` from the shared decoded/disk cache or fetches it asynchronously.
-pub async fn request_image_async(url: String) -> Result<RgbaImage, String> {
+pub async fn request_image_async(url: String) -> Result<DecodedImage, String> {
     if url.is_empty() {
         return Err("empty image URL".to_owned());
     }
@@ -490,7 +426,7 @@ pub fn decode_bytes_to_rgba(
     bytes: &[u8],
     max_width: u32,
     max_height: u32,
-) -> Result<RgbaImage, String> {
+) -> Result<DecodedImage, String> {
     let cap_width = if max_width == 0 {
         MAX_DECODE_WIDTH
     } else {
@@ -536,7 +472,7 @@ pub fn decode_bytes_to_rgba(
         image
     };
     let rgba = image.into_rgba8();
-    Ok(RgbaImage::from_rgba8(
+    Ok(DecodedImage::from_rgba8(
         rgba.width(),
         rgba.height(),
         rgba.into_raw(),
@@ -552,7 +488,7 @@ pub async fn decode_bytes_to_rgba_async(
     bytes: Arc<[u8]>,
     max_width: u32,
     max_height: u32,
-) -> Result<RgbaImage, String> {
+) -> Result<DecodedImage, String> {
     let permit = Arc::clone(decode_semaphore())
         .acquire_owned()
         .await
@@ -571,7 +507,7 @@ enum CacheMissBehavior {
     CachedOnly,
 }
 
-fn get_image(url: &str, on_miss: CacheMissBehavior) -> Option<RgbaImage> {
+fn get_image(url: &str, on_miss: CacheMissBehavior) -> Option<DecodedImage> {
     if let Some(buffer) = required_image_cache().get(url) {
         crate::performance::counters().record_image_memory_hit();
         return Some(buffer);
@@ -854,7 +790,6 @@ async fn process_fetch(job: FetchJob) {
             image_cache().insert(job.url.clone(), buffer.clone());
             download_state().invalidate(&job.url);
             resolve_pending_waiters(&job.url, &Ok(buffer));
-            notify_ui_refresh(job.url);
         }
         Err(error) => {
             crate::performance::counters().record_image_failure();
@@ -1042,7 +977,7 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
                 decoder
                     .read_image(&mut rgba)
                     .map_err(|error| error.to_string())?;
-                return Ok(RgbaImage::from_rgba8(width, height, rgba));
+                return Ok(DecodedImage::from_rgba8(width, height, rgba));
             }
             // Opaque art — the common case, including lossy WebP/JPEG posters —
             // decodes as RGB. Read it into a tight RGB buffer and widen to RGBA in
@@ -1062,7 +997,7 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
                     dst[..3].copy_from_slice(src);
                     dst[3] = 255;
                 }
-                return Ok(RgbaImage::from_rgba8(width, height, rgba));
+                return Ok(DecodedImage::from_rgba8(width, height, rgba));
             }
             _ => {}
         }
@@ -1079,7 +1014,7 @@ fn decode_image(bytes: &[u8]) -> Result<ImageEntry, String> {
         image
     };
     let rgba = image.into_rgba8();
-    Ok(RgbaImage::from_rgba8(
+    Ok(DecodedImage::from_rgba8(
         rgba.width(),
         rgba.height(),
         rgba.into_raw(),
@@ -1265,76 +1200,6 @@ fn resolve_pending_waiters(url: &str, result: &Result<ImageEntry, String>) {
         for waiter in waiters {
             let _ = waiter.send(result.clone());
         }
-    }
-}
-
-fn notify_ui_refresh(url: String) {
-    if !eager_decoding_enabled() {
-        return;
-    }
-    REFRESH_URLS
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(url);
-
-    if REFRESH_PENDING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-
-    tokio::spawn(async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        dispatch_ui_refresh();
-    });
-}
-
-fn dispatch_ui_refresh() {
-    let urls = drain_refresh_urls();
-    if urls.is_empty() {
-        finish_ui_refresh();
-        return;
-    }
-    let ui = UI_HANDLE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if let Some(ui) = ui {
-        ui.emit(UiEvent::ImagesRefreshed(urls));
-        finish_ui_refresh();
-        return;
-    }
-    if let Some(callback) = REFRESH_CALLBACK.get().cloned() {
-        callback(urls);
-    }
-    finish_ui_refresh();
-}
-
-fn drain_refresh_urls() -> Vec<String> {
-    REFRESH_URLS
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .drain()
-        .collect()
-}
-
-fn finish_ui_refresh() {
-    REFRESH_PENDING.store(false, Ordering::Release);
-    let has_pending_urls = !REFRESH_URLS
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_empty();
-    if has_pending_urls
-        && REFRESH_PENDING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-    {
-        dispatch_ui_refresh();
     }
 }
 
@@ -1697,39 +1562,6 @@ mod tests {
 
         let unscaled = decode_bytes_to_rgba(&webp, 100, 100).expect("decode webp unscaled");
         assert_eq!((unscaled.width, unscaled.height), (8, 4));
-    }
-
-    #[test]
-    fn eager_decoding_disabled_returns_none_without_fetching() {
-        use super::{
-            download_state, eager_decoding_enabled, get_cached_image, get_cached_image_url,
-            get_poster_image, set_eager_decoding_enabled,
-        };
-
-        struct EagerGuard;
-        impl Drop for EagerGuard {
-            fn drop(&mut self) {
-                set_eager_decoding_enabled(true);
-            }
-        }
-
-        let _lock = FETCH_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _eager_guard = EagerGuard;
-
-        set_eager_decoding_enabled(false);
-        assert!(!eager_decoding_enabled());
-
-        let url = url::Url::parse("https://example.com/eager-disabled-poster.jpg")
-            .expect("valid test url");
-        assert!(get_poster_image(Some(&url)).is_none());
-        assert!(get_cached_image(Some(&url)).is_none());
-        assert!(get_cached_image_url(url.as_str()).is_none());
-        assert!(
-            download_state().get(url.as_str()).is_none(),
-            "disabled eager decoding must not schedule a fetch"
-        );
     }
 
     #[test]

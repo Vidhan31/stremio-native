@@ -47,7 +47,7 @@ use crate::{
     config::{self, DEFAULT_HOVER_PREVIEW_DELAY_MS},
     db, deep_link, discord,
     event_loop::{self, HoverPreviewController},
-    image_cache, lock_handler,
+    lock_handler,
     media_session::MediaSession,
     models::{
         self,
@@ -182,7 +182,7 @@ impl StreamActionController {
                 return;
             }
 
-            let Some((title, is_series, active_video_id, poster)) =
+            let Some((title, is_series, active_video_id)) =
                 runtime.model().ok().and_then(|model| {
                     let selected_id = model
                         .meta_details
@@ -206,9 +206,6 @@ impl StreamActionController {
                                 Some(Loadable::Ready(item)) if item.preview.id == id => Some(item),
                                 _ => None,
                             })
-                    });
-                    let poster = meta_item.and_then(|item| {
-                        image_cache::get_poster_image(item.preview.poster.as_ref())
                     });
                     let video_id = selected
                         .stream_request
@@ -249,7 +246,7 @@ impl StreamActionController {
                     } else {
                         detail_title.to_owned()
                     };
-                    Some((title, is_series, video_id, poster))
+                    Some((title, is_series, video_id))
                 })
             else {
                 return;
@@ -260,7 +257,6 @@ impl StreamActionController {
                 stream_name,
                 is_series,
                 active_video_id,
-                poster,
                 clear_menus: true,
             }));
             ui.emit(UiEvent::PlayerFocusAppShortcuts);
@@ -392,10 +388,6 @@ impl StreamActionController {
         let transition = self.navigation.dispatch(NavigationIntent::Forward);
         self.ui.emit(UiEvent::NavigationChanged(transition.after));
         self.ui.emit(UiEvent::DetailsLoading(false));
-    }
-
-    pub fn request_poster(&self, url: &str) {
-        image_cache::request_image(url);
     }
 
     pub fn tab_changed(&self, tab: i32) {
@@ -756,7 +748,6 @@ impl AppSession {
 
         let (runtime, rx) = Runtime::<DesktopEnv, _>::new(model, all_effects, 1000);
         let runtime = Arc::new(runtime);
-        image_cache::set_ui_handle(ui.clone());
 
         let discord_rpc = Arc::new(discord::DiscordRpc::new());
         let playback_selections = Arc::new(PlaybackSelections::default());
@@ -1110,13 +1101,8 @@ pub fn sync_tab_from_model(
         Tab::Discover | Tab::Movies | Tab::Shows | Tab::Anime | Tab::Kids => {
             models::discover::clear_sync_state();
             if let Some(discover) = runtime.model().ok().map(|model| model.discover.clone()) {
-                let (has_next_page, maybe_view) = models::discover::build_sync(
-                    &discover,
-                    runtime,
-                    navigation,
-                    ui,
-                    ui_state.logical_width(),
-                );
+                let (has_next_page, maybe_view) =
+                    models::discover::build_sync(&discover, runtime, navigation, ui);
                 if let Some(view) = maybe_view {
                     ui.emit(UiEvent::DiscoverSynced(view));
                 } else {
@@ -1132,13 +1118,11 @@ pub fn sync_tab_from_model(
                 .ok()
                 .map(|model| (model.library.clone(), model.continue_watching.clone()));
             if let Some((library, continue_watching_library)) = snapshot {
-                let logical_width = ui_state.logical_width();
                 if continue_watching_mode {
                     let ((has_next_page, authenticated), maybe_view) = models::library::build_sync(
                         &continue_watching_library,
                         runtime,
                         models::library::LibraryViewMode::ContinueWatching,
-                        logical_width,
                     );
                     if let Some(view) = maybe_view {
                         ui.emit(UiEvent::LibrarySynced(view));
@@ -1153,7 +1137,6 @@ pub fn sync_tab_from_model(
                         &library,
                         runtime,
                         models::library::LibraryViewMode::FullLibrary,
-                        logical_width,
                     );
                     if let Some(view) = maybe_view {
                         ui.emit(UiEvent::LibrarySynced(view));

@@ -546,20 +546,17 @@ private slots:
         QVERIFY(!auth.guest());
         QVERIFY(!auth.authenticated());
 
-        QImage avatar(2, 2, QImage::Format_RGBA8888);
-        avatar.fill(Qt::magenta);
         emit bridge.authUpdated(stremio::qt::AuthState {
             .authenticated = true,
             .guest = false,
             .email = QStringLiteral("viewer@example.com"),
             .avatarLetter = QStringLiteral("V"),
             .avatarUrl = QStringLiteral("https://example.com/avatar.png"),
-            .avatarImage = avatar,
         });
         QVERIFY(auth.authenticated());
         QCOMPARE(auth.email(), QStringLiteral("viewer@example.com"));
         QCOMPARE(auth.avatarLetter(), QStringLiteral("V"));
-        QVERIFY(auth.avatarSource().startsWith(QStringLiteral("image://stremio/avatar?v=")));
+        QVERIFY(auth.avatarSource().startsWith(QStringLiteral("image://stremio/b64/")));
         QVERIFY(auth.errorMessage().isEmpty());
     }
 
@@ -1340,7 +1337,6 @@ private slots:
         state.hasActiveType = true;
         state.activeType = QStringLiteral("Series");
         state.activeSort = QStringLiteral("Most Watched");
-        state.columnCount = 6;
         state.items = {stremio::qt::MediaCardEntry {
             .mediaId = QStringLiteral("tt0903747"),
             .mediaType = QStringLiteral("series"),
@@ -1360,7 +1356,6 @@ private slots:
         QVERIFY(library.authenticated());
         QCOMPARE(library.activeType(), QStringLiteral("Series"));
         QCOMPARE(library.activeSort(), QStringLiteral("Most Watched"));
-        QCOMPARE(library.columnCount(), 6);
         QCOMPARE(library.itemsModel()->count(), 1);
 
         QSignalSpy libraryChangedSpy(&library, &stremio::qt::LibraryController::libraryChanged);

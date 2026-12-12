@@ -104,9 +104,9 @@ impl AuthController {
         }
     }
 
-    /// Reads the current authentication state and cached avatar image for initial UI sync.
+    /// Reads the current authentication state for initial UI sync.
     #[must_use]
-    pub fn current_snapshot(&self) -> (AuthSnapshot, Option<crate::ui::RgbaImage>) {
+    pub fn current_snapshot(&self) -> AuthSnapshot {
         let (email, avatar_url) = self
             .runtime
             .model()
@@ -126,19 +126,12 @@ impl AuthController {
             .next()
             .map(|ch| ch.to_uppercase().to_string())
             .unwrap_or_default();
-        let avatar_image = avatar_url
-            .as_deref()
-            .and_then(|raw| url::Url::parse(raw).ok())
-            .and_then(|parsed| crate::image_cache::get_avatar_image(Some(&parsed)));
-        (
-            AuthSnapshot {
-                authenticated,
-                email,
-                avatar_letter,
-                avatar_url,
-            },
-            avatar_image,
-        )
+        AuthSnapshot {
+            authenticated,
+            email,
+            avatar_letter,
+            avatar_url,
+        }
     }
 
     pub fn submit_login(&self, email: &str, password: &str) {

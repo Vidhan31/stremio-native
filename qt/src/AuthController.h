@@ -87,7 +87,6 @@ private:
     QString m_avatarSource;
     QString m_errorMessage;
     QString m_dataExportMessage;
-    int m_avatarRevision = 0;
 };
 
 } // namespace stremio::qt

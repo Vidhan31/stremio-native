@@ -35,7 +35,6 @@ void on_show_window(std::size_t receiver);
 void on_error_message(std::size_t receiver, rust::Str message, bool is_core_error);
 void on_server_status(std::size_t receiver, rust::Str url, rust::Str status);
 void on_profile_switched_cleanup(std::size_t receiver);
-void on_images_refreshed(std::size_t receiver, rust::Slice<const rust::String> urls);
 void on_select_tab(std::size_t receiver, std::int32_t tab);
 
 void on_cloud_profiles_updated(std::size_t receiver, const CloudProfilesData& data);

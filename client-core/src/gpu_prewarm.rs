@@ -4,9 +4,8 @@
 //! many seconds. With `advanced-control` enabled and a D3D11 hardware decoder
 //! (`hwdec=d3d11va-copy`), that call synchronously spins up a D3D11 device, and
 //! creating the first device cold-loads the D3D11 runtime and the Intel display
-//! driver — the multi-second freeze seen on cold starts (see
-//! `playback-mpv/src/render.rs` phase timings, where `render_create_ms` is the
-//! whole cost).
+//! driver — the multi-second freeze seen on cold starts (measured phase
+//! timings showed render-context creation was the whole cost).
 //!
 //! This creates a throwaway D3D11 device on a background thread first, so the
 //! runtime and driver are already hot by the time libmpv needs them on the UI

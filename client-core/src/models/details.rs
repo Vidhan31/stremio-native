@@ -1282,7 +1282,6 @@ pub fn build_sync(
         .map(url::Url::as_str)
         .unwrap_or_default()
         .to_owned();
-    let poster = crate::image_cache::get_poster_image(meta_item.preview.poster.as_ref());
     let logo_url = meta_item
         .preview
         .logo
@@ -1290,7 +1289,6 @@ pub fn build_sync(
         .map(url::Url::as_str)
         .unwrap_or_default()
         .to_owned();
-    let logo = crate::image_cache::get_poster_image(meta_item.preview.logo.as_ref());
     let background_ref = meta_item
         .preview
         .background
@@ -1300,7 +1298,6 @@ pub fn build_sync(
         .map(url::Url::as_str)
         .unwrap_or_default()
         .to_owned();
-    let background = crate::image_cache::get_poster_image(background_ref);
     let has_trailer = !meta_item.preview.trailer_streams.is_empty();
     let genres = projected_links(meta_item, &["genre", "genres"]);
     let cast = projected_links(meta_item, &["actor", "actors", "cast"]);
@@ -1322,11 +1319,8 @@ pub fn build_sync(
             runtime,
             rating,
             poster_url,
-            poster,
             logo_url,
-            logo,
             background_url,
-            background,
             has_trailer,
             genres,
             cast,
@@ -1541,8 +1535,6 @@ pub fn build_sync(
                 .thumbnail
                 .as_ref()
                 .and_then(|url_str| url::Url::parse(url_str).ok());
-            let thumb_img = crate::image_cache::get_poster_image(thumb_url.as_ref());
-
             episode_fingerprint.str(&video.id);
             episode_fingerprint.str(&video.title);
             episode_fingerprint.str(&released_str);
@@ -1563,7 +1555,6 @@ pub fn build_sync(
                     .map(url::Url::as_str)
                     .unwrap_or_default()
                     .to_owned(),
-                thumbnail: thumb_img,
                 season: active_season,
                 episode_num: i32::try_from(ep_num).unwrap_or(i32::MAX),
                 is_upcoming,
@@ -1594,11 +1585,8 @@ pub fn build_sync(
         runtime,
         rating,
         poster_url,
-        poster,
         logo_url,
-        logo,
         background_url,
-        background,
         has_trailer,
         genres,
         cast,

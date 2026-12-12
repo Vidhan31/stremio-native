@@ -218,9 +218,6 @@ pub fn build_sync(calendar: &Calendar) -> Option<CalendarSyncView> {
                     .as_ref()
                     .map(url::Url::to_string)
                     .unwrap_or_default(),
-                poster: crate::image_cache::get_poster_image(
-                    content.meta_item.preview.poster.as_ref(),
-                ),
             })
             .collect();
 

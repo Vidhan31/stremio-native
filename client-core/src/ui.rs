@@ -13,35 +13,6 @@ use crate::{
     ratings::MediaRatings,
 };
 
-/// Decoded RGBA8 image buffer shared across caches and UI frontends.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RgbaImage {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Arc<[u8]>,
-}
-
-impl RgbaImage {
-    /// Creates an RGBA8 image from tightly packed `width * height * 4` pixel bytes.
-    #[must_use]
-    pub fn from_rgba8(width: u32, height: u32, pixels: Vec<u8>) -> Self {
-        Self {
-            width,
-            height,
-            pixels: Arc::from(pixels),
-        }
-    }
-
-    /// Returns the total byte length of the pixel buffer (`width * height * 4`).
-    #[must_use]
-    pub fn byte_len(&self) -> usize {
-        usize::try_from(self.width)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(usize::try_from(self.height).unwrap_or(usize::MAX))
-            .saturating_mul(4)
-    }
-}
-
 /// UI-agnostic media card view model shared across board, discover, library, and search.
 #[derive(Clone, Debug)]
 pub struct MediaCardView {
@@ -50,7 +21,6 @@ pub struct MediaCardView {
     pub video_id: String,
     pub title: String,
     pub poster_url: String,
-    pub poster: Option<RgbaImage>,
     pub description: String,
     pub show_checkmark: bool,
     pub show_progress: bool,
@@ -117,7 +87,6 @@ pub struct DiscoverSyncView {
     pub selected_addon_installed: bool,
     pub selected_addon_name: String,
     pub poster_shape: String,
-    pub column_count: usize,
     pub items: Vec<MediaCardView>,
 }
 
@@ -128,7 +97,6 @@ pub struct LibrarySyncView {
     pub authenticated: bool,
     pub active_type: Option<String>,
     pub active_sort: String,
-    pub column_count: usize,
     pub items: Vec<MediaCardView>,
 }
 
@@ -140,7 +108,6 @@ pub struct CalendarMediaItemView {
     pub video_id: String,
     pub title: String,
     pub poster_url: String,
-    pub poster: Option<RgbaImage>,
 }
 
 /// UI-agnostic Calendar day cell view model.
@@ -176,7 +143,6 @@ pub struct SearchSuggestionView {
     pub title: String,
     pub release_info: String,
     pub poster_url: String,
-    pub poster: Option<RgbaImage>,
     pub query: String,
     pub generation: u64,
 }
@@ -201,7 +167,6 @@ pub struct AddonItemView {
     pub version: String,
     pub description: String,
     pub logo_url: String,
-    pub logo: Option<RgbaImage>,
     pub is_installed: bool,
     pub transport_url: String,
     pub configuration_url: String,
@@ -213,7 +178,6 @@ pub struct AddonItemView {
     pub supports_anime: bool,
     pub supports_tv: bool,
     pub background_url: String,
-    pub background_image: Option<RgbaImage>,
     pub adult: bool,
     pub p2p: bool,
     pub official: bool,
@@ -241,7 +205,6 @@ pub struct EpisodeItemView {
     pub title: String,
     pub released: String,
     pub thumbnail_url: String,
-    pub thumbnail: Option<RgbaImage>,
     pub season: i32,
     pub episode_num: i32,
     pub is_upcoming: bool,
@@ -267,11 +230,8 @@ pub struct DetailsSyncView {
     pub runtime: String,
     pub rating: String,
     pub poster_url: String,
-    pub poster: Option<RgbaImage>,
     pub logo_url: String,
-    pub logo: Option<RgbaImage>,
     pub background_url: String,
-    pub background: Option<RgbaImage>,
     pub has_trailer: bool,
     pub genres: Vec<String>,
     pub cast: Vec<String>,
@@ -323,7 +283,6 @@ pub struct StreamLinkView {
     pub description: String,
     pub provider: String,
     pub thumbnail_url: String,
-    pub thumbnail: Option<RgbaImage>,
     pub progress: f32,
     pub score: i32,
     pub score_reasons: Vec<String>,
@@ -466,7 +425,6 @@ pub struct EventModalView {
     pub id: String,
     pub title: String,
     pub message: String,
-    pub artwork: Option<RgbaImage>,
     pub addon_name: String,
     pub addon_manifest_url: String,
     pub external_url: String,
@@ -479,7 +437,6 @@ pub struct PlayerOpeningView {
     pub stream_name: String,
     pub is_series: bool,
     pub active_video_id: String,
-    pub poster: Option<RgbaImage>,
     pub clear_menus: bool,
 }
 
@@ -554,13 +511,11 @@ pub struct PlayerEpisodeSelectorView {
     pub active_video_id: String,
     pub has_next_episode: bool,
     pub next_episode_title: String,
-    pub next_episode_poster: Option<RgbaImage>,
     pub series_name: String,
     pub series_runtime: String,
     pub series_release_year: String,
     pub series_description: String,
     pub series_logo_url: String,
-    pub series_logo: Option<RgbaImage>,
     pub active_season_watched: bool,
 }
 
@@ -726,8 +681,6 @@ pub enum UiEvent {
     CoreError(String),
     /// Requests switching the active UI translation locale.
     SetLocale(String),
-    /// Notifies the UI that decoded images for these URLs are now in cache.
-    ImagesRefreshed(Vec<String>),
 
     /// Navigation snapshot changed.
     NavigationChanged(NavigationSnapshot),
@@ -739,8 +692,6 @@ pub enum UiEvent {
     AuthUpdated {
         email: String,
         avatar_letter: String,
-        avatar_image: Option<RgbaImage>,
-        has_avatar_image: bool,
     },
     /// Auth loading indicator changed.
     AuthLoading(bool),
@@ -958,7 +909,6 @@ pub enum UiEvent {
     /// Hover trailer preview playback state/frame changed.
     HoverPreviewUpdated {
         projection: PreviewProjection,
-        frame: Option<RgbaImage>,
         clear_frame: bool,
     },
     /// Hover preview requested for an item with no trailer metadata.
@@ -969,7 +919,6 @@ pub enum UiEvent {
     /// Timeline thumbnail preview state/frame changed.
     ThumbnailPreviewUpdated {
         projection: ThumbnailProjection,
-        frame: Option<RgbaImage>,
     },
 
     /// Embedded streaming server URL and online status changed.

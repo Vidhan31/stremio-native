@@ -104,10 +104,6 @@ mod bridge_impl {
             email: String,
             avatar_letter: String,
             avatar_url: String,
-            has_avatar_rgba: bool,
-            avatar_width: u32,
-            avatar_height: u32,
-            avatar_rgba: Vec<u8>,
         }
 
         /// Snapshot of the current navigation route stack and back/forward capability.
@@ -195,7 +191,6 @@ mod bridge_impl {
             selected_addon_installed: bool,
             selected_addon_name: String,
             poster_shape: String,
-            column_count: usize,
             items: Vec<MediaCardData>,
         }
 
@@ -207,7 +202,6 @@ mod bridge_impl {
             has_active_type: bool,
             active_type: String,
             active_sort: String,
-            column_count: usize,
             items: Vec<MediaCardData>,
         }
 
@@ -466,7 +460,6 @@ mod bridge_impl {
             fn on_error_message(receiver: usize, message: &str, is_core_error: bool);
             fn on_server_status(receiver: usize, url: &str, status: &str);
             fn on_profile_switched_cleanup(receiver: usize);
-            fn on_images_refreshed(receiver: usize, urls: &[String]);
             fn on_select_tab(receiver: usize, tab: i32);
 
             fn on_cloud_profiles_updated(receiver: usize, data: &CloudProfilesData);
@@ -612,7 +605,6 @@ mod bridge_impl {
             fn select_tab(&self, tab: i32) -> Result<()>;
             fn navigate_back(&self) -> Result<()>;
             fn navigate_forward(&self) -> Result<()>;
-            fn set_logical_width(&self, width: f32);
             fn open_external_url(&self, url: &str) -> Result<()>;
             fn play_clipboard_url(&self) -> Result<()>;
             fn dispatch_focus_sync(&self) -> Result<()>;
@@ -1066,12 +1058,6 @@ mod bridge_impl {
 
         fn navigate_forward(&self) -> Result<(), String> {
             self.with_controllers(|c| c.streams.navigation_forward())
-        }
-
-        fn set_logical_width(&self, width: f32) {
-            if let Some(ui_state) = self.ui_state.as_ref() {
-                ui_state.set_logical_width(width);
-            }
         }
 
         fn open_external_url(&self, url: &str) -> Result<(), String> {
@@ -1748,11 +1734,6 @@ mod bridge_impl {
     }
 
     pub(super) fn start_session(receiver: usize) -> Result<Box<SessionHandle>, String> {
-        // Qt fetches posters/logins itself through StremioImageProvider's
-        // compressed-bytes path; stop client-core from eagerly decoding
-        // RGBA buffers onto every view struct (only the avatar, delivered
-        // through the auth state, still uses decoded images).
-        client_core::image_cache::set_eager_decoding_enabled(false);
         let runtime = build_tokio_runtime()?;
         let PrimaryInstance {
             initial_command,
@@ -1884,30 +1865,6 @@ mod bridge_impl {
             // Unknown payloads fall back to the Rust decoder.
             assert!(!qt_can_decode_bytes(b"not an image", true));
             assert!(!qt_can_decode_bytes(&[], true));
-        }
-
-        #[test]
-        fn set_logical_width_succeeds_before_controllers_initialize() {
-            let ui_state = Arc::new(AppUiState::default());
-            let handle = SessionHandle {
-                runtime: None,
-                startup_task: None,
-                ui_state: Some(Arc::clone(&ui_state)),
-                controllers: Arc::new(Mutex::new(None)),
-                image_tasks: Arc::new(Mutex::new(HashMap::new())),
-            };
-
-            handle.set_logical_width(1320.0);
-            assert!((ui_state.logical_width() - 1320.0).abs() < f32::EPSILON);
-
-            let forwarded = SessionHandle {
-                runtime: None,
-                startup_task: None,
-                ui_state: None,
-                controllers: Arc::new(Mutex::new(None)),
-                image_tasks: Arc::new(Mutex::new(HashMap::new())),
-            };
-            forwarded.set_logical_width(1280.0);
         }
     }
 }

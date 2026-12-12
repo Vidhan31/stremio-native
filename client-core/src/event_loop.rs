@@ -21,7 +21,7 @@ use stremio_core::{
 use crate::{
     app_model::{AppModel, AppModelField, format_rate},
     discord::DiscordRpc,
-    image_cache, models,
+    models,
     navigation::{NavigationController, NavigationIntent, Tab},
     playback::{PlaybackSelections, StreamSelectionView, TrailerPreview},
     ui::{
@@ -74,18 +74,12 @@ pub fn build_stream_selections_event(stream_selection_views: Vec<StreamSelection
         .map(|link| {
             let score_summary = link.score_reasons.join(", ");
             let thumbnail_url = link.thumbnail.clone().unwrap_or_default();
-            let thumbnail = link
-                .thumbnail
-                .as_deref()
-                .and_then(|url_str| url::Url::parse(url_str).ok())
-                .and_then(|url| image_cache::get_poster_image(Some(&url)));
             StreamLinkView {
                 id: link.id,
                 name: link.name,
                 description: link.description,
                 provider: link.provider,
                 thumbnail_url,
-                thumbnail,
                 progress: link.progress,
                 score: link.score,
                 score_reasons: link.score_reasons,
@@ -804,7 +798,7 @@ pub fn start_event_loop(
                         ui.emit(UiEvent::ContentSettingsSynced(view));
                     }
 
-                    if let Some((email, avatar_url)) = auth_update.as_ref() {
+                    if let Some((email, _avatar_url)) = auth_update.as_ref() {
                         if !email.is_empty() {
                             ui_state.set_guest_mode(false);
                             let avatar_letter = email
@@ -813,24 +807,14 @@ pub fn start_event_loop(
                                 .unwrap_or('U')
                                 .to_string()
                                 .to_uppercase();
-                            let parsed_url = avatar_url
-                                .as_deref()
-                                .and_then(|url_str| url::Url::parse(url_str).ok());
-                            let avatar_image = parsed_url
-                                .as_ref()
-                                .and_then(|u| image_cache::get_avatar_image(Some(u)));
                             ui.emit(UiEvent::AuthUpdated {
                                 email: email.clone(),
                                 avatar_letter,
-                                avatar_image,
-                                has_avatar_image: parsed_url.is_some(),
                             });
                         } else if !ui_state.guest_mode() {
                             ui.emit(UiEvent::AuthUpdated {
                                 email: String::new(),
                                 avatar_letter: String::new(),
-                                avatar_image: None,
-                                has_avatar_image: false,
                             });
                         }
                     }
@@ -840,18 +824,16 @@ pub fn start_event_loop(
                             id,
                             title,
                             message,
-                            image_url,
+                            _image_url,
                             addon_name,
                             addon_manifest_url,
                             external_url,
                         )) = event
                         {
-                            let artwork = image_cache::get_poster_image(Some(&image_url));
                             ui.emit(UiEvent::EventModalUpdated(Some(EventModalView {
                                 id,
                                 title,
                                 message,
-                                artwork,
                                 addon_name,
                                 addon_manifest_url,
                                 external_url,
@@ -933,8 +915,6 @@ pub fn start_event_loop(
                     }
 
                     let current_active_tab = navigation.active_tab_index();
-                    let logical_width = ui_state.logical_width();
-
                     if current_active_tab == 0 && board_sync_needed {
                         if let (Some(cw), Some(brd), Some(ads), Some(bucket)) = (
                             &continue_watching_cloned,
@@ -962,13 +942,8 @@ pub fn start_event_loop(
                         }
                     } else if discover_tab && discover_sync_needed {
                         if let Some(disc) = &discover_cloned {
-                            let (has_next_page, maybe_view) = models::discover::build_sync(
-                                disc,
-                                &runtime,
-                                &navigation,
-                                &ui,
-                                logical_width,
-                            );
+                            let (has_next_page, maybe_view) =
+                                models::discover::build_sync(disc, &runtime, &navigation, &ui);
                             if let Some(view) = maybe_view {
                                 ui.emit(UiEvent::DiscoverSynced(view));
                             } else {
@@ -983,7 +958,6 @@ pub fn start_event_loop(
                                         lib,
                                         &runtime,
                                         models::library::LibraryViewMode::ContinueWatching,
-                                        logical_width,
                                     );
                                 if let Some(view) = maybe_view {
                                     ui.emit(UiEvent::LibrarySynced(view));
@@ -1000,7 +974,6 @@ pub fn start_event_loop(
                                     lib,
                                     &runtime,
                                     models::library::LibraryViewMode::FullLibrary,
-                                    logical_width,
                                 );
                             if let Some(view) = maybe_view {
                                 ui.emit(UiEvent::LibrarySynced(view));

@@ -469,7 +469,6 @@ struct BridgeClient::Impl {
     std::size_t callbackToken = 0;
     mutable QMutex sessionMutex;
     std::optional<rust::Box<stremio::bridge::SessionHandle>> session;
-    std::optional<float> pendingLogicalWidth;
 
     std::optional<CloudProfilesState> lastProfiles;
     std::optional<std::tuple<bool, bool, QString>> lastPickerState;
@@ -623,9 +622,6 @@ void BridgeClient::startSession() {
             const QMutexLocker gateLock(&freshGate->imageProviderMutex);
             freshGate->imageProvider = m_imageProvider;
         }
-        if (m_imageProvider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {
-            m_imageProvider->setAvatarImage(m_impl->lastAuth->avatarImage);
-        }
         const auto freshToken = registerCallbackGate(freshGate);
         unregisterCallbackGate(previousToken);
         m_impl->callbackGate = std::move(freshGate);
@@ -637,7 +633,6 @@ void BridgeClient::startSession() {
     try {
         const auto receiverToken = m_impl->callbackToken;
         auto started = stremio::bridge::start_session(receiverToken);
-        const std::optional<float> widthToSync = m_impl->pendingLogicalWidth;
         bool startCancelled = false;
         {
             const QMutexLocker lock(&m_impl->sessionMutex);
@@ -663,9 +658,6 @@ void BridgeClient::startSession() {
             emit loadingChanged();
             emit sessionStateChanged();
             return;
-        }
-        if (widthToSync.has_value()) {
-            withSession([width = *widthToSync](const auto& session) { session.set_logical_width(width); });
         }
     } catch (const std::exception& error) {
         {
@@ -761,11 +753,6 @@ void BridgeClient::syncNow() {
     withActiveSession([](const auto& session) { session.sync_now(); });
 }
 
-void BridgeClient::setLogicalWidth(float width) {
-    m_impl->pendingLogicalWidth = width;
-    withSession([width](const auto& session) { session.set_logical_width(width); });
-}
-
 void BridgeClient::setImageProvider(StremioImageProvider* provider) {
     // Retained on BridgeClient so startSession() can initialize each
     // fresh callback gate with it.
@@ -773,9 +760,6 @@ void BridgeClient::setImageProvider(StremioImageProvider* provider) {
     {
         const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
         m_impl->callbackGate->imageProvider = provider;
-    }
-    if (provider != nullptr && m_impl->lastAuth.has_value() && !m_impl->lastAuth->avatarImage.isNull()) {
-        provider->setAvatarImage(m_impl->lastAuth->avatarImage);
     }
 }
 
@@ -973,9 +957,6 @@ void BridgeClient::handleRustSessionStarted(bool ok, const QString& error) {
     m_sessionShutDown = !ok;
     m_sessionStatus = ok ? QStringLiteral("AppSession ready") : QStringLiteral("AppSession failed");
     m_sessionError = error;
-    if (ok && m_impl->pendingLogicalWidth.has_value()) {
-        withSession([width = *m_impl->pendingLogicalWidth](const auto& session) { session.set_logical_width(width); });
-    }
     emit loadingChanged();
     emit sessionStateChanged();
 }
@@ -1051,14 +1032,6 @@ void BridgeClient::handleRustProfileManagerCompleted() {
 
 void BridgeClient::handleRustAuthUpdated(const AuthState& state) {
     m_impl->lastAuth = state;
-    StremioImageProvider* provider = nullptr;
-    {
-        const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
-        provider = m_impl->callbackGate->imageProvider;
-    }
-    if (provider != nullptr) {
-        provider->setAvatarImage(state.avatarImage);
-    }
     emit authUpdated(state);
 }
 
@@ -1087,14 +1060,6 @@ void BridgeClient::handleRustLoggedOut() {
     // for a later-created controller; the picker also closes itself
     // on the loggedOut signal below.
     m_impl->lastPickerState = std::make_tuple(false, false, QString {});
-    StremioImageProvider* provider = nullptr;
-    {
-        const QMutexLocker lock(&m_impl->callbackGate->imageProviderMutex);
-        provider = m_impl->callbackGate->imageProvider;
-    }
-    if (provider != nullptr) {
-        provider->setAvatarImage({});
-    }
     emit loggedOut();
 }
 
@@ -1339,11 +1304,6 @@ void on_profile_switched_cleanup(std::size_t receiver) {
     stremio::qt::CallbackAccess::onProfileSwitchedCleanup(receiver);
 }
 
-void on_images_refreshed(std::size_t receiver, rust::Slice<const rust::String> urls) {
-    Q_UNUSED(receiver);
-    Q_UNUSED(urls);
-}
-
 void on_select_tab(std::size_t receiver, std::int32_t tab) {
     stremio::qt::CallbackAccess::onSelectTab(receiver, tab);
 }
@@ -1394,18 +1354,6 @@ void on_profile_manager_completed(std::size_t receiver) {
 }
 
 void on_auth_updated(std::size_t receiver, const AuthStateData& state) {
-    QImage avatarImg;
-    if (state.has_avatar_rgba && state.avatar_width > 0 && state.avatar_height > 0) {
-        const std::size_t expectedBytes =
-            static_cast<std::size_t>(state.avatar_width) * static_cast<std::size_t>(state.avatar_height) * 4U;
-        if (state.avatar_rgba.size() >= expectedBytes) {
-            const QImage view(state.avatar_rgba.data(), static_cast<int>(state.avatar_width),
-                              static_cast<int>(state.avatar_height), static_cast<int>(state.avatar_width * 4U),
-                              QImage::Format_RGBA8888);
-            avatarImg = view.copy();
-        }
-    }
-
     stremio::qt::CallbackAccess::onAuthUpdated(receiver,
                                                stremio::qt::AuthState {
                                                    .authenticated = state.authenticated,
@@ -1413,7 +1361,6 @@ void on_auth_updated(std::size_t receiver, const AuthStateData& state) {
                                                    .email = stremio::qt::toQString(state.email),
                                                    .avatarLetter = stremio::qt::toQString(state.avatar_letter),
                                                    .avatarUrl = stremio::qt::toQString(state.avatar_url),
-                                                   .avatarImage = std::move(avatarImg),
                                                });
 }
 
@@ -1496,7 +1443,6 @@ void on_discover_synced(std::size_t receiver, const DiscoverSyncData& data) {
                       .selectedAddonInstalled = data.selected_addon_installed,
                       .selectedAddonName = stremio::qt::toQString(data.selected_addon_name),
                       .posterShape = stremio::qt::toQString(data.poster_shape),
-                      .columnCount = static_cast<int>(data.column_count),
                       .items = stremio::qt::convertMediaCards(data.items),
                   });
 }
@@ -1516,7 +1462,6 @@ void on_library_synced(std::size_t receiver, const LibrarySyncData& data) {
                                                                .hasActiveType = data.has_active_type,
                                                                .activeType = stremio::qt::toQString(data.active_type),
                                                                .activeSort = stremio::qt::toQString(data.active_sort),
-                                                               .columnCount = static_cast<int>(data.column_count),
                                                                .items = stremio::qt::convertMediaCards(data.items),
                                                            });
 }

@@ -70,7 +70,6 @@ public:
     Q_INVOKABLE void playClipboardUrl();
     Q_INVOKABLE void dispatchFocusSync();
     Q_INVOKABLE void syncNow();
-    Q_INVOKABLE void setLogicalWidth(float width);
 
     // Internal C++ collaboration APIs for sibling controllers and providers.
     void setImageProvider(StremioImageProvider* provider);

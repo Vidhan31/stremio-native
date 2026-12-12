@@ -717,10 +717,6 @@ async fn fetch_and_project(
 }
 
 pub fn project_community_addon(addon: CommunityAddon) -> AddonItemView {
-    let logo = addon
-        .logo
-        .as_deref()
-        .and_then(|value| url::Url::parse(value).ok());
     let supports = |kind: &str| {
         addon
             .resource_types
@@ -746,17 +742,12 @@ pub fn project_community_addon(addon: CommunityAddon) -> AddonItemView {
         },
         |recent| format!("↑ {recent} today · ★ {}", addon.stars),
     );
-    let background = addon
-        .background
-        .as_deref()
-        .and_then(|value| url::Url::parse(value).ok());
     AddonItemView {
         id: addon.manifest_url.clone(),
         name: addon.name,
         version: score,
         description: addon.description,
         logo_url: addon.logo.unwrap_or_default(),
-        logo: crate::image_cache::get_poster_image(logo.as_ref()),
         is_installed: false,
         transport_url: addon.manifest_url,
         configuration_url: addon.configuration_url.unwrap_or_default(),
@@ -768,7 +759,6 @@ pub fn project_community_addon(addon: CommunityAddon) -> AddonItemView {
         supports_anime,
         supports_tv,
         background_url: addon.background.unwrap_or_default(),
-        background_image: crate::image_cache::get_poster_image(background.as_ref()),
         adult: addon.adult,
         p2p: addon.p2p,
         official: false,
