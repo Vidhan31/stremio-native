@@ -68,6 +68,11 @@ Item {
                 }
 
                 AppComboBox {
+                    // No QTranslator/.qm catalogs ship with the Qt
+                    // frontend yet, so selecting a language cannot
+                    // retranslate the UI. Keep the picker visible but
+                    // disabled until translations are wired up.
+                    enabled: false
                     model: SettingsController.interfaceLanguageOptions
                     currentIndex: Math.max(0, SettingsController.interfaceLanguageOptions.indexOf(
                                                SettingsController.interfaceLanguage))
@@ -393,6 +398,11 @@ Item {
 
             CatalogCustomizationPane {
                 Layout.fillWidth: true
+                // This page sits in a Flickable whose column grows from
+                // its children's preferred heights, so the pane's
+                // fillHeight ListView needs a bounded preferred height
+                // here or it collapses to zero height.
+                Layout.preferredHeight: 480
             }
         }
     }

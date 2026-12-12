@@ -554,6 +554,7 @@ mod bridge_impl {
                 receiver: usize,
                 data: &StreamingServerConfigData,
             );
+            fn on_torrent_cache_size(receiver: usize, cache_size: &str);
 
             fn on_addons_synced(receiver: usize, data: &AddonsSyncData);
             fn on_addon_details_synced(receiver: usize, data: &AddonDetailsSyncData);

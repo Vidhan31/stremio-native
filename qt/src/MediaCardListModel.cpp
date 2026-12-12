@@ -77,14 +77,22 @@ void MediaCardListModel::setCards(const QVector<MediaCardEntry>& cards) {
     const int previousCount = count();
 
     // Remove rows whose identity left the list, back-to-front so
-    // earlier indices stay valid.
-    QHash<QString, bool> wantedIds;
-    wantedIds.reserve(cards.size());
+    // earlier indices stay valid. Count multiplicities, not just
+    // presence: snapshots may carry repeated IDs (e.g. board catalogs
+    // pass addon items through), and a shrinking snapshot such as
+    // [A, A, B] -> [A, B] must drop the surplus copy instead of
+    // keeping both and stranding an extra row after alignment.
+    QHash<QString, int> wantedCounts;
+    wantedCounts.reserve(cards.size());
     for (const auto& card : cards) {
-        wantedIds.insert(card.mediaId, true);
+        wantedCounts[card.mediaId] += 1;
     }
     for (qsizetype i = m_cards.size() - 1; i >= 0; --i) {
-        if (!wantedIds.contains(m_cards.at(static_cast<int>(i)).mediaId)) {
+        const QString& existingId = m_cards.at(static_cast<int>(i)).mediaId;
+        auto wanted = wantedCounts.find(existingId);
+        if (wanted != wantedCounts.end() && wanted.value() > 0) {
+            wanted.value() -= 1;
+        } else {
             beginRemoveRows(QModelIndex(), static_cast<int>(i), static_cast<int>(i));
             m_cards.removeAt(static_cast<int>(i));
             endRemoveRows();
@@ -126,6 +134,15 @@ void MediaCardListModel::setCards(const QVector<MediaCardEntry>& cards) {
             m_cards.insert(pos, desired);
             endInsertRows();
         }
+    }
+
+    // Alignment consumes at most cards.size() rows; drop any surplus
+    // leftovers from the end so the row count always matches.
+    while (m_cards.size() > cards.size()) {
+        const int last = static_cast<int>(m_cards.size() - 1);
+        beginRemoveRows(QModelIndex(), last, last);
+        m_cards.removeAt(last);
+        endRemoveRows();
     }
 
     if (count() != previousCount) {

@@ -666,6 +666,9 @@ fn dispatch_catalog_and_search_event(receiver: usize, event: &UiEvent) -> bool {
             };
             ffi::on_streaming_server_config_updated(receiver, &data);
         }
+        UiEvent::TorrentCacheSize(cache_size) => {
+            ffi::on_torrent_cache_size(receiver, cache_size);
+        }
         UiEvent::AddonsSynced {
             has_next_page,
             items,

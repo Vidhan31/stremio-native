@@ -7,6 +7,7 @@
 #include "DetailsController.h"
 #include "DiscoverController.h"
 #include "LibraryController.h"
+#include "MediaCardListModel.h"
 #include "NavigationState.h"
 #include "ProfilePickerController.h"
 #include "SearchController.h"
@@ -1588,13 +1589,17 @@ private slots:
         config.pex = true;
         config.lsd = false;
         config.serverVersion = QStringLiteral("2.0.0");
-        config.torrentProfile = QStringLiteral("fast");
+        // Rust sends display labels; the picker expects normalized ids.
+        config.torrentProfile = QStringLiteral("Ultra Fast");
         emit bridge.streamingServerConfigUpdated(config);
         QCOMPARE(settings.cacheSize(), QStringLiteral("10 GB"));
         QVERIFY(settings.seedingEnabled());
         QVERIFY(!settings.dhtEnabled());
         QVERIFY(settings.pexEnabled());
-        QCOMPARE(settings.torrentProfile(), QStringLiteral("fast"));
+        QCOMPARE(settings.torrentProfile(), QStringLiteral("ultrafast"));
+
+        emit bridge.torrentCacheSizeUpdated(QStringLiteral("20 GB"));
+        QCOMPARE(settings.cacheSize(), QStringLiteral("20 GB"));
 
         // Invokables without a live session are safe no-ops and keep
         // the synced state untouched.
@@ -1610,7 +1615,42 @@ private slots:
 
         emit bridge.profileSwitchedCleanup();
         QCOMPARE(settings.interfaceLanguage(), QStringLiteral(""));
-        QVERIFY(settings.interfaceLanguageOptions().isEmpty());
+        // Bootstrap language options and the streaming-server config
+        // are startup snapshots Rust does not re-send on a profile
+        // switch, so they must survive the reset.
+        QCOMPARE(settings.interfaceLanguageOptions().size(), 2);
+        QCOMPARE(settings.cacheSize(), QStringLiteral("20 GB"));
+        QVERIFY(settings.seedingEnabled());
+        QCOMPARE(settings.torrentProfile(), QStringLiteral("ultrafast"));
+        QCOMPARE(settings.serverVersion(), QStringLiteral("2.0.0"));
+    }
+
+    void mediaCardListModelDropsDuplicateWhenSnapshotShrinks() {
+        stremio::qt::MediaCardListModel model;
+
+        const auto makeCard = [](const QString& mediaId, const QString& title) {
+            stremio::qt::MediaCardEntry card;
+            card.mediaId = mediaId;
+            card.title = title;
+            return card;
+        };
+
+        // Board catalogs can repeat an ID; shrinking [A, A, B] to
+        // [A, B] must drop the surplus copy instead of stranding it.
+        model.setCards({makeCard(QStringLiteral("a"), QStringLiteral("A1")),
+                        makeCard(QStringLiteral("a"), QStringLiteral("A2")),
+                        makeCard(QStringLiteral("b"), QStringLiteral("B"))});
+        QCOMPARE(model.count(), 3);
+
+        model.setCards(
+            {makeCard(QStringLiteral("a"), QStringLiteral("A1")), makeCard(QStringLiteral("b"), QStringLiteral("B"))});
+        QCOMPARE(model.count(), 2);
+        QCOMPARE(model.data(model.index(0), stremio::qt::MediaCardListModel::MediaIdRole).toString(),
+                 QStringLiteral("a"));
+        QCOMPARE(model.data(model.index(1), stremio::qt::MediaCardListModel::MediaIdRole).toString(),
+                 QStringLiteral("b"));
+        QCOMPARE(model.data(model.index(1), stremio::qt::MediaCardListModel::TitleRole).toString(),
+                 QStringLiteral("B"));
     }
 
     void managesProfilesAndDataExportControllerState() {

@@ -100,6 +100,7 @@ private:
     void handleSettingsSynced(const SettingsSyncState& state);
     void handleSettingsBootstrapped(const SettingsBootstrapState& state);
     void handleStreamingServerConfigUpdated(const StreamingServerConfigState& state);
+    void handleTorrentCacheSize(const QString& cacheSize);
     void handleProfileReset();
 
     QPointer<BridgeClient> m_bridge;

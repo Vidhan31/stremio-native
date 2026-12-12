@@ -6,6 +6,8 @@
 
 #include <QByteArray>
 
+#include <cmath>
+
 namespace stremio::qt {
 namespace {
 
@@ -27,6 +29,7 @@ SettingsController::SettingsController(BridgeClient* bridge, QObject* parent)
         connect(m_bridge, &BridgeClient::settingsBootstrapped, this, &SettingsController::handleSettingsBootstrapped);
         connect(m_bridge, &BridgeClient::streamingServerConfigUpdated, this,
                 &SettingsController::handleStreamingServerConfigUpdated);
+        connect(m_bridge, &BridgeClient::torrentCacheSizeUpdated, this, &SettingsController::handleTorrentCacheSize);
         connect(m_bridge, &BridgeClient::profileSwitchedCleanup, this, &SettingsController::handleProfileReset);
         connect(m_bridge, &BridgeClient::loggedOut, this, &SettingsController::handleProfileReset);
         m_bridge->replaySettingsState();
@@ -278,7 +281,9 @@ void SettingsController::applyCacheSettings(double gb) {
 void SettingsController::applyCacheSettingsText(const QString& text) {
     bool ok = false;
     const double gb = text.toDouble(&ok);
-    if (ok && gb > 0) {
+    // Zero disables caching in the streaming server, so accept it
+    // alongside positive sizes; reject negative or non-finite input.
+    if (ok && std::isfinite(gb) && gb >= 0) {
         applyCacheSettings(gb);
     }
 }
@@ -311,7 +316,16 @@ void SettingsController::handleStreamingServerConfigUpdated(const StreamingServe
     m_pexEnabled = state.pex;
     m_lsdEnabled = state.lsd;
     m_serverVersion = state.serverVersion;
-    m_torrentProfile = state.torrentProfile;
+    // Rust reports display labels ("Ultra Fast"); the picker options
+    // are normalized ids ("ultrafast"), so map labels onto them.
+    QString torrentProfile = state.torrentProfile.trimmed().toLower();
+    torrentProfile.remove(QLatin1Char(' '));
+    m_torrentProfile = torrentProfile;
+    emit streamingChanged();
+}
+
+void SettingsController::handleTorrentCacheSize(const QString& cacheSize) {
+    m_cacheSize = cacheSize;
     emit streamingChanged();
 }
 
@@ -328,14 +342,10 @@ void SettingsController::handleProfileReset() {
     m_streamingServerUrls.clear();
     m_streamingHttpsEndpoint.clear();
     m_streamingTranscodeProfile.clear();
-    m_interfaceLanguageOptions.clear();
-    m_cacheSize.clear();
-    m_seedingEnabled = false;
-    m_dhtEnabled = false;
-    m_pexEnabled = false;
-    m_lsdEnabled = false;
-    m_serverVersion.clear();
-    m_torrentProfile.clear();
+    // The bootstrap language options and the streaming-server config
+    // are startup/server-global snapshots that are not re-sent on a
+    // profile switch, so keep them instead of blanking the page
+    // until restart.
     emit settingsChanged();
     emit bootstrapChanged();
     emit streamingChanged();

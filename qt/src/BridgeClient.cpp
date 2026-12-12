@@ -416,6 +416,10 @@ struct CallbackAccess {
                        [state](BridgeClient* client) { client->handleRustStreamingServerConfigUpdated(state); });
     }
 
+    static void onTorrentCacheSize(std::size_t receiver, const QString& cacheSize) {
+        postToReceiver(receiver, [cacheSize](BridgeClient* client) { client->handleRustTorrentCacheSize(cacheSize); });
+    }
+
     static void onAddonsSynced(std::size_t receiver, const AddonsSyncState& state) {
         postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustAddonsSynced(state); });
     }
@@ -1022,8 +1026,10 @@ void BridgeClient::handleRustProfileSwitchedCleanup() {
     m_impl->lastContentSettings.reset();
     m_impl->lastContentSettingsError.clear();
     m_impl->lastSettings.reset();
-    m_impl->lastSettingsBootstrap.reset();
-    m_impl->lastStreamingServerConfig.reset();
+    // lastSettingsBootstrap and lastStreamingServerConfig are
+    // startup/server-global snapshots that Rust does not re-send on
+    // a profile switch; keep their caches so later-created
+    // controllers can still replay them.
     emit profileSwitchedCleanup();
 }
 
@@ -1079,8 +1085,9 @@ void BridgeClient::handleRustLoggedOut() {
     m_impl->lastContentSettings.reset();
     m_impl->lastContentSettingsError.clear();
     m_impl->lastSettings.reset();
-    m_impl->lastSettingsBootstrap.reset();
-    m_impl->lastStreamingServerConfig.reset();
+    // Startup snapshots (bootstrap options, streaming-server config)
+    // are account-independent and are not re-sent after logout, so
+    // keep their caches like the profile-switch cleanup does.
     m_impl->lastAuth = AuthState {};
     // A cloud picker left open across logout must not replay as open
     // for a later-created controller; the picker also closes itself
@@ -1251,6 +1258,13 @@ void BridgeClient::handleRustSettingsBootstrapped(const SettingsBootstrapState& 
 void BridgeClient::handleRustStreamingServerConfigUpdated(const StreamingServerConfigState& state) {
     m_impl->lastStreamingServerConfig = state;
     emit streamingServerConfigUpdated(state);
+}
+
+void BridgeClient::handleRustTorrentCacheSize(const QString& cacheSize) {
+    if (m_impl->lastStreamingServerConfig.has_value()) {
+        m_impl->lastStreamingServerConfig->cacheSize = cacheSize;
+    }
+    emit torrentCacheSizeUpdated(cacheSize);
 }
 
 void BridgeClient::handleRustAddonsSynced(const AddonsSyncState& state) {
@@ -1793,6 +1807,10 @@ void on_streaming_server_config_updated(std::size_t receiver, const StreamingSer
                       .serverVersion = stremio::qt::toQString(data.server_version),
                       .torrentProfile = stremio::qt::toQString(data.torrent_profile),
                   });
+}
+
+void on_torrent_cache_size(std::size_t receiver, rust::Str cache_size) {
+    stremio::qt::CallbackAccess::onTorrentCacheSize(receiver, stremio::qt::toQString(cache_size));
 }
 
 void on_addons_synced(std::size_t receiver, const AddonsSyncData& data) {
