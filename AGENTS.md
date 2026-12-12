@@ -12,3 +12,5 @@
 - Follow the `stremio-build` skill for all builds, checks, and tests.
 - Prefer `QtQuick.Templates` over `QtQuick.Controls`.
 - Runtime logs are written to `~/.local/share/stremio-native/logs/stremio.log` on Linux.
+- Video player integration is not a priority right now. It's for the last.
+- We don't have any users so don't worry about backward compatibility with respect to our app. Compatibility with upstream is still required.
