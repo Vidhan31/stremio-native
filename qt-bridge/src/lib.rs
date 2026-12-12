@@ -37,11 +37,17 @@ mod bridge_impl {
         community_addons::CommunityAddonsController,
         media_session::MediaSession,
         models::{
-            addons::AddonsController, auth::AuthController, board::BoardController,
-            calendar::CalendarController, content_settings::ContentSettingsController,
-            details::DetailsController, discover::DiscoverController, library::LibraryController,
-            profiles_manager::ProfilesManagerController, search::SearchController,
-            settings::SettingsController,
+            addons::AddonsController,
+            auth::AuthController,
+            board::BoardController,
+            calendar::CalendarController,
+            content_settings::ContentSettingsController,
+            details::DetailsController,
+            discover::DiscoverController,
+            library::LibraryController,
+            profiles_manager::ProfilesManagerController,
+            search::SearchController,
+            settings::{SettingsBootstrapView, SettingsController},
         },
         navigation::NavigationController,
         paths,
@@ -318,6 +324,42 @@ mod bridge_impl {
             filtered: bool,
         }
 
+        /// Synced profile + streaming-server settings for the settings page.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct SettingsSyncData {
+            interface_language: String,
+            subtitles_language: String,
+            audio_language: String,
+            hardware_acceleration: bool,
+            binge_watching: bool,
+            discord_rpc_enabled: bool,
+            hide_spoilers: bool,
+            gamepad_support: bool,
+            trakt_authenticated: bool,
+            streaming_server_urls: Vec<String>,
+            streaming_https_endpoint: String,
+            streaming_transcode_profile: String,
+        }
+
+        /// Streaming-server runtime configuration snapshot.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct StreamingServerConfigData {
+            cache_size: String,
+            seeding: bool,
+            dht: bool,
+            pex: bool,
+            lsd: bool,
+            server_version: String,
+            torrent_profile: String,
+        }
+
+        /// Startup settings snapshot sent before the first sync lands.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct SettingsBootstrapData {
+            interface_language_options: Vec<String>,
+            thumbnail_previews_enabled: bool,
+        }
+
         /// Player opening banner metadata.
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct PlayerOpeningData {
@@ -507,6 +549,12 @@ mod bridge_impl {
 
             fn on_content_settings_synced(receiver: usize, data: &BridgeContentSettingsSync);
             fn on_content_settings_sync_error(receiver: usize, message: &str);
+            fn on_settings_synced(receiver: usize, data: &SettingsSyncData);
+            fn on_settings_bootstrapped(receiver: usize, data: &SettingsBootstrapData);
+            fn on_streaming_server_config_updated(
+                receiver: usize,
+                data: &StreamingServerConfigData,
+            );
 
             fn on_addons_synced(receiver: usize, data: &AddonsSyncData);
             fn on_addon_details_synced(receiver: usize, data: &AddonDetailsSyncData);
@@ -597,6 +645,27 @@ mod bridge_impl {
             fn dispatch_focus_sync(&self) -> Result<()>;
             fn sync_now(&self) -> Result<()>;
             fn export_account_data(&self) -> Result<()>;
+            fn settings_change_interface_language(&self, lang: &str) -> Result<()>;
+            fn settings_change_subtitles_language(&self, lang: &str) -> Result<()>;
+            fn settings_change_audio_language(&self, lang: &str) -> Result<()>;
+            fn settings_change_torrent_profile(&self, profile: &str) -> Result<()>;
+            fn settings_change_hardware_acceleration(&self, enabled: bool) -> Result<()>;
+            fn settings_change_thumbnail_previews(&self, enabled: bool) -> Result<()>;
+            fn settings_change_binge_watching(&self, enabled: bool) -> Result<()>;
+            fn settings_change_discord_rpc_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_change_hide_spoilers(&self, enabled: bool) -> Result<()>;
+            fn settings_change_gamepad_support(&self, enabled: bool) -> Result<()>;
+            fn settings_clear_search_history(&self) -> Result<()>;
+            fn settings_toggle_trakt(&self) -> Result<()>;
+            fn settings_add_streaming_server_url(&self, value: &str) -> Result<()>;
+            fn settings_delete_streaming_server_url(&self, value: &str) -> Result<()>;
+            fn settings_change_streaming_https_endpoint(&self, value: &str) -> Result<()>;
+            fn settings_change_streaming_transcode_profile(&self, value: &str) -> Result<()>;
+            fn settings_change_seeding_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_change_dht_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_change_pex_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_change_lsd_enabled(&self, enabled: bool) -> Result<()>;
+            fn settings_apply_cache_settings(&self, gb: f32) -> Result<()>;
 
             // Authentication
             fn auth_submit_login(&self, email: &str, password: &str) -> Result<()>;
@@ -772,6 +841,7 @@ mod bridge_impl {
         pub(crate) details: DetailsController,
         pub(crate) search: SearchController,
         pub(crate) settings: SettingsController,
+        pub(crate) settings_bootstrap: SettingsBootstrapView,
         pub(crate) profiles: ProfilesManagerController,
         pub(crate) streams: StreamActionController,
         pub(crate) window: WindowController,
@@ -795,6 +865,7 @@ mod bridge_impl {
                 details: session.details.clone(),
                 search: session.search.clone(),
                 settings: session.settings.clone(),
+                settings_bootstrap: session.settings_bootstrap.clone(),
                 profiles: session.profiles.clone(),
                 streams: session.streams.clone(),
                 window: session.window.clone(),
@@ -1064,6 +1135,90 @@ mod bridge_impl {
 
         fn export_account_data(&self) -> Result<(), String> {
             self.with_controllers(|c| c.settings.export_data())
+        }
+
+        fn settings_change_interface_language(&self, lang: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_interface_language(lang))
+        }
+
+        fn settings_change_subtitles_language(&self, lang: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_subtitles_language(lang))
+        }
+
+        fn settings_change_audio_language(&self, lang: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_audio_language(lang))
+        }
+
+        fn settings_change_torrent_profile(&self, profile: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_torrent_profile(profile))
+        }
+
+        fn settings_change_hardware_acceleration(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_hardware_acceleration(enabled))
+        }
+
+        fn settings_change_thumbnail_previews(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_thumbnail_previews(enabled))
+        }
+
+        fn settings_change_binge_watching(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_binge_watching(enabled))
+        }
+
+        fn settings_change_discord_rpc_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_discord_rpc_enabled(enabled))
+        }
+
+        fn settings_change_hide_spoilers(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_hide_spoilers(enabled))
+        }
+
+        fn settings_change_gamepad_support(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_gamepad_support(enabled))
+        }
+
+        fn settings_clear_search_history(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.clear_search_history())
+        }
+
+        fn settings_toggle_trakt(&self) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.toggle_trakt())
+        }
+
+        fn settings_add_streaming_server_url(&self, value: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.add_streaming_server_url(value))
+        }
+
+        fn settings_delete_streaming_server_url(&self, value: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.delete_streaming_server_url(value))
+        }
+
+        fn settings_change_streaming_https_endpoint(&self, value: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_streaming_https_endpoint(value))
+        }
+
+        fn settings_change_streaming_transcode_profile(&self, value: &str) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_streaming_transcode_profile(value))
+        }
+
+        fn settings_change_seeding_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_seeding_enabled(enabled))
+        }
+
+        fn settings_change_dht_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_dht_enabled(enabled))
+        }
+
+        fn settings_change_pex_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_pex_enabled(enabled))
+        }
+
+        fn settings_change_lsd_enabled(&self, enabled: bool) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.change_lsd_enabled(enabled))
+        }
+
+        fn settings_apply_cache_settings(&self, gb: f32) -> Result<(), String> {
+            self.with_controllers(|c| c.settings.apply_cache_settings(gb))
         }
 
         fn auth_submit_login(&self, email: &str, password: &str) -> Result<(), String> {

@@ -38,21 +38,12 @@ T.ApplicationWindow {
                                           !== NavigationState.LibraryTab && NavigationState.activeTab
                                           !== NavigationState.AddonsTab && NavigationState.activeTab
                                           !== NavigationState.CalendarTab && NavigationState.activeTab
-                                          !== NavigationState.SearchTab
+                                          !== NavigationState.SearchTab && NavigationState.activeTab
+                                          !== NavigationState.SettingsTab
 
-    readonly property string unportedTabTitle: {
-        if (NavigationState.activeTab === NavigationState.SettingsTab) {
-            return qsTr("Settings");
-        }
-        return qsTr("Coming Soon");
-    }
+    readonly property string unportedTabTitle: qsTr("Coming Soon")
 
-    readonly property string unportedTabIcon: {
-        if (NavigationState.activeTab === NavigationState.SettingsTab) {
-            return "settings-outline";
-        }
-        return "discover-outline";
-    }
+    readonly property string unportedTabIcon: "discover-outline"
 
     width: 1280
     height: 800
@@ -199,6 +190,12 @@ T.ApplicationWindow {
                 SearchPage {
                     anchors.fill: parent
                     visible: !window.inDetailsRoute && NavigationState.activeTab === NavigationState.SearchTab
+                }
+
+                SettingsPage {
+                    anchors.fill: parent
+                    visible: window.workspaceActive && !window.inDetailsRoute && NavigationState.activeTab
+                             === NavigationState.SettingsTab
                 }
 
                 PlaceholderTabPage {

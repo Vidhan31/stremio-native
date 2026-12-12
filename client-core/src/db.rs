@@ -644,14 +644,36 @@ pub async fn close_and_checkpoint_db() -> anyhow::Result<()> {
 
     let mut checkpoint_error: Option<anyhow::Error> = None;
     if let Some(conn) = connection {
+        // Close the core-env connection first: its open read snapshot
+        // otherwise makes the checkpoint report busy even though
+        // this process is already stopping.
+        core_env::shutdown_database().await;
         tracing::info!("checkpointing the database WAL before shutdown");
-        match tokio::time::timeout(SHUTDOWN_CHECKPOINT_TIMEOUT, checkpoint_wal(&conn)).await {
-            Ok(Ok((0, log_frames, checkpointed_frames))) => tracing::info!(
+        let mut last_busy: Option<(i64, i64, i64)> = None;
+        let checkpoint_result = tokio::time::timeout(SHUTDOWN_CHECKPOINT_TIMEOUT, async {
+            loop {
+                let status = checkpoint_wal(&conn).await?;
+                if status.0 == 0 {
+                    return Ok::<_, anyhow::Error>(status);
+                }
+                last_busy = Some(status);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        match checkpoint_result {
+            Ok(Ok((_, log_frames, checkpointed_frames))) => tracing::info!(
                 log_frames,
                 checkpointed_frames,
                 "database WAL checkpoint completed"
             ),
-            Ok(Ok((busy, log_frames, checkpointed_frames))) => {
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "database WAL checkpoint failed during shutdown");
+                checkpoint_error =
+                    Some(error.context("database WAL checkpoint failed during shutdown"));
+            }
+            Err(_) => {
+                let (busy, log_frames, checkpointed_frames) = last_busy.unwrap_or((1, 0, 0));
                 tracing::warn!(
                     busy,
                     log_frames,
@@ -662,26 +684,11 @@ pub async fn close_and_checkpoint_db() -> anyhow::Result<()> {
                     "database WAL checkpoint remained busy during shutdown ({busy} busy, {checkpointed_frames}/{log_frames} frames)"
                 ));
             }
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "database WAL checkpoint failed during shutdown");
-                checkpoint_error =
-                    Some(error.context("database WAL checkpoint failed during shutdown"));
-            }
-            Err(_) => {
-                tracing::warn!(
-                    timeout_ms = SHUTDOWN_CHECKPOINT_TIMEOUT.as_millis(),
-                    "database WAL checkpoint timed out during shutdown"
-                );
-                checkpoint_error = Some(anyhow::anyhow!(
-                    "database WAL checkpoint timed out after {} ms",
-                    SHUTDOWN_CHECKPOINT_TIMEOUT.as_millis()
-                ));
-            }
         }
         drop(conn);
+    } else {
+        core_env::shutdown_database().await;
     }
-
-    core_env::shutdown_database().await;
     if let Some(database) = DB.get().and_then(|slot| lock_slot(slot).take()) {
         drop(database);
     }

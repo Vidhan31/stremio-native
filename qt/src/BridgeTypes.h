@@ -220,6 +220,36 @@ struct StreamEntry {
     bool filtered = false;
 };
 
+struct SettingsSyncState {
+    QString interfaceLanguage;
+    QString subtitlesLanguage;
+    QString audioLanguage;
+    bool hardwareAcceleration = false;
+    bool bingeWatching = false;
+    bool discordRpcEnabled = false;
+    bool hideSpoilers = false;
+    bool gamepadSupport = false;
+    bool traktAuthenticated = false;
+    QStringList streamingServerUrls;
+    QString streamingHttpsEndpoint;
+    QString streamingTranscodeProfile;
+};
+
+struct StreamingServerConfigState {
+    QString cacheSize;
+    bool seeding = false;
+    bool dht = false;
+    bool pex = false;
+    bool lsd = false;
+    QString serverVersion;
+    QString torrentProfile;
+};
+
+struct SettingsBootstrapState {
+    QStringList interfaceLanguageOptions;
+    bool thumbnailPreviewsEnabled = false;
+};
+
 struct PlayerOpeningEntry {
     QString title;
     QString streamName;

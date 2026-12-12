@@ -403,6 +403,19 @@ struct CallbackAccess {
                        [message](BridgeClient* client) { client->handleRustContentSettingsSyncError(message); });
     }
 
+    static void onSettingsSynced(std::size_t receiver, const SettingsSyncState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustSettingsSynced(state); });
+    }
+
+    static void onSettingsBootstrapped(std::size_t receiver, const SettingsBootstrapState& state) {
+        postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustSettingsBootstrapped(state); });
+    }
+
+    static void onStreamingServerConfigUpdated(std::size_t receiver, const StreamingServerConfigState& state) {
+        postToReceiver(receiver,
+                       [state](BridgeClient* client) { client->handleRustStreamingServerConfigUpdated(state); });
+    }
+
     static void onAddonsSynced(std::size_t receiver, const AddonsSyncState& state) {
         postToReceiver(receiver, [state](BridgeClient* client) { client->handleRustAddonsSynced(state); });
     }
@@ -482,6 +495,9 @@ struct BridgeClient::Impl {
     std::optional<AddonDetailsSyncState> lastAddonDetails;
     std::optional<ContentSettingsSyncState> lastContentSettings;
     QString lastContentSettingsError;
+    std::optional<SettingsSyncState> lastSettings;
+    std::optional<SettingsBootstrapState> lastSettingsBootstrap;
+    std::optional<StreamingServerConfigState> lastStreamingServerConfig;
 };
 
 BridgeClient::BridgeClient(QObject* parent)
@@ -930,6 +946,18 @@ void BridgeClient::replayContentSettingsState() const {
     }
 }
 
+void BridgeClient::replaySettingsState() const {
+    if (m_impl->lastSettingsBootstrap.has_value()) {
+        emit const_cast<BridgeClient*>(this)->settingsBootstrapped(*m_impl->lastSettingsBootstrap);
+    }
+    if (m_impl->lastSettings.has_value()) {
+        emit const_cast<BridgeClient*>(this)->settingsSynced(*m_impl->lastSettings);
+    }
+    if (m_impl->lastStreamingServerConfig.has_value()) {
+        emit const_cast<BridgeClient*>(this)->streamingServerConfigUpdated(*m_impl->lastStreamingServerConfig);
+    }
+}
+
 void BridgeClient::handleRustLoading(bool loading) {
     m_loading = loading;
     if (auto* app = QCoreApplication::instance()) {
@@ -993,6 +1021,9 @@ void BridgeClient::handleRustProfileSwitchedCleanup() {
     m_impl->lastSearchResults.reset();
     m_impl->lastContentSettings.reset();
     m_impl->lastContentSettingsError.clear();
+    m_impl->lastSettings.reset();
+    m_impl->lastSettingsBootstrap.reset();
+    m_impl->lastStreamingServerConfig.reset();
     emit profileSwitchedCleanup();
 }
 
@@ -1047,6 +1078,9 @@ void BridgeClient::handleRustLoggedOut() {
     m_impl->lastDetailsUserRating.reset();
     m_impl->lastContentSettings.reset();
     m_impl->lastContentSettingsError.clear();
+    m_impl->lastSettings.reset();
+    m_impl->lastSettingsBootstrap.reset();
+    m_impl->lastStreamingServerConfig.reset();
     m_impl->lastAuth = AuthState {};
     // A cloud picker left open across logout must not replay as open
     // for a later-created controller; the picker also closes itself
@@ -1202,6 +1236,21 @@ void BridgeClient::handleRustContentSettingsSynced(const ContentSettingsSyncStat
 void BridgeClient::handleRustContentSettingsSyncError(const QString& message) {
     m_impl->lastContentSettingsError = message;
     emit contentSettingsSyncError(message);
+}
+
+void BridgeClient::handleRustSettingsSynced(const SettingsSyncState& state) {
+    m_impl->lastSettings = state;
+    emit settingsSynced(state);
+}
+
+void BridgeClient::handleRustSettingsBootstrapped(const SettingsBootstrapState& state) {
+    m_impl->lastSettingsBootstrap = state;
+    emit settingsBootstrapped(state);
+}
+
+void BridgeClient::handleRustStreamingServerConfigUpdated(const StreamingServerConfigState& state) {
+    m_impl->lastStreamingServerConfig = state;
+    emit streamingServerConfigUpdated(state);
 }
 
 void BridgeClient::handleRustAddonsSynced(const AddonsSyncState& state) {
@@ -1706,6 +1755,45 @@ void on_content_settings_synced(std::size_t receiver, const BridgeContentSetting
 
 void on_content_settings_sync_error(std::size_t receiver, rust::Str message) {
     stremio::qt::CallbackAccess::onContentSettingsSyncError(receiver, stremio::qt::toQString(message));
+}
+
+void on_settings_synced(std::size_t receiver, const SettingsSyncData& data) {
+    stremio::qt::CallbackAccess::onSettingsSynced(
+        receiver, stremio::qt::SettingsSyncState {
+                      .interfaceLanguage = stremio::qt::toQString(data.interface_language),
+                      .subtitlesLanguage = stremio::qt::toQString(data.subtitles_language),
+                      .audioLanguage = stremio::qt::toQString(data.audio_language),
+                      .hardwareAcceleration = data.hardware_acceleration,
+                      .bingeWatching = data.binge_watching,
+                      .discordRpcEnabled = data.discord_rpc_enabled,
+                      .hideSpoilers = data.hide_spoilers,
+                      .gamepadSupport = data.gamepad_support,
+                      .traktAuthenticated = data.trakt_authenticated,
+                      .streamingServerUrls = stremio::qt::toStringList(data.streaming_server_urls),
+                      .streamingHttpsEndpoint = stremio::qt::toQString(data.streaming_https_endpoint),
+                      .streamingTranscodeProfile = stremio::qt::toQString(data.streaming_transcode_profile),
+                  });
+}
+
+void on_settings_bootstrapped(std::size_t receiver, const SettingsBootstrapData& data) {
+    stremio::qt::CallbackAccess::onSettingsBootstrapped(
+        receiver, stremio::qt::SettingsBootstrapState {
+                      .interfaceLanguageOptions = stremio::qt::toStringList(data.interface_language_options),
+                      .thumbnailPreviewsEnabled = data.thumbnail_previews_enabled,
+                  });
+}
+
+void on_streaming_server_config_updated(std::size_t receiver, const StreamingServerConfigData& data) {
+    stremio::qt::CallbackAccess::onStreamingServerConfigUpdated(
+        receiver, stremio::qt::StreamingServerConfigState {
+                      .cacheSize = stremio::qt::toQString(data.cache_size),
+                      .seeding = data.seeding,
+                      .dht = data.dht,
+                      .pex = data.pex,
+                      .lsd = data.lsd,
+                      .serverVersion = stremio::qt::toQString(data.server_version),
+                      .torrentProfile = stremio::qt::toQString(data.torrent_profile),
+                  });
 }
 
 void on_addons_synced(std::size_t receiver, const AddonsSyncData& data) {

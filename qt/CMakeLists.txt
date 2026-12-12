@@ -216,6 +216,7 @@ set(STREMIO_QML_FILES
     src/ui/pages/PlaceholderTabPage.qml
     src/ui/pages/PlayerPlaceholderPage.qml
     src/ui/pages/SearchPage.qml
+    src/ui/pages/SettingsPage.qml
     src/ui/pages/StartupSplashPage.qml
 )
 
@@ -293,6 +294,8 @@ qt_add_qml_module(stremio_qt_ui
         src/ProfilePickerController.h
         src/SearchController.cpp
         src/SearchController.h
+        src/SettingsController.cpp
+        src/SettingsController.h
         src/SearchSuggestionModel.cpp
         src/SearchSuggestionModel.h
         src/StreamListModel.cpp

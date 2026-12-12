@@ -7,7 +7,7 @@ use client_core::{
         CalendarMediaItemView, CalendarRowView, CalendarSyncView, ContentSettingsItemView,
         ContentSettingsSyncView, DetailsSyncView, DetailsUserRatingView, DiscoverSyncView,
         EpisodeItemView, LibrarySyncView, MediaCardView, PlayerOpeningView, SearchResultsSyncView,
-        SearchSuggestionView, StreamLinkView, UiEvent,
+        SearchSuggestionView, SettingsSyncView, StreamLinkView, UiEvent,
     },
     ui_state::AppUiState,
 };
@@ -314,6 +314,32 @@ pub(crate) fn to_content_settings_sync(
     }
 }
 
+pub(crate) fn to_settings_sync(view: &SettingsSyncView) -> ffi::SettingsSyncData {
+    ffi::SettingsSyncData {
+        interface_language: view.interface_language.clone(),
+        subtitles_language: view.subtitles_language.clone(),
+        audio_language: view.audio_language.clone(),
+        hardware_acceleration: view.hardware_acceleration,
+        binge_watching: view.binge_watching,
+        discord_rpc_enabled: view.discord_rpc_enabled,
+        hide_spoilers: view.hide_spoilers,
+        gamepad_support: view.gamepad_support,
+        trakt_authenticated: view.trakt_authenticated,
+        streaming_server_urls: view.streaming_server_urls.clone(),
+        streaming_https_endpoint: view.streaming_https_endpoint.clone().unwrap_or_default(),
+        streaming_transcode_profile: view.streaming_transcode_profile.clone().unwrap_or_default(),
+    }
+}
+
+pub(crate) fn to_settings_bootstrap(
+    view: &client_core::models::settings::SettingsBootstrapView,
+) -> ffi::SettingsBootstrapData {
+    ffi::SettingsBootstrapData {
+        interface_language_options: view.interface_language_options.clone(),
+        thumbnail_previews_enabled: view.thumbnail_previews_enabled,
+    }
+}
+
 pub(crate) fn to_auth_state(
     presence: AuthPresence,
     email: String,
@@ -444,6 +470,9 @@ pub(crate) fn dispatch_initial_state(receiver: usize, active: &ActiveControllers
         );
         ffi::on_auth_updated(receiver, &auth_state);
 
+        let bootstrap = to_settings_bootstrap(&active.settings_bootstrap);
+        ffi::on_settings_bootstrapped(receiver, &bootstrap);
+
         let nav_snapshot = active.navigation.snapshot();
         let nav_state = to_navigation_state(&nav_snapshot);
         ffi::on_navigation_changed(receiver, &nav_state);
@@ -555,6 +584,10 @@ fn dispatch_details_event(receiver: usize, event: &UiEvent) -> bool {
 }
 
 #[cfg(not(test))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one match per catalog/search/settings domain event keeps the dispatch arms together"
+)]
 fn dispatch_catalog_and_search_event(receiver: usize, event: &UiEvent) -> bool {
     match event {
         UiEvent::BoardSynced(view) => {
@@ -605,6 +638,34 @@ fn dispatch_catalog_and_search_event(receiver: usize, event: &UiEvent) -> bool {
         }
         UiEvent::ContentSettingsSyncError(message) => {
             ffi::on_content_settings_sync_error(receiver, message);
+        }
+        UiEvent::SettingsSynced(view) => {
+            let data = to_settings_sync(view);
+            ffi::on_settings_synced(receiver, &data);
+        }
+        UiEvent::SettingsBootstrapped(view) => {
+            let data = to_settings_bootstrap(view);
+            ffi::on_settings_bootstrapped(receiver, &data);
+        }
+        UiEvent::StreamingServerConfigUpdated {
+            cache_size,
+            seeding,
+            dht,
+            pex,
+            lsd,
+            server_version,
+            torrent_profile,
+        } => {
+            let data = ffi::StreamingServerConfigData {
+                cache_size: cache_size.clone(),
+                seeding: *seeding,
+                dht: *dht,
+                pex: *pex,
+                lsd: *lsd,
+                server_version: server_version.clone(),
+                torrent_profile: torrent_profile.clone(),
+            };
+            ffi::on_streaming_server_config_updated(receiver, &data);
         }
         UiEvent::AddonsSynced {
             has_next_page,
@@ -767,7 +828,7 @@ mod tests {
             ContentSettingsSyncView, DetailsSyncView, DetailsUserRatingView,
             DiscoverFilterOptionView, DiscoverSyncView, EpisodeItemView, LibrarySyncView,
             MediaCardView, PlayerOpeningView, SearchResultsSyncView, SearchSuggestionView,
-            StreamLinkView, UiEvent, UiHandle,
+            SettingsSyncView, StreamLinkView, UiEvent, UiHandle,
         },
     };
 
@@ -775,7 +836,8 @@ mod tests {
         AuthPresence, to_addon_details_sync, to_addons_sync, to_auth_state, to_board_sync,
         to_calendar_sync, to_content_settings_sync, to_details_sync, to_details_user_rating,
         to_discover_sync, to_library_sync, to_navigation_state, to_player_opening,
-        to_search_results, to_search_suggestion, to_stream_link,
+        to_search_results, to_search_suggestion, to_settings_bootstrap, to_settings_sync,
+        to_stream_link,
     };
     use crate::bridge_impl::{QtUiSink, bridge_info, ping};
 
@@ -891,6 +953,65 @@ mod tests {
         );
         assert!(!signed_out.authenticated);
         assert!(!signed_out.guest);
+    }
+
+    #[test]
+    fn maps_settings_projection() {
+        let view = SettingsSyncView {
+            locale: "en-US".to_owned(),
+            interface_language: "English".to_owned(),
+            subtitles_language: "Spanish".to_owned(),
+            hardware_acceleration: true,
+            binge_watching: false,
+            discord_rpc_enabled: true,
+            hide_spoilers: false,
+            gamepad_support: true,
+            play_in_background: false,
+            subtitles_auto_select: true,
+            subtitles_font: "Arial".to_owned(),
+            subtitles_size: "100%".to_owned(),
+            subtitles_bold: false,
+            subtitles_offset: "0".to_owned(),
+            seek_duration: "10".to_owned(),
+            seek_short_duration: "5".to_owned(),
+            next_video_popup_duration: "3".to_owned(),
+            external_player: String::new(),
+            audio_language: "English".to_owned(),
+            ass_subtitles_styling: false,
+            subtitles_text_color: None,
+            subtitles_background_color: None,
+            subtitles_outline_color: None,
+            user_id: "user-1".to_owned(),
+            trakt_authenticated: true,
+            streaming_server_urls: vec!["https://server.example".to_owned()],
+            streaming_https_endpoint: Some("https://remote.example".to_owned()),
+            streaming_transcode_profile: None,
+            pause_on_minimize: false,
+            quit_on_close: true,
+            player_seek_step_seconds: 10.0,
+            player_subtitle_size_percent: 100.0,
+            player_subtitle_offset_percent: 100.0,
+            profile_lock_timeout_ms: 0,
+        };
+        let data = to_settings_sync(&view);
+        assert_eq!(data.interface_language, "English");
+        assert_eq!(data.subtitles_language, "Spanish");
+        assert!(data.hardware_acceleration);
+        assert!(!data.binge_watching);
+        assert!(data.trakt_authenticated);
+        assert_eq!(data.streaming_server_urls, vec!["https://server.example"]);
+        assert_eq!(data.streaming_https_endpoint, "https://remote.example");
+        assert_eq!(data.streaming_transcode_profile, "");
+
+        let bootstrap =
+            to_settings_bootstrap(&client_core::models::settings::SettingsBootstrapView {
+                interface_language_options: vec!["English".to_owned(), "Spanish".to_owned()],
+                thumbnail_previews_enabled: true,
+                spatial_audio_mode_label: String::new(),
+                spatial_audio_status: String::new(),
+            });
+        assert_eq!(bootstrap.interface_language_options.len(), 2);
+        assert!(bootstrap.thumbnail_previews_enabled);
     }
 
     #[test]
