@@ -77,16 +77,6 @@ pub enum SecretKind {
     StremioAuth,
     /// Third-party metadata or catalog provider API key.
     ProviderApiKey,
-    /// Debrid service credential or token.
-    DebridCredential,
-    /// IPTV provider credential.
-    IptvCredential,
-    /// Download source credential.
-    DownloadSource,
-    /// Outgoing webhook secret or token.
-    WebhookCredential,
-    /// Watch-party relay credential.
-    WatchPartyRelay,
 }
 
 /// Secret byte payload that zeroes its backing buffer on drop.

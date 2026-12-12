@@ -34,22 +34,16 @@ use crate::{
 
 const SPATIAL_AUDIO_MODE_SETTING: &str = "spatial_audio_mode";
 
-/// Port through which `SettingsController` controls spatial audio and preview
+/// Port through which `SettingsController` controls spatial audio
 /// settings on the active playback engine without depending on a UI toolkit.
 pub trait PlaybackSettingsPort: Send + Sync + 'static {
     fn set_spatial_audio_mode(&self, mode: SpatialAudioMode);
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "the playback setting is a binary preference exposed by the native UI"
-    )]
-    fn set_thumbnail_previews_enabled(&self, enabled: bool);
 }
 
 /// Initial settings state returned during startup before async DB/server sync completes.
 #[derive(Clone, Debug)]
 pub struct SettingsBootstrapView {
     pub interface_language_options: Vec<String>,
-    pub thumbnail_previews_enabled: bool,
     pub spatial_audio_mode_label: String,
     pub spatial_audio_status: String,
 }
@@ -554,7 +548,6 @@ impl SettingsController {
 
         let bootstrap = SettingsBootstrapView {
             interface_language_options: interface_language_options(),
-            thumbnail_previews_enabled: config.thumbnail_previews_enabled,
             spatial_audio_mode_label: spatial_audio_mode_label(initial_spatial_audio_mode)
                 .to_owned(),
             spatial_audio_status: "Checking spatial audio support…".to_owned(),
@@ -668,8 +661,6 @@ impl SettingsController {
     pub fn change_interface_language(&self, lang: &str) {
         let rt = Arc::clone(&self.runtime);
         let lang = interface_language_code(lang);
-        let locale = map_interface_language_to_locale(&lang);
-        self.ui.emit(UiEvent::SetLocale(locale.to_owned()));
         tokio::spawn(async move {
             let _ = crate::db::set_setting("interface_language", &lang).await;
             let _ =
@@ -773,20 +764,6 @@ impl SettingsController {
             "Hardware acceleration toggled to: {}. Restart required.",
             enabled
         );
-    }
-
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "the native settings API exposes this preference as a binary setting"
-    )]
-    pub fn change_thumbnail_previews(&self, enabled: bool) {
-        let mut config = crate::config::load_config();
-        config.thumbnail_previews_enabled = enabled;
-        crate::config::save_config(&config);
-        if let Some(bridge) = self.playback.as_ref() {
-            bridge.set_thumbnail_previews_enabled(enabled);
-        }
-        tracing::info!(enabled, "timeline thumbnail preview preference changed");
     }
 
     pub fn export_data(&self) {

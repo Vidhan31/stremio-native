@@ -357,7 +357,6 @@ mod bridge_impl {
         #[derive(Debug, Clone, PartialEq, Eq)]
         struct SettingsBootstrapData {
             interface_language_options: Vec<String>,
-            thumbnail_previews_enabled: bool,
         }
 
         /// Player opening banner metadata.
@@ -650,7 +649,6 @@ mod bridge_impl {
             fn settings_change_audio_language(&self, lang: &str) -> Result<()>;
             fn settings_change_torrent_profile(&self, profile: &str) -> Result<()>;
             fn settings_change_hardware_acceleration(&self, enabled: bool) -> Result<()>;
-            fn settings_change_thumbnail_previews(&self, enabled: bool) -> Result<()>;
             fn settings_change_binge_watching(&self, enabled: bool) -> Result<()>;
             fn settings_change_discord_rpc_enabled(&self, enabled: bool) -> Result<()>;
             fn settings_change_hide_spoilers(&self, enabled: bool) -> Result<()>;
@@ -1155,10 +1153,6 @@ mod bridge_impl {
 
         fn settings_change_hardware_acceleration(&self, enabled: bool) -> Result<(), String> {
             self.with_controllers(|c| c.settings.change_hardware_acceleration(enabled))
-        }
-
-        fn settings_change_thumbnail_previews(&self, enabled: bool) -> Result<(), String> {
-            self.with_controllers(|c| c.settings.change_thumbnail_previews(enabled))
         }
 
         fn settings_change_binge_watching(&self, enabled: bool) -> Result<(), String> {

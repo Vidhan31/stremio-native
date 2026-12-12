@@ -3,16 +3,6 @@ use std::sync::{OnceLock, RwLock};
 
 static APP_CONFIG: OnceLock<RwLock<AppConfig>> = OnceLock::new();
 
-/// How long the pointer must rest on a card before its trailer opens.
-///
-/// Shared with the migration below so the shipped default and the value an
-/// existing profile is moved to cannot drift apart.
-pub const DEFAULT_HOVER_PREVIEW_DELAY_MS: u32 = 1200;
-
-/// The threshold this shipped with originally. It fires while the pointer is
-/// still crossing a grid, so profiles still holding it are moved forward.
-const LEGACY_HOVER_PREVIEW_DELAY_MS: u32 = 500;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 #[expect(
@@ -33,11 +23,6 @@ pub struct AppConfig {
     pub tidb_show_preview: bool,
     pub shaders_enabled: bool,
     pub active_shader_preset: u8,
-    #[serde(alias = "thumbfast_enabled")]
-    pub thumbnail_previews_enabled: bool,
-    pub hover_trailer_previews_enabled: bool,
-    /// How long the pointer must rest on a card before its trailer opens.
-    pub hover_trailer_preview_delay_ms: u32,
     pub home_row_order: Vec<String>,
 }
 
@@ -57,9 +42,6 @@ impl Default for AppConfig {
             tidb_show_preview: true,
             shaders_enabled: true,
             active_shader_preset: 0,
-            thumbnail_previews_enabled: true,
-            hover_trailer_previews_enabled: true,
-            hover_trailer_preview_delay_ms: DEFAULT_HOVER_PREVIEW_DELAY_MS,
             home_row_order: Vec::new(),
         }
     }
@@ -76,13 +58,6 @@ impl AppConfig {
             self.config_version = 2;
         }
         if self.config_version < 3 {
-            // The delay is persisted, so raising the shipped default alone
-            // leaves every existing profile on the old threshold. Only the
-            // value this used to ship with is moved, which keeps a delay the
-            // user picked deliberately.
-            if self.hover_trailer_preview_delay_ms == LEGACY_HOVER_PREVIEW_DELAY_MS {
-                self.hover_trailer_preview_delay_ms = DEFAULT_HOVER_PREVIEW_DELAY_MS;
-            }
             self.config_version = 3;
         }
         self.config_version != original_version
@@ -227,46 +202,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migration_moves_the_shipped_hover_delay_forward() {
-        // A stored value shadows the default, so without this the threshold
-        // stays at 500ms however the default is edited.
-        let mut config = AppConfig {
-            config_version: 2,
-            hover_trailer_preview_delay_ms: LEGACY_HOVER_PREVIEW_DELAY_MS,
-            ..Default::default()
-        };
+    fn legacy_config_with_removed_settings_deserializes_and_migrates() {
+        // Unknown keys from removed settings are ignored on load, and the
+        // version bump still runs so the config is re-persisted without them.
+        let mut config: AppConfig = serde_json::from_str(
+            r#"{"config_version":2,"thumbfast_enabled":false,"hover_trailer_preview_delay_ms":500}"#,
+        )
+        .expect("legacy config should deserialize");
 
         assert!(config.migrate());
         assert_eq!(config.config_version, 3);
-        assert_eq!(
-            config.hover_trailer_preview_delay_ms,
-            DEFAULT_HOVER_PREVIEW_DELAY_MS
-        );
-    }
-
-    #[test]
-    fn migration_keeps_a_deliberately_chosen_hover_delay() {
-        let mut config = AppConfig {
-            config_version: 2,
-            hover_trailer_preview_delay_ms: 250,
-            ..Default::default()
-        };
-
-        assert!(config.migrate());
-        assert_eq!(config.hover_trailer_preview_delay_ms, 250);
-    }
-
-    #[test]
-    fn old_thumbfast_setting_deserializes_under_the_new_name() {
-        let config: AppConfig = serde_json::from_str(r#"{"thumbfast_enabled":false}"#)
-            .expect("legacy thumbnail setting should deserialize");
-        assert!(!config.thumbnail_previews_enabled);
-    }
-
-    #[test]
-    fn thumbnail_setting_serializes_only_the_new_name() {
-        let serialized = serde_json::to_string(&AppConfig::default()).expect("serialize config");
-        assert!(serialized.contains("thumbnail_previews_enabled"));
-        assert!(!serialized.contains("thumbfast_enabled"));
     }
 }

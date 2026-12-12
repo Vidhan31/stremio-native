@@ -17,14 +17,6 @@ bool dispatchString(BridgeClient* bridge, const QString& value, const auto& call
     return bridge->withActiveSession([&utf8, &call](const auto& session) { call(session, toRustStr(utf8)); });
 }
 
-QString acceptedRankingMode(const QString& mode) {
-    if (mode == QStringLiteral("Quality") || mode == QStringLiteral("Smallest") || mode == QStringLiteral("Seeders") ||
-        mode == QStringLiteral("Original")) {
-        return mode;
-    }
-    return QStringLiteral("Smart");
-}
-
 } // namespace
 
 SettingsController::SettingsController(BridgeClient* bridge, QObject* parent)
@@ -35,7 +27,6 @@ SettingsController::SettingsController(BridgeClient* bridge, QObject* parent)
         connect(m_bridge, &BridgeClient::settingsBootstrapped, this, &SettingsController::handleSettingsBootstrapped);
         connect(m_bridge, &BridgeClient::streamingServerConfigUpdated, this,
                 &SettingsController::handleStreamingServerConfigUpdated);
-        connect(m_bridge, &BridgeClient::rankingSettingsUpdated, this, &SettingsController::handleRankingSettings);
         connect(m_bridge, &BridgeClient::profileSwitchedCleanup, this, &SettingsController::handleProfileReset);
         connect(m_bridge, &BridgeClient::loggedOut, this, &SettingsController::handleProfileReset);
         m_bridge->replaySettingsState();
@@ -98,10 +89,6 @@ QStringList SettingsController::interfaceLanguageOptions() const {
     return m_interfaceLanguageOptions;
 }
 
-bool SettingsController::thumbnailPreviewsEnabled() const {
-    return m_thumbnailPreviewsEnabled;
-}
-
 QString SettingsController::cacheSize() const {
     return m_cacheSize;
 }
@@ -134,18 +121,6 @@ QStringList SettingsController::torrentProfileOptions() const {
     return m_torrentProfileOptions;
 }
 
-QStringList SettingsController::rankingModeOptions() const {
-    return m_rankingModeOptions;
-}
-
-QString SettingsController::rankingMode() const {
-    return m_rankingMode;
-}
-
-bool SettingsController::showFilteredStreams() const {
-    return m_showFilteredStreams;
-}
-
 void SettingsController::changeInterfaceLanguage(const QString& lang) {
     dispatchString(m_bridge.data(), lang,
                    [](const auto& session, rust::Str value) { session.settings_change_interface_language(value); });
@@ -173,16 +148,6 @@ void SettingsController::setHardwareAcceleration(bool enabled) {
         m_hardwareAcceleration != enabled) {
         m_hardwareAcceleration = enabled;
         emit settingsChanged();
-    }
-}
-
-void SettingsController::setThumbnailPreviews(bool enabled) {
-    if (!m_bridge.isNull() && m_bridge->withActiveSession([enabled](const auto& session) {
-            session.settings_change_thumbnail_previews(enabled);
-        }) &&
-        m_thumbnailPreviewsEnabled != enabled) {
-        m_thumbnailPreviewsEnabled = enabled;
-        emit bootstrapChanged();
     }
 }
 
@@ -263,30 +228,6 @@ void SettingsController::setLsdEnabled(bool enabled) {
     }
 }
 
-void SettingsController::setRankingMode(const QString& mode) {
-    if (m_bridge.isNull()) {
-        return;
-    }
-    const QByteArray utf8 = mode.toUtf8();
-    if (m_bridge->withActiveSession(
-            [&utf8](const auto& session) { session.stream_ranking_mode_changed(toRustStr(utf8)); })) {
-        const QString accepted = acceptedRankingMode(mode);
-        if (m_rankingMode != accepted) {
-            m_rankingMode = accepted;
-            emit rankingChanged();
-        }
-    }
-}
-
-void SettingsController::setShowFilteredStreams(bool show) {
-    if (!m_bridge.isNull() &&
-        m_bridge->withActiveSession([show](const auto& session) { session.stream_show_filtered_changed(show); }) &&
-        m_showFilteredStreams != show) {
-        m_showFilteredStreams = show;
-        emit rankingChanged();
-    }
-}
-
 void SettingsController::clearSearchHistory() {
     if (!m_bridge.isNull()) {
         m_bridge->withActiveSession([](const auto& session) { session.settings_clear_search_history(); });
@@ -360,7 +301,6 @@ void SettingsController::handleSettingsSynced(const SettingsSyncState& state) {
 
 void SettingsController::handleSettingsBootstrapped(const SettingsBootstrapState& state) {
     m_interfaceLanguageOptions = state.interfaceLanguageOptions;
-    m_thumbnailPreviewsEnabled = state.thumbnailPreviewsEnabled;
     emit bootstrapChanged();
 }
 
@@ -373,16 +313,6 @@ void SettingsController::handleStreamingServerConfigUpdated(const StreamingServe
     m_serverVersion = state.serverVersion;
     m_torrentProfile = state.torrentProfile;
     emit streamingChanged();
-}
-
-void SettingsController::handleRankingSettings(const QString& mode, bool showFiltered) {
-    const QString accepted = acceptedRankingMode(mode);
-    if (m_rankingMode == accepted && m_showFilteredStreams == showFiltered) {
-        return;
-    }
-    m_rankingMode = accepted;
-    m_showFilteredStreams = showFiltered;
-    emit rankingChanged();
 }
 
 void SettingsController::handleProfileReset() {
@@ -399,7 +329,6 @@ void SettingsController::handleProfileReset() {
     m_streamingHttpsEndpoint.clear();
     m_streamingTranscodeProfile.clear();
     m_interfaceLanguageOptions.clear();
-    m_thumbnailPreviewsEnabled = false;
     m_cacheSize.clear();
     m_seedingEnabled = false;
     m_dhtEnabled = false;
@@ -407,12 +336,9 @@ void SettingsController::handleProfileReset() {
     m_lsdEnabled = false;
     m_serverVersion.clear();
     m_torrentProfile.clear();
-    m_rankingMode = QStringLiteral("Smart");
-    m_showFilteredStreams = false;
     emit settingsChanged();
     emit bootstrapChanged();
     emit streamingChanged();
-    emit rankingChanged();
 }
 
 } // namespace stremio::qt

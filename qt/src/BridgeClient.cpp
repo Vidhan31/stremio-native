@@ -1779,7 +1779,6 @@ void on_settings_bootstrapped(std::size_t receiver, const SettingsBootstrapData&
     stremio::qt::CallbackAccess::onSettingsBootstrapped(
         receiver, stremio::qt::SettingsBootstrapState {
                       .interfaceLanguageOptions = stremio::qt::toStringList(data.interface_language_options),
-                      .thumbnailPreviewsEnabled = data.thumbnail_previews_enabled,
                   });
 }
 

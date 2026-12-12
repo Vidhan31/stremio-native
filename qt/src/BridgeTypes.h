@@ -247,7 +247,6 @@ struct StreamingServerConfigState {
 
 struct SettingsBootstrapState {
     QStringList interfaceLanguageOptions;
-    bool thumbnailPreviewsEnabled = false;
 };
 
 struct PlayerOpeningEntry {

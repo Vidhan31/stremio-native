@@ -44,10 +44,7 @@ use stremio_core::{
 use crate::{
     app_model::{AppModel, AppModelField},
     community_addons::CommunityAddonsController,
-    config::{self, DEFAULT_HOVER_PREVIEW_DELAY_MS},
-    db, deep_link, discord,
-    event_loop::{self, HoverPreviewController},
-    lock_handler,
+    config, db, deep_link, discord, event_loop, lock_handler,
     media_session::MediaSession,
     models::{
         self,
@@ -577,7 +574,6 @@ pub struct AppSession {
     pub details: DetailsController,
     pub settings: SettingsController,
     pub settings_bootstrap: SettingsBootstrapView,
-    pub hover_preview: HoverPreviewController,
     pub profiles: crate::models::profiles_manager::ProfilesManagerController,
     pub streams: StreamActionController,
     pub window: WindowController,
@@ -790,20 +786,6 @@ impl AppSession {
             show_filtered,
         });
 
-        ui.emit(UiEvent::HoverPreviewConfig {
-            enabled: false,
-            delay_ms: i32::try_from(config.hover_trailer_preview_delay_ms).unwrap_or_else(|_| {
-                i32::try_from(DEFAULT_HOVER_PREVIEW_DELAY_MS).unwrap_or(i32::MAX)
-            }),
-        });
-
-        let hover_preview = HoverPreviewController::new(
-            Arc::clone(&runtime),
-            Arc::clone(&playback_selections),
-            navigation.clone(),
-            ui.clone(),
-        );
-
         let community_addons = CommunityAddonsController::new();
         let event_loop_task = event_loop::start_event_loop(
             rx,
@@ -942,7 +924,6 @@ impl AppSession {
             details,
             settings,
             settings_bootstrap,
-            hover_preview,
             profiles: profiles_controller,
             streams: streams_controller,
             window: window_controller,
@@ -1206,7 +1187,6 @@ pub fn sync_tab_from_model(
                 );
             }
         }
-        Tab::Downloads => {}
     }
 }
 

@@ -33,7 +33,6 @@ class SettingsController final : public QObject {
     Q_PROPERTY(QString streamingHttpsEndpoint READ streamingHttpsEndpoint NOTIFY settingsChanged FINAL)
     Q_PROPERTY(QString streamingTranscodeProfile READ streamingTranscodeProfile NOTIFY settingsChanged FINAL)
     Q_PROPERTY(QStringList interfaceLanguageOptions READ interfaceLanguageOptions NOTIFY bootstrapChanged FINAL)
-    Q_PROPERTY(bool thumbnailPreviewsEnabled READ thumbnailPreviewsEnabled NOTIFY bootstrapChanged FINAL)
     Q_PROPERTY(QString cacheSize READ cacheSize NOTIFY streamingChanged FINAL)
     Q_PROPERTY(bool seedingEnabled READ seedingEnabled NOTIFY streamingChanged FINAL)
     Q_PROPERTY(bool dhtEnabled READ dhtEnabled NOTIFY streamingChanged FINAL)
@@ -42,9 +41,6 @@ class SettingsController final : public QObject {
     Q_PROPERTY(QString serverVersion READ serverVersion NOTIFY streamingChanged FINAL)
     Q_PROPERTY(QString torrentProfile READ torrentProfile NOTIFY streamingChanged FINAL)
     Q_PROPERTY(QStringList torrentProfileOptions READ torrentProfileOptions CONSTANT FINAL)
-    Q_PROPERTY(QStringList rankingModeOptions READ rankingModeOptions CONSTANT FINAL)
-    Q_PROPERTY(QString rankingMode READ rankingMode NOTIFY rankingChanged FINAL)
-    Q_PROPERTY(bool showFilteredStreams READ showFilteredStreams NOTIFY rankingChanged FINAL)
 
 public:
     explicit SettingsController(BridgeClient* bridge, QObject* parent = nullptr);
@@ -63,7 +59,6 @@ public:
     QString streamingHttpsEndpoint() const;
     QString streamingTranscodeProfile() const;
     QStringList interfaceLanguageOptions() const;
-    bool thumbnailPreviewsEnabled() const;
     QString cacheSize() const;
     bool seedingEnabled() const;
     bool dhtEnabled() const;
@@ -72,16 +67,12 @@ public:
     QString serverVersion() const;
     QString torrentProfile() const;
     QStringList torrentProfileOptions() const;
-    QStringList rankingModeOptions() const;
-    QString rankingMode() const;
-    bool showFilteredStreams() const;
 
     Q_INVOKABLE void changeInterfaceLanguage(const QString& lang);
     Q_INVOKABLE void changeSubtitlesLanguage(const QString& lang);
     Q_INVOKABLE void changeAudioLanguage(const QString& lang);
     Q_INVOKABLE void changeTorrentProfile(const QString& profile);
     Q_INVOKABLE void setHardwareAcceleration(bool enabled);
-    Q_INVOKABLE void setThumbnailPreviews(bool enabled);
     Q_INVOKABLE void setBingeWatching(bool enabled);
     Q_INVOKABLE void setDiscordRpcEnabled(bool enabled);
     Q_INVOKABLE void setHideSpoilers(bool enabled);
@@ -90,8 +81,6 @@ public:
     Q_INVOKABLE void setDhtEnabled(bool enabled);
     Q_INVOKABLE void setPexEnabled(bool enabled);
     Q_INVOKABLE void setLsdEnabled(bool enabled);
-    Q_INVOKABLE void setRankingMode(const QString& mode);
-    Q_INVOKABLE void setShowFilteredStreams(bool show);
     Q_INVOKABLE void clearSearchHistory();
     Q_INVOKABLE void toggleTrakt();
     Q_INVOKABLE void exportData();
@@ -106,13 +95,11 @@ signals:
     void settingsChanged();
     void bootstrapChanged();
     void streamingChanged();
-    void rankingChanged();
 
 private:
     void handleSettingsSynced(const SettingsSyncState& state);
     void handleSettingsBootstrapped(const SettingsBootstrapState& state);
     void handleStreamingServerConfigUpdated(const StreamingServerConfigState& state);
-    void handleRankingSettings(const QString& mode, bool showFiltered);
     void handleProfileReset();
 
     QPointer<BridgeClient> m_bridge;
@@ -129,7 +116,6 @@ private:
     QString m_streamingHttpsEndpoint;
     QString m_streamingTranscodeProfile;
     QStringList m_interfaceLanguageOptions;
-    bool m_thumbnailPreviewsEnabled = false;
     QString m_cacheSize;
     bool m_seedingEnabled = false;
     bool m_dhtEnabled = false;
@@ -139,10 +125,6 @@ private:
     QString m_torrentProfile;
     QStringList m_torrentProfileOptions = {QStringLiteral("default"), QStringLiteral("fast"),
                                            QStringLiteral("ultrafast")};
-    QStringList m_rankingModeOptions = {QStringLiteral("Smart"), QStringLiteral("Quality"), QStringLiteral("Smallest"),
-                                        QStringLiteral("Seeders"), QStringLiteral("Original")};
-    QString m_rankingMode = QStringLiteral("Smart");
-    bool m_showFilteredStreams = false;
 };
 
 } // namespace stremio::qt

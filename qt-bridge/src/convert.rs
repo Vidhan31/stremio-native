@@ -336,7 +336,6 @@ pub(crate) fn to_settings_bootstrap(
 ) -> ffi::SettingsBootstrapData {
     ffi::SettingsBootstrapData {
         interface_language_options: view.interface_language_options.clone(),
-        thumbnail_previews_enabled: view.thumbnail_previews_enabled,
     }
 }
 
@@ -1006,12 +1005,10 @@ mod tests {
         let bootstrap =
             to_settings_bootstrap(&client_core::models::settings::SettingsBootstrapView {
                 interface_language_options: vec!["English".to_owned(), "Spanish".to_owned()],
-                thumbnail_previews_enabled: true,
                 spatial_audio_mode_label: String::new(),
                 spatial_audio_status: String::new(),
             });
         assert_eq!(bootstrap.interface_language_options.len(), 2);
-        assert!(bootstrap.thumbnail_previews_enabled);
     }
 
     #[test]

@@ -383,8 +383,8 @@ static DB_CONNECTION: RwLock<Option<turso::Connection>> = RwLock::new(None);
 static DB_CONNECTION_OP: AsyncMutex<()> = AsyncMutex::const_new(());
 static CREDENTIAL_STORE: OnceLock<Arc<dyn credential_store::CredentialStore>> = OnceLock::new();
 /// Placeholder stored in the `profile` row instead of the auth key,
-/// which lives in the OS vault. Backup restore checks archived rows
-/// against it to learn which vault slots the profile actually uses.
+/// which lives in the OS vault. Readers treat rows carrying it as
+/// vault-backed rather than as a literal key.
 pub const AUTH_VAULT_SENTINEL: &str = "__STREMIO_NATIVE_OS_VAULT__";
 /// Placeholder stored in the `profile` row instead of the master
 /// key; see [`AUTH_VAULT_SENTINEL`].

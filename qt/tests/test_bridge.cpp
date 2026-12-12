@@ -627,7 +627,7 @@ private slots:
         QCOMPARE(details.episodesModel()->count(), 1);
         QVERIFY(details.isInLibrary());
 
-        // Stream provider filtering, ranking mode default, and AniList/Kitsu ratings.
+        // Stream provider filtering and ranking mode default.
         QCOMPARE(details.rankingMode(), QStringLiteral("Smart"));
         QCOMPARE(details.activeProvider(), QStringLiteral("All"));
 
@@ -1553,14 +1553,11 @@ private slots:
         stremio::qt::SettingsController settings(&bridge);
 
         QVERIFY(settings.interfaceLanguageOptions().isEmpty());
-        QCOMPARE(settings.rankingMode(), QStringLiteral("Smart"));
 
         stremio::qt::SettingsBootstrapState bootstrap;
         bootstrap.interfaceLanguageOptions = {QStringLiteral("English"), QStringLiteral("Spanish")};
-        bootstrap.thumbnailPreviewsEnabled = true;
         emit bridge.settingsBootstrapped(bootstrap);
         QCOMPARE(settings.interfaceLanguageOptions().size(), 2);
-        QVERIFY(settings.thumbnailPreviewsEnabled());
 
         stremio::qt::SettingsSyncState sync;
         sync.interfaceLanguage = QStringLiteral("Spanish");
@@ -1599,15 +1596,10 @@ private slots:
         QVERIFY(settings.pexEnabled());
         QCOMPARE(settings.torrentProfile(), QStringLiteral("fast"));
 
-        emit bridge.rankingSettingsUpdated(QStringLiteral("Quality"), true);
-        QCOMPARE(settings.rankingMode(), QStringLiteral("Quality"));
-        QVERIFY(settings.showFilteredStreams());
-
         // Invokables without a live session are safe no-ops and keep
         // the synced state untouched.
         settings.setBingeWatching(false);
         settings.changeInterfaceLanguage(QStringLiteral("English"));
-        settings.setRankingMode(QStringLiteral("Smallest"));
         settings.clearSearchHistory();
         settings.toggleTrakt();
         settings.exportData();
@@ -1615,12 +1607,10 @@ private slots:
         settings.applyCacheSettings(2.5);
         QVERIFY(settings.bingeWatching());
         QCOMPARE(settings.interfaceLanguage(), QStringLiteral("Spanish"));
-        QCOMPARE(settings.rankingMode(), QStringLiteral("Quality"));
 
         emit bridge.profileSwitchedCleanup();
         QCOMPARE(settings.interfaceLanguage(), QStringLiteral(""));
         QVERIFY(settings.interfaceLanguageOptions().isEmpty());
-        QCOMPARE(settings.rankingMode(), QStringLiteral("Smart"));
     }
 
     void managesProfilesAndDataExportControllerState() {

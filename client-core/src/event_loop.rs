@@ -23,7 +23,7 @@ use crate::{
     discord::DiscordRpc,
     models,
     navigation::{NavigationController, NavigationIntent, Tab},
-    playback::{PlaybackSelections, StreamSelectionView, TrailerPreview},
+    playback::{PlaybackSelections, StreamSelectionView},
     ui::{
         CastDeviceView, CloudProfilesSnapshot, EventModalView, StreamLinkView, StreamingStatsView,
         UiEvent, UiHandle,
@@ -149,119 +149,6 @@ fn spawn_secure_settings_rebind(ui: &UiHandle, scope_id: String) {
     core_env::spawn_on_runtime(async move {
         activate_secure_settings(&ui, &scope_id, generation).await;
     });
-}
-
-/// Controller driving hover trailer preview interactions from catalog cards.
-/// Controller for hover-triggered trailer preview state.
-#[derive(Clone)]
-pub struct HoverPreviewController {
-    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-    playback_selections: Arc<PlaybackSelections>,
-    navigation: NavigationController,
-    ui: UiHandle,
-    active_meta_id: Arc<Mutex<Option<String>>>,
-}
-
-impl_opaque_debug!(HoverPreviewController);
-
-impl HoverPreviewController {
-    #[must_use]
-    pub fn new(
-        runtime: Arc<Runtime<DesktopEnv, AppModel>>,
-        playback_selections: Arc<PlaybackSelections>,
-        navigation: NavigationController,
-        ui: UiHandle,
-    ) -> Self {
-        Self {
-            runtime,
-            playback_selections,
-            navigation,
-            ui,
-            active_meta_id: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub fn requested(&self, meta_id: &str, _media_type: &str) {
-        if let Some(trailer) = resolve_trailer(&self.runtime, &self.playback_selections, meta_id) {
-            *self
-                .active_meta_id
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trailer.meta_id);
-        } else {
-            tracing::debug!(%meta_id, "no catalog metadata for the hovered item");
-            self.ui.emit(UiEvent::HoverPreviewClose);
-        }
-    }
-
-    pub fn dismissed(&self) {
-        *self
-            .active_meta_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    pub fn toggle_muted(&self) {
-        tracing::debug!("hover trailer preview mute toggled (no video backend)");
-    }
-
-    pub fn play(&self) {
-        let meta_id = self
-            .active_meta_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(meta_id) = meta_id else {
-            return;
-        };
-        crate::models::details::open_details_route(
-            &self.ui,
-            &self.runtime,
-            &self.navigation,
-            &meta_id,
-        );
-    }
-
-    pub fn toggle_library(&self) {
-        let meta_id = self
-            .active_meta_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let Some(meta_id) = meta_id else {
-            return;
-        };
-        let Some(trailer) = resolve_trailer(&self.runtime, &self.playback_selections, &meta_id)
-        else {
-            return;
-        };
-        let action = if trailer.in_library {
-            Some(ActionCtx::RemoveFromLibrary(trailer.meta_id.clone()))
-        } else {
-            trailer.preview.clone().map(ActionCtx::AddToLibrary)
-        };
-        let Some(action) = action else {
-            tracing::debug!(
-                %meta_id,
-                "hovered item cannot be added without catalog metadata"
-            );
-            return;
-        };
-        self.ui
-            .emit(UiEvent::HoverPreviewInLibrary(!trailer.in_library));
-        self.runtime.dispatch(RuntimeAction {
-            field: None,
-            action: Action::Ctx(action),
-        });
-    }
-}
-
-fn resolve_trailer(
-    runtime: &Runtime<DesktopEnv, AppModel>,
-    playback_selections: &PlaybackSelections,
-    meta_id: &str,
-) -> Option<TrailerPreview> {
-    let model = runtime.model().ok()?;
-    playback_selections.resolve_trailer_for_meta_id(&model, meta_id)
 }
 
 /// Spawns the `stremio-core` runtime event loop that diffs model changes and

@@ -9,7 +9,6 @@ use std::sync::Arc;
 use crate::{
     config::RgbaColor,
     navigation::{DetailsPresentation, NavigationSnapshot, Tab},
-    playback::TrailerPreview,
 };
 
 /// UI-agnostic media card view model shared across board, discover, library, and search.
@@ -594,34 +593,6 @@ pub enum TaskbarButtonState {
     Paused,
 }
 
-/// Hover trailer preview state snapshot.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PreviewProjection {
-    pub generation: u64,
-    pub loading: bool,
-    pub has_frame: bool,
-    pub muted: bool,
-    pub status: String,
-}
-
-/// Timeline thumbnail preview state snapshot.
-#[derive(Clone, Debug, PartialEq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "thumbnail visibility and loading states are independent frontend protocol flags"
-)]
-pub struct ThumbnailProjection {
-    pub token: u64,
-    pub visible: bool,
-    pub loading: bool,
-    pub has_frame: bool,
-    pub aspect_ratio: f32,
-    pub hover_x: f32,
-    pub time_label: String,
-    pub status: String,
-    pub clear_image: bool,
-}
-
 /// Sink implemented by the active UI frontend (Qt QML).
 pub trait UiSink: Send + Sync + 'static {
     /// Schedules delivery of a [`UiEvent`] onto the frontend's UI thread.
@@ -678,8 +649,6 @@ pub enum UiEvent {
     ErrorMessage(String),
     /// Core runtime error event (clears loading spinners and shows error message).
     CoreError(String),
-    /// Requests switching the active UI translation locale.
-    SetLocale(String),
 
     /// Navigation snapshot changed.
     NavigationChanged(NavigationSnapshot),
@@ -895,23 +864,6 @@ pub enum UiEvent {
     /// Owner unlocked NSFW addons in community directory.
     CommunityAdultUnlocked,
 
-    /// Hover trailer preview metadata changed.
-    HoverPreviewMetadata(Box<TrailerPreview>),
-    /// Hover trailer preview playback state/frame changed.
-    HoverPreviewUpdated {
-        projection: PreviewProjection,
-        clear_frame: bool,
-    },
-    /// Hover preview requested for an item with no trailer metadata.
-    HoverPreviewClose,
-    /// Hover preview in-library flag toggled optimistically.
-    HoverPreviewInLibrary(bool),
-
-    /// Timeline thumbnail preview state/frame changed.
-    ThumbnailPreviewUpdated {
-        projection: ThumbnailProjection,
-    },
-
     /// Embedded streaming server URL and online status changed.
     ServerStatus {
         url: String,
@@ -921,11 +873,6 @@ pub enum UiEvent {
     RankingSettings {
         mode: String,
         show_filtered: bool,
-    },
-    /// Hover preview enablement and delay changed.
-    HoverPreviewConfig {
-        enabled: bool,
-        delay_ms: i32,
     },
     /// Initial profile-scoped settings snapshot ready after startup.
     SettingsBootstrapped(crate::models::settings::SettingsBootstrapView),

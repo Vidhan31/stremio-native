@@ -456,8 +456,8 @@ pub async fn set_profile_setting(scope_id: &str, key: &str, value: &str) -> anyh
 /// Completion is recorded separately from the destination setting
 /// (in `app_state`, keyed by legacy profile and setting, with the
 /// scope selected for the migration as its value): an intentional
-/// deletion of the destination setting (customization reset) is not
-/// treated as an unmigrated preference on the next startup, and a
+/// deletion of the destination setting is not treated as an
+/// unmigrated preference on the next startup, and a
 /// startup migration running for another profile cannot copy the
 /// legacy preference into that other profile's scope.
 pub async fn migrate_legacy_profile_setting(scope_id: &str, key: &str) -> anyhow::Result<()> {
