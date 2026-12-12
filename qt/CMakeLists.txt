@@ -186,6 +186,7 @@ set(STREMIO_QML_FILES
     src/ui/components/AddonDetailsDialog.qml
     src/ui/components/AppAvatar.qml
     src/ui/components/AppBanner.qml
+    src/ui/components/AppBusyIndicator.qml
     src/ui/components/AppButton.qml
     src/ui/components/AppCheckBox.qml
     src/ui/components/AppChip.qml

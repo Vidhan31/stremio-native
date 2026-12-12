@@ -233,8 +233,7 @@ Item {
                             anchors.centerIn: parent
                             spacing: Theme.spaceSm
 
-                            T.BusyIndicator {
-                                running: loadingMoreFooter.visible && !Theme.reducedMotion
+                            AppBusyIndicator {
                                 implicitWidth: 20
                                 implicitHeight: 20
                             }
@@ -276,9 +275,8 @@ Item {
                     visible: DiscoverController.loading && DiscoverController.itemsModel.count === 0
                     spacing: Theme.spaceMd
 
-                    T.BusyIndicator {
+                    AppBusyIndicator {
                         Layout.alignment: Qt.AlignHCenter
-                        running: catalogLoadingState.visible && !Theme.reducedMotion
                         implicitWidth: 36
                         implicitHeight: 36
                     }

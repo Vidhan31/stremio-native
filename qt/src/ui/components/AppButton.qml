@@ -102,29 +102,12 @@ T.Button {
             Layout.alignment: Qt.AlignVCenter
         }
 
-        T.BusyIndicator {
-            id: buttonBusyIndicator
-
+        AppBusyIndicator {
             visible: appButtonRoot.busy
-            running: visible && !Theme.reducedMotion
             implicitWidth: 16
             implicitHeight: 16
             Layout.alignment: Qt.AlignVCenter
-
-            contentItem: Rectangle {
-                radius: width / 2
-                color: "transparent"
-                border.color: appButtonRoot.resolvedTextColor
-                border.width: 2
-
-                RotationAnimator on rotation {
-                    from: 0
-                    to: 360
-                    duration: 900
-                    loops: Animation.Infinite
-                    running: buttonBusyIndicator.visible && !Theme.reducedMotion
-                }
-            }
+            indicatorColor: appButtonRoot.resolvedTextColor
         }
 
         Text {

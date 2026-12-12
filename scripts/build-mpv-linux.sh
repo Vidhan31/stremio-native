@@ -6,7 +6,7 @@ LIBPLACEBO_REPOSITORY="https://github.com/haasn/libplacebo.git"
 LIBPLACEBO_COMMIT="82f81db0cac57e72ff9b06a1d82ad27139e181f5"
 
 MPV_REPOSITORY="https://github.com/mpv-player/mpv.git"
-MPV_COMMIT="fada47d1580c5a3dce64c19ddeb5393b1757cd24"
+MPV_COMMIT="55de5f1627c4a1b308fb08d420a34d09798a34ec"
 
 PREFIX="${STREMIO_MPV_DIR:-/opt/stremio-mpv}"
 FORCE=0

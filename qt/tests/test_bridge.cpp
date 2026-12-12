@@ -423,10 +423,11 @@ private slots:
             auto* splashPage = window->findChild<QQuickItem*>(QStringLiteral("startupSplashPage"));
             auto* authPage = window->findChild<QQuickItem*>(QStringLiteral("authPage"));
             auto* workspaceRow = window->findChild<QQuickItem*>(QStringLiteral("workspaceRow"));
-            QVERIFY(splashPage != nullptr);
+            // The splash is Loader-managed: once startup completes
+            // it is unloaded entirely rather than merely hidden.
+            QVERIFY(splashPage == nullptr);
             QVERIFY(authPage != nullptr);
             QVERIFY(workspaceRow != nullptr);
-            QVERIFY(!splashPage->isVisible());
             QVERIFY(authPage->isVisible());
             QCOMPARE(authPage->size(), QSizeF(1320, 800));
             QVERIFY(!workspaceRow->isVisible());
@@ -501,7 +502,13 @@ private slots:
 
             // Closing the window must NOT shut down AppSession prematurely before Main & render thread exit.
             QVERIFY(window->close());
-            QTest::qWait(150);
+            // Wait until the close has actually been processed (the
+            // visibility flip), not a fixed sleep: a loaded machine can
+            // leave a queued close unprocessed after a timed wait, or
+            // process it instantly, making a sleep-based check race
+            // either way.
+            QTRY_VERIFY_WITH_TIMEOUT(!window->isVisible(), 5000);
+            QCoreApplication::processEvents();
             QVERIFY(!client->sessionShutDown());
             QVERIFY(client->sessionReady());
         }

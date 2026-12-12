@@ -109,11 +109,20 @@ T.ApplicationWindow {
         }
     }
 
-    StartupSplashPage {
-        objectName: "startupSplashPage"
+    // Instantiated only while startup is pending so its bindings and
+    // connections cost nothing once the session is up.
+    Loader {
         anchors.fill: parent
-        visible: window.startupPending
+        active: window.startupPending
         enabled: !window.profilePickerActive
+
+        sourceComponent: Component {
+            StartupSplashPage {
+                objectName: "startupSplashPage"
+                anchors.fill: parent
+                enabled: !window.profilePickerActive
+            }
+        }
     }
 
     AuthPage {
